@@ -623,6 +623,16 @@ class Engine:
         ground_mu: float = 0.3,
         stick_h: float = 0.0,
         apic_ratio: float = 1.0,
+        model: int = 0,
+        young: float = 1e5,
+        poisson: float = 0.3,
+        plastic_stretch: float = 0.0,
+        plastic_compress: float = 0.0,
+        plastic_yield: float = 0.0,
+        plastic_damage: float = 0.0,
+        plastic_damage_residual: float = 0.1,
+        mu: float = 0.0,
+        plastic_damage_strain: float = 0.0,
     ) -> None:
         """Register a liquid before finalize(). ``points`` are the (N,3)
         particle seeds; the background grid covers [domain_lo, domain_hi]
@@ -636,7 +646,25 @@ class Engine:
         ``stick_h`` (m, 0 = off): particles whose centre comes within this
         height of the ground plane freeze in place (adhesion stand-in: spilled
         water forms a puddle instead of a tension-free sheet); vessel floors
-        thicker than ``stick_h`` keep their contents unaffected."""
+        thicker than ``stick_h`` keep their contents unaffected.
+
+        ``model`` 0 = water (bulk modulus ``kappa``); 1 = elastic solid with a fixed-corotated energy on the
+        particle deformation gradient (``young``, ``poisson``), the Unified-GIPC MPM elastic material.
+
+        Model 1 plasticity (return mapping after each step, all 0 = off): ``plastic_stretch`` caps every principal
+        stretch at 1 + s (tension cut-off: the body tears open, the fracture stand-in used for cutting),
+        ``plastic_compress`` floors it at 1 - c, ``plastic_yield`` bounds |dev ln S| (von Mises on the Hencky strain).
+        ``plastic_damage`` (0 = off): a particle whose largest principal stretch exceeds 1 + d breaks for good and then keeps
+        only ``plastic_damage_residual`` of its elastic energy (plus full resistance to compression), so the two sides of a cut
+        cannot glue back (residual 0 lets broken particles jet out); see :meth:`get_liquid_damage`.
+        ``plastic_damage_strain`` (0 = off): ductile damage, a particle also breaks once its accumulated equivalent plastic
+        strain (sqrt(2/3) |delta ln S| summed over the return mappings above) exceeds this. A sharp edge splits the material by
+        shearing it aside rather than stretching it, so this is the criterion that marks the cut faces of a knife cut; see
+        :meth:`get_liquid_plastic_strain`.
+
+        ``mu``: friction of the particles against solid bodies (the pair coefficient is sqrt(mu x the body's friction, see
+        :meth:`set_body_friction`)). 0 (default) suits water; a model-1 solid needs it, or it slides on whatever it rests on
+        and a knife's pull cut shears nothing. Friction against the analytic ground plane is ``ground_mu``."""
         pts = np.ascontiguousarray(points, dtype=np.float64).reshape(-1, 3)
         pv = float(particle_volume) if particle_volume else 0.0
         self._engine.add_liquid(pts, float(dx),
@@ -645,7 +673,9 @@ class Engine:
                                 float(rho), float(kappa), pv, int(node_pool),
                                 float(mass_floor), bool(apic),
                                 float(push_apart), int(j_mode), float(ground_mu),
-                                float(stick_h), float(apic_ratio))
+                                float(stick_h), float(apic_ratio), int(model), float(young), float(poisson),
+                                float(plastic_stretch), float(plastic_compress), float(plastic_yield), float(plastic_damage),
+                                float(plastic_damage_residual), float(mu), float(plastic_damage_strain))
 
     def set_fem_plasticity(self, fem_body_idx: int, yield_stress: float, hardening: float = 0.0) -> None:
         """Volumetric plasticity for one FEM (tet) body: von Mises / J2 yield on the Hencky strain with linear
@@ -656,6 +686,46 @@ class Engine:
     def mean_plastic_strain(self, fem_body_idx: int) -> float:
         """Mean accumulated equivalent plastic strain of the body's tets (diagnostic)."""
         return float(self._engine.mean_plastic_strain(int(fem_body_idx)))
+
+    def set_liquid_particle_material(self, young_scale=None, damage_scale=None) -> None:
+        """Elastic particle solid (``add_liquid(model=1)``): per-particle factors, in the order of the seed points,
+        on Young's modulus (``young``) and on the damage stretch threshold (``plastic_damage``). Lets one body have
+        a stiff tough skin, firm flesh and a soft core. Call after :meth:`finalize`; ``None`` leaves a property uniform."""
+        ys = None if young_scale is None else np.ascontiguousarray(young_scale, dtype=np.float64).ravel()
+        ds = None if damage_scale is None else np.ascontiguousarray(damage_scale, dtype=np.float64).ravel()
+        self._engine.set_liquid_particle_material(ys, ds)
+
+    def set_liquid_cutter(self, body_id: int) -> None:
+        """Damage gate of a model-1 MPM solid (call before :meth:`finalize`): only particles this body (a knife) has touched
+        through a contact may break, so the damage criteria of :meth:`add_liquid` act in the band the blade sweeps rather than
+        wherever the bulk yields (the edge-band damage of recent MPM cutting simulators)."""
+        self._engine.set_liquid_cutter(int(body_id))
+
+    def set_liquid_cut_plane(self, world_to_native, zm: float, s0: float, ds: float, edge, lead: float, band: float) -> None:
+        """Cutter CPIC for a model-1 MPM solid (after :meth:`finalize`, before each step; needs LIQ_EL_LIN=1). The knife's
+        mid-plane, from its edge back to the spine plus ``lead`` beyond the edge, acts as a zero-thickness crack surface: a
+        particle within ``band`` of it couples only to the grid corners on its own side, so the grid does not glue the two
+        cut faces together across a blade thinner than two cells, and a blunt edge meets material that is already split.
+        ``world_to_native`` (3x4) maps world points to the knife's frame (x: spine -> edge, y: along the blade, z: across);
+        the mid-plane is z = ``zm`` and the edge x = ``edge[k]`` at y = ``s0 + k ds``."""
+        self._engine.set_liquid_cut_plane(np.ascontiguousarray(world_to_native, dtype=np.float64).reshape(-1), float(zm), float(s0),
+                                          float(ds), np.ascontiguousarray(edge, dtype=np.float64).reshape(-1), float(lead), float(band))
+
+    def set_liquid_pieces(self, ids, contact_spacings: float = 1.0) -> None:
+        """Persistent pieces of a model-1 MPM solid (after :meth:`finalize`; needs LIQ_CUT_FIELDS=2 and LIQ_EL_LIN=1): one
+        piece id per particle (input order). Pieces of one particle body normally interact through the background grid as
+        soon as they share grid nodes, i.e. while still up to two cells apart; with piece ids a grid node that two pieces
+        reference is split into two copies unless particles of the two pieces are within ``contact_spacings`` seed
+        spacings of each other (or will be within this step), so cut-off pieces only push on each other where they
+        actually touch. ``ids=None`` turns it off."""
+        if ids is None:
+            self._engine.set_liquid_pieces(None, float(contact_spacings))
+        else:
+            self._engine.set_liquid_pieces(np.ascontiguousarray(ids, dtype=np.int32).ravel(), float(contact_spacings))
+
+    def get_liquid_cut_masked(self) -> int:
+        """Particles that had a cutter CPIC mask in the last step."""
+        return int(self._engine.get_liquid_cut_masked())
 
     def set_liquid_porous(self, fem_body_idx: int, drag: float, porosity: float, suction: float = 0.0) -> None:
         """Open-cell sponge coupling (call after finalize). ``fem_body_idx`` is the FEM body index (load-record
@@ -678,6 +748,14 @@ class Engine:
 
     def get_liquid_velocities(self) -> np.ndarray:
         return np.asarray(self._engine.get_liquid_velocities())
+
+    def get_liquid_damage(self) -> np.ndarray:
+        """Per-particle damage flag of a model-1 solid (1 = broken), see ``add_liquid(plastic_damage=...)``."""
+        return np.asarray(self._engine.get_liquid_damage())
+
+    def get_liquid_plastic_strain(self) -> np.ndarray:
+        """Accumulated equivalent plastic strain per particle of a model-1 solid, see ``add_liquid(plastic_damage_strain=...)``."""
+        return np.asarray(self._engine.get_liquid_plastic_strain())
 
     def get_liquid_J(self) -> np.ndarray:
         return np.asarray(self._engine.get_liquid_J())

@@ -27,6 +27,29 @@ struct LiquidParams
     int3    dims       = make_int3(1, 1, 1);     // number of CELLS per axis
     double  rho        = 1000.0;
     double  kappa      = 1e5;
+    // ---- material model (2026-10-25, Unified-GIPC port) ----
+    int     model      = 0;      // 0 = water: volumetric EOS psi(J) on the cell-mean J (MPM Lite);
+                                 // 1 = elastic solid: fixed-corotated psi(F) on the particle deformation gradient F_p, cell-mean
+                                 //     (one-point) quadrature: F_trial = A_cell F_p^n, A = I + sum_q u_q g_q^T (same 8-node element,
+                                 //     same 36-block layout as the water voxel), F_p <- (I + dt grad v) F_p after the solve.
+    double  young      = 1e5;    // model 1: Young's modulus (Pa)
+    double  poisson    = 0.3;    // model 1: Poisson ratio
+    double  pl_stretch  = 0.0;   // model 1 plasticity (2026-10-29, return mapping on F_p after each step; 0 = off; env LIQ_PL_*):
+    double  pl_compress = 0.0;   //   principal stretches of F_p clamped to [1 - pl_compress, 1 + pl_stretch]: the tension cut-off lets
+    double  pl_yield    = 0.0;   //   the body tear open (fracture stand-in); pl_yield = von Mises bound on |dev ln S| (perfect plasticity)
+    int     el_pq       = 1;     // model 1 quadrature: 1 = per particle (gradients at each particle, no hourglass modes), 0 = cell-mean (env LIQ_EL_PQ)
+    double  pl_damage   = 0.0;   // model 1 damage: largest principal stretch > 1 + pl_damage breaks the particle for good (env LIQ_PL_DAMAGE; 0 = off)
+    double  pl_dmg_res  = 0.1;   // model 1 damage: residual fraction of the elastic energy a broken particle keeps (env LIQ_PL_DMG_RES)
+    double  pl_dmg_eps  = 0.0;   // model 1 ductile damage: accumulated equivalent plastic strain > pl_dmg_eps breaks the particle for good (env LIQ_PL_DMG_EPS; 0 = off)
+    int     cut_v0 = -1, cut_v1 = -1;   // cutter body's vertices [cut_v0, cut_v1): damage only in particles it has touched (SimEngine::set_liquid_cutter); -1 = no gate
+    int     cut_fields = 1;   // cutter CPIC (set_cut_plane): 1 = single field, the far corners of a particle's cell masked (k_cut_mask);
+                              // 2 = two fields: the cell corners both sides meet at get a side-1 copy, every particle keeps all 8 corners
+                              // of its own side (env LIQ_CUT_FIELDS, read at configure: the node arrays are sized for the copies)
+    int     el_lin      = 0;     // model 1 particle transfer: 1 = linear (own cell's trilinear field, consistent with F_p), 0 = two-hop (env LIQ_EL_LIN)
+    int     sticky_ground = 1;   // model 1: grid nodes at / below the ground plane are held fixed (classic MPM sticky floor);
+                                 //          the particle-ground IPC barrier is skipped for the elastic body (sim_engine)
+    double  mu_e       = 0.0;    // derived Lame parameters (configure())
+    double  lam_e      = 0.0;
     int     node_pool  = 0;      // engine vertex slots reserved for grid nodes (0 = auto)
     double  mass_floor = 0.05;   // node mass floor as a fraction of rho*dx^3 (free-surface conditioning)
     double  ghost_floor = 0.0;   // wall-ghost nodes (light nodes whose mass comes mostly from particles in solid contact) get this
@@ -361,6 +384,12 @@ class LiquidSystem
     double*  d_Jp  = nullptr;
     double*  d_mp  = nullptr;
     double*  d_Vp0 = nullptr;
+    double*  d_Vel = nullptr;      // model 1: elastic energy weight per particle = Vp0 x stiffness factor (set_particle_material); null = d_Vp0
+    double*  d_dscale = nullptr;   // model 1: per-particle factor on the damage stretch threshold pl_damage (set_particle_material); null = 1
+    double*  d_Fp  = nullptr;   // model 1: per-particle deformation gradient (9 doubles, row-major)
+    int*     d_dmg = nullptr;   // model 1: per-particle damage flag (1 = broken), see pl_damage / pl_dmg_res
+    double*  d_epl = nullptr;   // model 1: accumulated equivalent plastic strain, sqrt(2/3) |delta ln S| of every return mapping
+    int*     d_touch = nullptr; // model 1: 1 once the particle has had a contact block with the cutter body (sticky), see cut_v0
     // device: cells (dense lattice)
     double*  d_mc   = nullptr;
     double3* d_mvc  = nullptr;  // momentum, then velocity after finalize
@@ -592,6 +621,41 @@ class LiquidSystem
         pump_bore = bore;
     }
     int  count_in_pump();
+    // model 1 (elastic particle solid): per-particle factors on Young's modulus and on the damage stretch threshold, e.g. a fruit
+    // with a stiff tough skin, firm flesh and a soft core. Either pointer may be null (= leave that property uniform). Call after
+    // configure(); values in the particles' input order.
+    void set_particle_material(const double* young_scale, const double* damage_scale, int n);
+    // cutter CPIC (model 1, set_cut_plane, called before each step): the cutter's mid-plane from its edge back to the spine, plus
+    // cut_lead beyond the edge, is a zero-thickness crack surface. A particle within cut_band of it couples only to the corners of
+    // its cell on its own side (renormalised trilinear weights in the positions, the elastic energy and G2P), so the grid no longer
+    // glues the two faces together across a blade thinner than two cells, and a blunt edge meets material that is already split.
+    // Native frame of the cutter: X = M x + t; X.x points from the spine to the edge, X.y along the blade, X.z across it (mid-plane
+    // X.z = zm); the edge is X.x = edge(X.y), sampled at X.y = s0 + k ds (k < K), and the blade spans [s0, s0 + (K-1) ds].
+    bool    cut_on = false;
+    double  cut_M[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, cut_t[3] = {0, 0, 0};
+    double  cut_zm = 0.0, cut_s0 = 0.0, cut_ds = 1.0, cut_lead = 0.0, cut_band = 0.0;
+    int     cut_K = 0, cut_edge_cap = 0;
+    double* d_cut_edge = nullptr;
+    int*    d_cut_count = nullptr;
+    int*    d_cut_special = nullptr;   // two fields: 1 = a corner of the particle's cell is a side-1 copy -> own 8-corner element
+    int*    d_cut_splist = nullptr;
+    double* d_cut_red = nullptr;
+    int     h_cut_special = 0;
+    bool    cut2f() const { return P.cut_fields == 2 && (cut_on || piece_on); }
+    // persistent pieces (set_pieces): see liquid_system.cu
+    bool    piece_on = false;
+    double  piece_rc = 1.0;
+    int     h_pieces = 0;
+    int*    d_piece = nullptr;
+    int*    d_ptouch = nullptr;
+    int*    d_node_pmin = nullptr;
+    int*    d_node_pmax = nullptr;
+    int*    d_node_touch = nullptr;
+    int*    d_node_two = nullptr;
+    void set_pieces(const int* ids, int n, double rc);
+    int     vstride() const { return ((P.cpic && P.cpic_fields == 2) || cut2f()) ? n_nodes : 0; }
+    int     h_cut_masked = 0, h_cut_degenerate = 0;   // particles with a masked corner / with no weighted corner on their side (last step)
+    void set_cut_plane(const double* M12, double zm, double s0, double ds, const double* edge, int K, double lead, double band);
     // porous body (open-cell sponge): particles inside the tets of one 3D FEM body are coupled to the
     // material instead of colliding with its surface. Before P2G each inside particle (1) relaxes its
     // velocity toward the interpolated FEM vertex velocity (Darcy-like drag, rate porous_drag 1/s) and
@@ -734,7 +798,7 @@ class LiquidSystem
     void   feasible_alpha_device(const double3* vertexes, const double3* dir, double* out_slot);   // same, written into a device slot of the CCD alpha chain
     long long feasible_hits = 0;    // Newton iterations where the bound was below the contact alpha
     int  ug_nb() const { int k = ug_ns(); return k * (k + 1) / 2; }  // LIQ_UG upper-triangle Hessian blocks per particle (36 / 378)
-    int  triplet_count() const { return P.ug ? ug_nb() * n_particles : 36 * h_elements + (wall_active() ? h_active_nodes : 0) + 45 * h_ag; }
+    int  triplet_count() const { return P.ug ? ug_nb() * n_particles : 36 * h_elements + (wall_active() ? h_active_nodes : 0) + 45 * h_ag + (cut2f() ? 36 * h_cut_special : 0); }
     bool has_elements() const { return P.ug ? (n_particles > 0 && h_active_nodes > 0) : h_active_cells > 0; }
     void ug_pre(device_TetraData& m, double dt, double3 gravity);
     void ug_post(device_TetraData& m, double dt);
@@ -761,6 +825,9 @@ class LiquidSystem
     void get_particle_velocities(double* out_xyz) const;
     void get_particle_J(double* out) const;
     void set_particle_J(const double* in);
+    void get_particle_damage(int* out) const;
+    void get_particle_plastic_strain(double* out) const;
+    void get_particle_F(double* out9) const;   // model 1: (n, 9) row-major deformation gradients (identity for water)
     void get_particle_density(double* out) const;
 
   private:

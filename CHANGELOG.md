@@ -4,6 +4,34 @@ All notable changes to **stiff-physics** are documented here. This project
 follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] — 2026-12-02
+
+Unified v0.9 release combining three major engine tracks onto 0.8.5.5:
+(1) CUDA solver performance optimizations (up to 1.8× faster on FEM+ABD scenes, bit-identical where exact),
+(2) Monolithic MPM-IPC liquid dual-mode solver, soft-body/sponge/dropper coupling, tactile sensor framework, and general solver fixes, and
+(3) Monolithic MPM-IPC elastic/plastic/damage solid cutting with two-field cutter CPIC, zoned material scaling, and per-piece grid field isolation.
+
+### Added
+- **Monolithic MPM-IPC liquid solver (`Engine.add_liquid(model=0)`).** Supports two operating modes inside the unified IPC Newton solve:
+  - **UG particle-quadrature mode** (`LIQ_UG=1`, default for `model=0`): fast (`newton_tol=1e-2`) and strict (`newton_tol=1e-3`) configurations with volume-feasible line search (`LIQ_UG_FEASIBLE`).
+  - **Main-path cell/cut-cell mode** (`LIQ_UG=0`): well-balanced hydrostatic cut-cell discretization (`LIQ_WB=1`), voxel collapse barrier (`LIQ_VOX_BAR`), open-cell porous sponge coupling (`set_liquid_porous`), and pipette/dropper chamber & bore-gated conveyor (`set_liquid_pump_chamber`, `set_liquid_pump`).
+- **Monolithic MPM-IPC solid cutting (`Engine.add_liquid(model=1)`).** Fixed-corotated elastic particle solid with Hencky return-mapping plasticity and permanent stretch/ductile damage inside the IPC Newton solve:
+  - Cutter-gated damage (`set_liquid_cutter`), per-particle zoned Young's modulus and damage thresholds (`set_liquid_particle_material`), two-field zero-thickness crack CPIC (`set_liquid_cut_plane`, `LIQ_CUT_FIELDS=2`, `LIQ_EL_LIN=1`), and persistent per-piece grid-field separation (`set_liquid_pieces`) so separated slices interact only upon physical contact.
+  - Volumetric FEM tet J2 plasticity (`set_fem_plasticity`, `mean_plastic_strain`).
+- **Tactile & vision-based sensor suite (`stiff_physics.sensors`).** GPU tactile rasterizer (`tactile_raster.cu`), `GelBody` pinned/stitched attachment helpers, gripper/hand sensor wrappers, and offscreen observation utilities.
+
+### Performance
+- **CUDA solver & contact pipeline (~1.22× on ABD contact scenes, ~1.79× on high-DOF FEM+ABD scenes):**
+  - Register-sweep 16×16 block-diagonal MAS preconditioner cluster inverse (`StiffGIPC/gipc/utils/mas_inverse_sweep48.cuh`, adapted from upstream `libuipc` Apache-2.0; legacy Gauss-Jordan retained via `STIFF_MAS_INV_GJ=1`).
+  - Structured upper-triangle 81-scalar warp-reduction FEM elastic Hessian assembly (legacy dense path via `STIFF_FEM_DENSE=1`).
+  - Host-side constant-memory symbol upload cache (`symbol_cache.h`), Thrust cached device scratch allocator (`thrust_cached_alloc.h`) eliminating per-iteration `cudaMalloc`/`cudaFree` inside BVH/triplet compaction, 32-thread `abd_small_block()` launches for rigid-body counts, and vectorized 16-byte `int4` BVH node loads.
+
+### Fixed
+- **Per-pair friction when global `Config.friction_rate == 0`:** `fric_energy_rate` now computes per-pair `mu` without dividing by a zero global `friction_rate` (previously produced `0/0 = NaN` when overriding pair friction on a frictionless default config).
+- **Per-body self-collision toggle (`set_body_self_collision`) + MAS contact-force query (`get_vertex_contact_forces`):** properly unscrambles Metis-reordered vertex indices back to user input order.
+- **MAS preconditioner + `add_fem_pin_to_abd`:** remaps pinned FEM vertex IDs from input order to Metis engine order during `finalize()`.
+- **ABD block-Jacobi preconditioner (`exact-P`):** inverts the exact assembled 12×12 ABD diagonal block (legacy mass-seeded diagonal available via `STIFF_ABD_PRECOND_MSEED=1`).
+
 ## [0.8.5.5] — 2026-10-23
 
 Bug-fix release; no behavior or API changes.

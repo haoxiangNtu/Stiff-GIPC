@@ -93,6 +93,7 @@ struct SimEngine::Impl
     // [liquid]
     std::unique_ptr<gipc_liquid::LiquidSystem> liquid;
     LiquidSpec                                 liquid_spec;
+    int                                        liquid_cutter = -1;   // set_liquid_cutter: load-record index
     std::vector<double3>                       liquid_seed;
     void liquid_load_bodies();   // finalize(): append node-pool + particle bodies
     void liquid_prepare_host();  // after do_initFEM(): masses, surfVerts, meanMass
@@ -2562,6 +2563,10 @@ void SimEngine::add_liquid(const double* xyz, int n, const LiquidSpec& spec)
     liquid_require(std::isfinite(spec.apic_ratio) && spec.apic_ratio >= 0 && spec.apic_ratio <= 1,
                    "apic_ratio must be in [0, 1]");
     liquid_require(spec.j_mode >= 0 && spec.j_mode <= 4, "j_mode must be 0, 1, 2, 3 or 4");
+    liquid_require(finite_nonnegative(spec.mu), "mu must be finite and nonnegative");
+    liquid_require(finite_nonnegative(spec.plastic_damage_strain), "plastic_damage_strain must be finite and nonnegative");
+    liquid_require(std::isfinite(spec.plastic_damage_residual) && spec.plastic_damage_residual >= 0 && spec.plastic_damage_residual <= 1,
+                   "plastic_damage_residual must be in [0, 1]");
     // Validate the entire input before registering any state. A failed call can be retried.
     for(int i = 0; i < n; ++i)
         for(int a = 0; a < 3; ++a)
@@ -2584,6 +2589,16 @@ void SimEngine::Impl::liquid_load_bodies()
                          gipc_liquid::checked_cells(sp.domain_lo.z(), sp.domain_hi.z(), sp.dx));
     P.rho    = sp.rho;
     P.kappa  = sp.kappa;
+    if(!(sp.model == 0 || sp.model == 1)) throw std::invalid_argument("[liquid] model must be 0 (water) or 1 (elastic solid)");
+    P.model   = sp.model;
+    P.young   = sp.young;
+    P.poisson = sp.poisson;
+    P.pl_stretch  = sp.plastic_stretch;
+    P.pl_compress = sp.plastic_compress;
+    P.pl_yield    = sp.plastic_yield;
+    P.pl_damage   = sp.plastic_damage;
+    P.pl_dmg_res  = sp.plastic_damage_residual;
+    P.pl_dmg_eps  = sp.plastic_damage_strain;
     P.apic   = sp.apic ? 1 : 0;
     P.apic_ratio = sp.apic_ratio;
     P.mass_floor = sp.mass_floor;
@@ -2593,6 +2608,12 @@ void SimEngine::Impl::liquid_load_bodies()
     // particles may sink below the lattice floor but never below the ground plane (+y normal)
     P.clamp_lo_y = (cfg.ground_normal.y() > 0.99) ? cfg.ground_offset + 1e-4 : -1e300;
     P.park   = make_double3(P.origin.x + (P.dims.x + 1) * P.dx, P.origin.y + (P.dims.y + 1) * P.dx, P.origin.z + (P.dims.z + 1) * P.dx);
+    if(liquid_cutter >= 0)
+    {   // damage gate: only the particles the cutter body touches may break (set_liquid_cutter)
+        const auto& r = load_records[liquid_cutter];
+        P.cut_v0 = r.vertex_offset;
+        P.cut_v1 = r.vertex_offset + r.vertex_count;
+    }
     double pv = sp.particle_volume > 0.0 ? sp.particle_volume : sp.dx * sp.dx * sp.dx / 8.0;
     liquid->configure(P, liquid_seed, pv);
     int seed_nodes = liquid->estimate_seed_nodes();
@@ -2616,8 +2637,11 @@ void SimEngine::Impl::liquid_load_bodies()
     liquid->particle_slot_base = tetMesh.vertexNum;
     liquid->body_id_particles  = tetMesh.load_points_body(liquid_seed, mp, LIQUID_PARTICLE_BTYPE, BodyBoundaryType::Free);
     record_load(1, liquid->particle_slot_base);
-    // water is inviscid: no friction against solids or the ground
-    pending_body_mu[(int)load_records.size() - 1] = {0.0, sp.ground_mu};
+    if(P.model == 1 && P.sticky_ground)   // elastic solid: the ground acts on the grid (sticky node layer), not through the particle proxies
+        tetMesh.ground_collision_skip_body_ids.push_back(liquid->body_id_particles);
+    // water is inviscid (spec.mu 0): no friction against solids; a model-1 solid takes spec.mu (without it a body
+    // resting on a board slides off at the first push and a knife's pull cut shears nothing)
+    pending_body_mu[(int)load_records.size() - 1] = {sp.mu, sp.ground_mu};
 
     // grid nodes never collide (they are virtual); particles collide with every
     // solid body (IPC barrier, chain-ruled onto the nodes) but not with the nodes.
@@ -2849,6 +2873,39 @@ void SimEngine::set_liquid_visc(double mu)
     if(!m_impl->liquid) throw std::runtime_error("set_liquid_visc: no liquid in this engine");
     if(!(std::isfinite(mu) && mu >= 0.0 && mu <= 100.0)) throw std::invalid_argument("set_liquid_visc: mu must be in [0, 100] Pa s");
     m_impl->liquid->P.visc = mu;   // read per step by the viscous assembly / energy (no buffer or layout depends on it)
+}
+void SimEngine::get_liquid_damage(int* out) const
+{
+    if(m_impl->liquid) m_impl->liquid->get_particle_damage(out);
+}
+void SimEngine::set_liquid_particle_material(const double* young_scale, const double* damage_scale, int n)
+{
+    if(!m_impl->liquid) throw std::runtime_error("set_liquid_particle_material: no liquid (call after finalize())");
+    m_impl->liquid->set_particle_material(young_scale, damage_scale, n);
+}
+void SimEngine::set_liquid_cutter(int body_offset)
+{
+    if(body_offset < 0 || body_offset >= (int)m_impl->load_records.size())
+        throw std::runtime_error("set_liquid_cutter: invalid body_offset " + std::to_string(body_offset));
+    m_impl->liquid_cutter = body_offset;
+}
+void SimEngine::set_liquid_cut_plane(const double* M12, double zm, double s0, double ds, const double* edge, int K, double lead, double band)
+{
+    if(!m_impl->liquid || !m_impl->finalized) throw std::runtime_error("set_liquid_cut_plane: call after finalize() on a scene with an MPM solid");
+    m_impl->liquid->set_cut_plane(M12, zm, s0, ds, edge, K, lead, band);
+}
+void SimEngine::set_liquid_pieces(const int* ids, int n, double contact_spacings)
+{
+    if(!m_impl->liquid || !m_impl->finalized) throw std::runtime_error("set_liquid_pieces: call after finalize() on a scene with an MPM solid");
+    m_impl->liquid->set_pieces(ids, n, contact_spacings);
+}
+int SimEngine::get_liquid_cut_masked() const
+{
+    return m_impl->liquid ? m_impl->liquid->h_cut_masked : 0;
+}
+void SimEngine::get_liquid_plastic_strain(double* out) const
+{
+    if(m_impl->liquid) m_impl->liquid->get_particle_plastic_strain(out);
 }
 void SimEngine::get_liquid_stats(int* out) const
 {

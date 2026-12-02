@@ -176,6 +176,16 @@ struct LiquidSpec
     double          push_apart      = 0.9;   // particle min-spacing floor (fraction of seed spacing, 0 = off)
     int             j_mode          = 3;     // 0 tracked J, 1 SPH-density reinit, 2 cell-density, 3 hybrid (default), 4 cell-density x geometric fill (no surface creep / layer loss)
     double          ground_mu       = 0.3;   // particle-ground friction (spilled water skates forever on a frictionless table); solids stay 0
+    int             model           = 0;     // 0 = water (EOS kappa), 1 = elastic solid (fixed corotated, young/poisson), see liquid_system.cuh
+    double          young           = 1e5;   // model 1
+    double          poisson         = 0.3;   // model 1
+    double          plastic_stretch  = 0.0;  // model 1 plasticity: principal stretch cap 1 + s (tension cut-off, the body tears open); 0 = off
+    double          plastic_compress = 0.0;  // model 1 plasticity: principal stretch floor 1 - c (crushing); 0 = off
+    double          plastic_yield    = 0.0;  // model 1 plasticity: von Mises bound on |dev ln S| of F_p; 0 = off
+    double          plastic_damage   = 0.0;  // model 1 damage: largest principal stretch > 1 + d breaks a particle for good; 0 = off
+    double          plastic_damage_residual = 0.1;  // model 1 damage: share of the elastic energy a broken particle keeps (+ full compression; 0 jets them out)
+    double          plastic_damage_strain   = 0.0;  // model 1 ductile damage: accumulated equivalent plastic strain > this breaks a particle; 0 = off
+    double          mu              = 0.0;   // particle-solid friction, pair coefficient sqrt(mu x the body's mu): water 0 (inviscid); a model-1 solid needs it
     double          stick_h         = 0.0;   // particles within stick_h of the ground plane freeze (puddle instead of a tension-free sheet); 0 = off
 };
 
@@ -591,6 +601,8 @@ class SimEngine
     void get_liquid_velocities(double* out_xyz) const;
     void get_liquid_J(double* out) const;
     void set_liquid_J(const double* in);   // test hook: overwrite tracked particle J (n = liquid particle count)
+    void get_liquid_damage(int* out) const;
+    void get_liquid_plastic_strain(double* out) const;
     /// out[0]=active cells, out[1]=active nodes, out[2]=node pool, out[3]=node slot base,
     /// out[4]=particle slot base, out[5]=node body id, out[6]=particle body id
     void get_liquid_stats(int* out19) const;
@@ -613,6 +625,19 @@ class SimEngine
     /// against gravity while the tet holds <= porosity x its current volume (capillary retention);
     /// squeezing the body shrinks that capacity and the excess drains / is pressed out.
     void set_liquid_porous(int fem_body_idx, double drag, double porosity, double suction = 0.0);
+    /// Damage gate of a model-1 MPM solid (before finalize): only particles this body (a knife) has touched may break.
+    void set_liquid_cutter(int body_offset);
+    /// Elastic particle solid (add_liquid model 1): per-particle factors on Young's modulus and on the damage stretch threshold
+    /// (input particle order; either pointer may be null). Call after finalize().
+    void set_liquid_particle_material(const double* young_scale, const double* damage_scale, int n);
+    // cutter CPIC for a model-1 MPM solid (after finalize, before each step): M12 = 3x4 row-major world -> cutter-native affine
+    // (native x: spine -> edge, y: along the blade, z: across it), mid-plane z = zm, edge x = edge[k] at y = s0 + k ds (k < K);
+    // particles within `band` of the mid-plane, inside the blade and up to `lead` beyond the edge, couple only to their side's corners
+    void set_liquid_cut_plane(const double* M12, double zm, double s0, double ds, const double* edge, int K, double lead, double band);
+    int  get_liquid_cut_masked() const;
+    /// Persistent pieces of a model-1 MPM solid (after finalize; needs LIQ_CUT_FIELDS=2): one piece id per particle (input order).
+    /// Two pieces interact through the grid only where their particles are within `contact_spacings` seed spacings; ids = nullptr turns it off.
+    void set_liquid_pieces(const int* ids, int n, double contact_spacings);
     /// Volumetric (tet) plasticity for one FEM body: J2 / von Mises yield on the Hencky strain with linear isotropic
     /// hardening, applied between Newton steps as a per-tet rest-shape update. Call after finalize(). yield_stress 0 = elastic.
     void   set_fem_plasticity(int fem_body_idx, double yield_stress, double hardening = 0.0);

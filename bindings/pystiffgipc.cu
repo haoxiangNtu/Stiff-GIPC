@@ -172,7 +172,9 @@ PYBIND11_MODULE(pystiffgipc, m)
                 py::array_t<double, py::array::c_style | py::array::forcecast> xyz,
                 double dx, const Eigen::Vector3d& domain_lo, const Eigen::Vector3d& domain_hi,
                 double rho, double kappa, double particle_volume, int node_pool,
-                double mass_floor, bool apic, double push_apart, int j_mode, double ground_mu, double stick_h, double apic_ratio) {
+                double mass_floor, bool apic, double push_apart, int j_mode, double ground_mu, double stick_h, double apic_ratio,
+                int model, double young, double poisson, double plastic_stretch, double plastic_compress, double plastic_yield, double plastic_damage,
+                double plastic_damage_residual, double mu, double plastic_damage_strain) {
             auto buf = xyz.request();
             if(buf.ndim != 2 || buf.shape[1] != 3)
                 throw py::value_error("add_liquid: xyz must have shape (n, 3)");
@@ -183,11 +185,17 @@ PYBIND11_MODULE(pystiffgipc, m)
             sp.rho = rho; sp.kappa = kappa; sp.particle_volume = particle_volume;
             sp.node_pool = node_pool; sp.mass_floor = mass_floor; sp.apic = apic; sp.apic_ratio = apic_ratio;
             sp.push_apart = push_apart; sp.j_mode = j_mode; sp.ground_mu = ground_mu; sp.stick_h = stick_h;
+            sp.model = model; sp.young = young; sp.poisson = poisson;
+            sp.plastic_stretch = plastic_stretch; sp.plastic_compress = plastic_compress; sp.plastic_yield = plastic_yield; sp.plastic_damage = plastic_damage;
+            sp.plastic_damage_residual = plastic_damage_residual; sp.mu = mu; sp.plastic_damage_strain = plastic_damage_strain;
             e.add_liquid(static_cast<const double*>(buf.ptr), static_cast<int>(buf.shape[0]), sp);
         }, py::arg("xyz"), py::arg("dx"), py::arg("domain_lo"), py::arg("domain_hi"),
            py::arg("rho") = 1000.0, py::arg("kappa") = 1e5, py::arg("particle_volume") = 0.0,
            py::arg("node_pool") = 0, py::arg("mass_floor") = 0.05, py::arg("apic") = true,
-           py::arg("push_apart") = 0.9, py::arg("j_mode") = 3, py::arg("ground_mu") = 0.3, py::arg("stick_h") = 0.0, py::arg("apic_ratio") = 1.0)
+           py::arg("push_apart") = 0.9, py::arg("j_mode") = 3, py::arg("ground_mu") = 0.3, py::arg("stick_h") = 0.0, py::arg("apic_ratio") = 1.0,
+           py::arg("model") = 0, py::arg("young") = 1e5, py::arg("poisson") = 0.3,
+           py::arg("plastic_stretch") = 0.0, py::arg("plastic_compress") = 0.0, py::arg("plastic_yield") = 0.0, py::arg("plastic_damage") = 0.0,
+           py::arg("plastic_damage_residual") = 0.1, py::arg("mu") = 0.0, py::arg("plastic_damage_strain") = 0.0)
         .def("get_liquid_particle_count", &SimEngine::get_liquid_particle_count)
         .def("get_liquid_particles", [](const SimEngine& e) {
             int n = e.get_liquid_particle_count();
@@ -199,6 +207,18 @@ PYBIND11_MODULE(pystiffgipc, m)
             int n = e.get_liquid_particle_count();
             auto arr = py::array_t<double>({n, 3});
             if(n > 0) e.get_liquid_velocities(arr.mutable_data());
+            return arr;
+        })
+        .def("get_liquid_damage", [](const SimEngine& e) {
+            int n = e.get_liquid_particle_count();
+            auto arr = py::array_t<int>({n});
+            if(n > 0) e.get_liquid_damage(arr.mutable_data());
+            return arr;
+        })
+        .def("get_liquid_plastic_strain", [](const SimEngine& e) {
+            int n = e.get_liquid_particle_count();
+            auto arr = py::array_t<double>({n});
+            if(n > 0) e.get_liquid_plastic_strain(arr.mutable_data());
             return arr;
         })
         .def("get_liquid_J", [](const SimEngine& e) {
@@ -241,6 +261,31 @@ PYBIND11_MODULE(pystiffgipc, m)
              "Volumetric plasticity for one FEM body (Hencky J2 + linear hardening, rest-shape update between steps). After finalize().")
         .def("mean_plastic_strain", &SimEngine::mean_plastic_strain, py::arg("fem_body_idx"))
         .def("set_liquid_porous", &SimEngine::set_liquid_porous, py::arg("fem_body_idx"), py::arg("drag"), py::arg("porosity"), py::arg("suction") = 0.0)
+        .def("set_liquid_cutter", &SimEngine::set_liquid_cutter, py::arg("body_offset"))
+        .def("set_liquid_particle_material", [](SimEngine& e, py::object young_scale, py::object damage_scale) {
+            using Arr = py::array_t<double, py::array::c_style | py::array::forcecast>;
+            Arr ys, ds;
+            if(!young_scale.is_none()) ys = Arr::ensure(young_scale);
+            if(!damage_scale.is_none()) ds = Arr::ensure(damage_scale);
+            const bool hy = !young_scale.is_none(), hd = !damage_scale.is_none();
+            if(!hy && !hd) return;
+            if(hy && hd && ys.size() != ds.size()) throw std::runtime_error("set_liquid_particle_material: arrays differ in length");
+            e.set_liquid_particle_material(hy ? ys.data() : nullptr, hd ? ds.data() : nullptr, (int)(hy ? ys.size() : ds.size()));
+        }, py::arg("young_scale"), py::arg("damage_scale") = py::none(),
+           "Elastic particle solid: per-particle factors on Young's modulus and on the damage stretch threshold (after finalize).")
+        .def("set_liquid_cut_plane", [](SimEngine& e, py::array_t<double, py::array::c_style | py::array::forcecast> M, double zm, double s0, double ds,
+                                        py::array_t<double, py::array::c_style | py::array::forcecast> edge, double lead, double band) {
+            if(M.size() != 12) throw py::value_error("set_liquid_cut_plane: world_to_native must be 3x4 (or 12 values)");
+            if(edge.size() < 2) throw py::value_error("set_liquid_cut_plane: need at least 2 edge samples");
+            e.set_liquid_cut_plane(M.data(), zm, s0, ds, edge.data(), (int)edge.size(), lead, band);
+        }, py::arg("world_to_native"), py::arg("zm"), py::arg("s0"), py::arg("ds"), py::arg("edge"), py::arg("lead"), py::arg("band"))
+        .def("get_liquid_cut_masked", &SimEngine::get_liquid_cut_masked)
+        .def("set_liquid_pieces", [](SimEngine& e, py::object ids, double contact_spacings) {
+            if(ids.is_none()) { e.set_liquid_pieces(nullptr, 0, contact_spacings); return; }
+            auto a = ids.cast<py::array_t<int, py::array::c_style | py::array::forcecast>>();
+            e.set_liquid_pieces(a.data(), (int)a.size(), contact_spacings);
+        }, py::arg("ids"), py::arg("contact_spacings") = 1.0,
+           "Persistent pieces of a model-1 MPM solid: one piece id per particle; pieces interact through the grid only where their particles touch.")
         .def("count_liquid_in_porous", &SimEngine::count_liquid_in_porous)
         .def("get_liquid_porous_saturation", &SimEngine::get_liquid_porous_saturation)
         .def("set_liquid_visc", &SimEngine::set_liquid_visc, py::arg("mu"))

@@ -2,6 +2,7 @@
 #include "liquid_system.cuh"
 #include "liquid_validation.h"
 #include "device_fem_data.cuh"
+#include "QRSVD.hpp"
 #include <linear_system/linear_system/global_matrix.h>
 #include <cuda_tools/cuda_tools.h>
 #include <linear_system/utils/binned_reduce.cuh>
@@ -13,6 +14,8 @@
 #include <thrust/functional.h>
 #include <thrust/extrema.h>
 #include <thrust/execution_policy.h>
+#include <thrust/copy.h>
+#include <thrust/iterator/counting_iterator.h>
 #include <Eigen/Dense>
 #include <stdexcept>
 #include <cstdio>
@@ -57,12 +60,44 @@ __device__ __forceinline__ double3 corner_sign(int q)
     return make_double3((q & 4) ? 1.0 : -1.0, (q & 2) ? 1.0 : -1.0, (q & 1) ? 1.0 : -1.0);
 }
 
+// model 1 quadrature (2026-10-29): gradients of the 8 trilinear shape functions of cell ijk at the particle's start-of-step
+// position x (pq = 1), or at the cell centre (pq = 0: the cell-mean sign/(4 dx) of vox_state). With the centre value for every
+// particle (one-point quadrature) the 12 non-affine (hourglass) modes of a cell carry no elastic energy: an elastic cylinder on a
+// 2 mm grid sagged 22 mm under its own weight in 0.6 s, the same with tight Newton / PCG tolerances.
+__device__ __forceinline__ void particle_grads(double3 x, int3 ijk, double3 org, double dx, int pq, double g[8][3])
+{
+    double xi[3] = {0.5, 0.5, 0.5};
+    if(pq)
+    {
+        xi[0] = fmin(1.0, fmax(0.0, (x.x - org.x) / dx - ijk.x));
+        xi[1] = fmin(1.0, fmax(0.0, (x.y - org.y) / dx - ijk.y));
+        xi[2] = fmin(1.0, fmax(0.0, (x.z - org.z) / dx - ijk.z));
+    }
+    for(int q = 0; q < 8; ++q)
+    {
+        double n[3], s[3];
+        for(int k = 0; k < 3; ++k)
+        {
+            const int a = (q >> (2 - k)) & 1;
+            n[k] = a ? xi[k] : 1.0 - xi[k];
+            s[k] = a ? 1.0 : -1.0;
+        }
+        g[q][0] = s[0] * n[1] * n[2] / dx;
+        g[q][1] = n[0] * s[1] * n[2] / dx;
+        g[q][2] = n[0] * n[1] * s[2] / dx;
+    }
+}
+
 __device__ __forceinline__ double3 d3add(double3 a, double3 b) { return make_double3(a.x + b.x, a.y + b.y, a.z + b.z); }
 __device__ __forceinline__ double3 d3sub(double3 a, double3 b) { return make_double3(a.x - b.x, a.y - b.y, a.z - b.z); }
 __device__ __forceinline__ double3 d3scale(double3 a, double s) { return make_double3(a.x * s, a.y * s, a.z * s); }
 __device__ __forceinline__ bool d3finite(double3 a) { return isfinite(a.x) && isfinite(a.y) && isfinite(a.z); }
 // clamp / fallback event counters (traceability: a run that silently clamps J or positions must not pass a physics test)
 __device__ int* g_liq_fbk = nullptr;
+// model 1 linear transfer (LiquidParams::el_lin, set in allocate()): node_stencil / k_particle_stencil then describe the
+// containing cell's 8 nodes with trilinear weights, so the particle positions in the solve (contact), the search direction and
+// the contact chain rule move with the same field whose gradient updates F_p (G2P does the same, see k_g2p)
+__device__ int g_liq_lin = 0;
 #define LIQ_FBK(i) do { if(g_liq_fbk) atomicAdd(&g_liq_fbk[(i)], 1); } while(0)
 // debug switches are NUMERIC: LIQ_NO_EXPAND=0 must not enable the ablation (the old `getenv != nullptr` test did)
 static bool liq_env_flag(const char* k) { const char* v = getenv(k); return v != nullptr && atof(v) != 0.0; }
@@ -133,6 +168,16 @@ __device__ __forceinline__ NodeStencil node_stencil(int3 base, double3 frac)
         }
         return s;
     }
+    if(g_liq_lin)
+    {   // base = containing cell, frac = position in it: trilinear weights on its 8 corners, the third layer unused
+        for(int a = 0; a < 3; ++a)
+        {
+            s.w[a][0] = 1.0 - f[a];
+            s.w[a][1] = f[a];
+            s.w[a][2] = 0.0;
+        }
+        return s;
+    }
     for(int a = 0; a < 3; ++a)
     {
         s.w[a][0] = 0.5 * (1.0 - f[a]);
@@ -148,6 +193,142 @@ __device__ __forceinline__ double masked_w(const NodeStencil& st, int a, int b, 
     int k = (a * 3 + b) * 3 + c;
     return ((mask >> k) & 1) ? st.w[0][a] * st.w[1][b] * st.w[2][c] * winv : 0.0;
 }
+// the 8 corners of the containing cell in the 27-node mask (a, b, c in {0, 1})
+#define LIQ_MASK_CELL ((1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13))
+// model 1 with a cutter CPIC mask (LiquidSystem::set_cut_plane): the trilinear weights N and gradients g of cell ijk at x (pq as
+// in particle_grads) restricted to the corners the mask keeps and renormalised, N_q / W and (g_q - (N_q / W) sum_r g_r) / W over
+// the kept corners (W = their summed weight): the same operator as masked_w in the positions, so F_p, the energy and the contact
+// see one field per side. mask = LIQ_MASK_ALL gives particle_grads and the plain weights.
+__device__ __forceinline__ void masked_lin(double3 x, int3 ijk, double3 org, double dx, int pq, int mask, double N[8], double g[8][3])
+{
+    particle_grads(x, ijk, org, dx, pq, g);
+    double xi[3] = {0.5, 0.5, 0.5};
+    if(pq)
+    {
+        xi[0] = fmin(1.0, fmax(0.0, (x.x - org.x) / dx - ijk.x));
+        xi[1] = fmin(1.0, fmax(0.0, (x.y - org.y) / dx - ijk.y));
+        xi[2] = fmin(1.0, fmax(0.0, (x.z - org.z) / dx - ijk.z));
+    }
+    for(int q = 0; q < 8; ++q)
+    {
+        const int a = (q >> 2) & 1, b = (q >> 1) & 1, c = q & 1;
+        N[q] = (a ? xi[0] : 1.0 - xi[0]) * (b ? xi[1] : 1.0 - xi[1]) * (c ? xi[2] : 1.0 - xi[2]);
+    }
+    if(mask == LIQ_MASK_ALL) return;
+    double W = 0.0, G[3] = {0.0, 0.0, 0.0};
+    bool   keep[8];
+    for(int q = 0; q < 8; ++q)
+    {
+        const int a = (q >> 2) & 1, b = (q >> 1) & 1, c = q & 1;
+        keep[q] = ((mask >> ((a * 3 + b) * 3 + c)) & 1) != 0;
+        if(!keep[q]) continue;
+        W += N[q];
+        G[0] += g[q][0]; G[1] += g[q][1]; G[2] += g[q][2];
+    }
+    if(W <= 1e-12) return;   // no weighted corner kept: full stencil (k_cut_mask never builds such a mask)
+    for(int q = 0; q < 8; ++q)
+    {
+        if(!keep[q]) { N[q] = 0.0; g[q][0] = g[q][1] = g[q][2] = 0.0; continue; }
+        const double s = N[q] / W;
+        for(int k = 0; k < 3; ++k) g[q][k] = (g[q][k] - s * G[k]) / W;
+        N[q] = s;
+    }
+}
+// cutter CPIC mask (LiquidSystem::set_cut_plane), linear transfer only: a particle within `band` of the cutter's mid-plane, in
+// the blade's span and not further than `lead` beyond its edge, keeps the corners of its cell that lie on its own side of the
+// mid-plane (weights renormalised in winv); everything else keeps the full stencil. Counts: [0] masked, [1] own side empty.
+struct CutPlaneDev
+{
+    double M[9], t[3], zm, s0, ds, lead, band;
+    int    K;
+};
+__global__ void k_cut_mask(int n, const int3* pbase, const double3* pfrac, double3 org, double dx, CutPlaneDev cp, const double* edge,
+                           int* mask, double* winv, int* count)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n) return;
+    mask[p] = LIQ_MASK_ALL;
+    winv[p] = 1.0;
+    if(cp.band <= 0.0 || cp.K < 2) return;
+    const int3    b = pbase[p];
+    const double3 f = pfrac[p];
+    const double  xw[3] = {org.x + (b.x + f.x) * dx, org.y + (b.y + f.y) * dx, org.z + (b.z + f.z) * dx};
+    double X[3];
+    for(int r = 0; r < 3; ++r) X[r] = cp.M[3 * r] * xw[0] + cp.M[3 * r + 1] * xw[1] + cp.M[3 * r + 2] * xw[2] + cp.t[r];
+    const double d = X[2] - cp.zm;
+    if(fabs(d) >= cp.band) return;
+    const double u = (X[1] - cp.s0) / cp.ds;
+    if(u < 0.0 || u > (double)(cp.K - 1)) return;
+    const int    k0 = min(cp.K - 2, max(0, (int)floor(u)));
+    const double fr = u - k0;
+    if(X[0] > edge[k0] * (1.0 - fr) + edge[k0 + 1] * fr + cp.lead) return;   // ahead of the crack front: uncut material
+    const bool side = d >= 0.0;
+    int        m = 0;
+    double     W = 0.0;
+    for(int q = 0; q < 8; ++q)
+    {
+        const int    a = (q >> 2) & 1, bq = (q >> 1) & 1, c = q & 1;
+        const double xc[3] = {org.x + (b.x + a) * dx, org.y + (b.y + bq) * dx, org.z + (b.z + c) * dx};
+        const double dc = cp.M[6] * xc[0] + cp.M[7] * xc[1] + cp.M[8] * xc[2] + cp.t[2] - cp.zm;
+        if((dc >= 0.0) != side) continue;
+        m |= 1 << ((a * 3 + bq) * 3 + c);
+        W += (a ? f.x : 1.0 - f.x) * (bq ? f.y : 1.0 - f.y) * (c ? f.z : 1.0 - f.z);
+    }
+    if(m == LIQ_MASK_CELL) return;                              // the whole cell is on the particle's side
+    if(W <= 1e-9) { atomicAdd(count + 1, 1); return; }         // degenerate: no weighted corner on its side
+    mask[p] = m;
+    winv[p] = 1.0 / W;
+    atomicAdd(count, 1);
+}
+// two-field cutter CPIC (LiquidParams::cut_fields == 2): the same region as k_cut_mask, but instead of dropping corners every
+// particle in it gets a side label (1 = below the mid-plane, d < 0; 0 = above). A corner node that labels of BOTH sides use gets
+// a side-1 copy (vnode with stride n_nodes): each side then has its own complete trilinear field in the cut cells (no corner
+// layer is lost, so the particles next to the crack keep their stiffness normal to it) and the grid carries nothing across.
+__global__ void k_cut_label(int n, const int3* pbase, const double3* pfrac, double3 org, double dx, CutPlaneDev cp, const double* edge,
+                            int* plab, int* count)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n) return;
+    plab[p] = -1;
+    if(cp.band <= 0.0 || cp.K < 2) return;
+    const int3    b = pbase[p];
+    const double3 f = pfrac[p];
+    const double  xw[3] = {org.x + (b.x + f.x) * dx, org.y + (b.y + f.y) * dx, org.z + (b.z + f.z) * dx};
+    double X[3];
+    for(int r = 0; r < 3; ++r) X[r] = cp.M[3 * r] * xw[0] + cp.M[3 * r + 1] * xw[1] + cp.M[3 * r + 2] * xw[2] + cp.t[r];
+    const double d = X[2] - cp.zm;
+    if(fabs(d) >= cp.band) return;
+    const double u = (X[1] - cp.s0) / cp.ds;
+    if(u < 0.0 || u > (double)(cp.K - 1)) return;
+    const int    k0 = min(cp.K - 2, max(0, (int)floor(u)));
+    const double fr = u - k0;
+    if(X[0] > edge[k0] * (1.0 - fr) + edge[k0 + 1] * fr + cp.lead) return;   // ahead of the crack front: uncut, shared field
+    plab[p] = d < 0.0 ? 1 : 0;
+    atomicAdd(count, 1);
+}
+struct CutNonZero
+{
+    __host__ __device__ bool operator()(int v) const { return v != 0; }
+};
+// node labels: bit (1 << side) of every labelled particle on the 8 corners of its cell (the linear stencil)
+__global__ void k_cut_nlab(int n, const int3* pbase, const int* plab, int3 dims, int* nlab)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n || plab[p] < 0) return;
+    const int3 b = pbase[p];
+    const int  bit = 1 << plab[p];
+    for(int q = 0; q < 8; ++q) atomicOr(&nlab[node_lin(b.x + ((q >> 2) & 1), b.y + ((q >> 1) & 1), b.z + (q & 1), dims)], bit);
+}
+// reference plane of the two-sided nodes (an unlabelled particle at such a node takes the copy of its geometric side, see vside_l):
+// nn.(x - X) = the signed distance to the cutter's mid-plane, < 0 on side 1 like the labels
+__global__ void k_cut_nref(int nnode, const int* nlab, double3 X, double3 nn, int* has, double3* Xr, double3* nr)
+{
+    int nid = blockIdx.x * blockDim.x + threadIdx.x;
+    if(nid >= nnode) return;
+    if(nlab[nid] == 3) { has[nid] = 1; Xr[nid] = X; nr[nid] = nn; }
+    else has[nid] = 0;
+}
+
 __device__ __forceinline__ NodeStencil node_stencil_of(const CentreStencil& s)
 {
     return node_stencil(make_int3(s.b[0], s.b[1], s.b[2]), make_double3(s.w[0][1], s.w[1][1], s.w[2][1]));
@@ -155,13 +336,28 @@ __device__ __forceinline__ NodeStencil node_stencil_of(const CentreStencil& s)
 // per-side node slots: the copy of node nid a particle at x uses (0 = '+' side of the node's reference plane / no plane)
 // label of a particle at a node: its own label if it has one (near wall); a far particle takes the node's single label,
 // or the geometric side of the node's reference plane when the node carries both labels (two-sided: thin wall)
+// persistent pieces (set_pieces, 2026-11-13): node flags of this step, set by k_set_piece_globals. A lattice node that particles of two
+// different pieces reference, and where those pieces are NOT in contact, carries two copies: the piece with the larger id takes copy 1.
+// A particle not labelled by the cutter carries its piece as plab = -(2 + piece).
+__device__ const int* g_node_two  = nullptr;
+__device__ const int* g_node_pmax = nullptr;
+__global__ void k_set_piece_globals(const int* two, const int* pmax)
+{
+    g_node_two  = two;
+    g_node_pmax = pmax;
+}
 __device__ __forceinline__ int vside_l(int nid, double3 x, int plab, const int* nlab, const int* has, const double3* X, const double3* nn, int stride)
 {
     if(stride <= 0) return 0;
     if(plab >= 0) return plab;
     int L = nlab ? nlab[nid] : 0;
-    if(L == 2) return 1;
-    if(L == 3 && has && has[nid]) return (nn[nid].x * (x.x - X[nid].x) + nn[nid].y * (x.y - X[nid].y) + nn[nid].z * (x.z - X[nid].z) < 0.0) ? 1 : 0;
+    if(L != 0)
+    {   // a node the cutter labels: the cutter's sides decide
+        if(L == 2) return 1;
+        if(L == 3 && has && has[nid]) return (nn[nid].x * (x.x - X[nid].x) + nn[nid].y * (x.y - X[nid].y) + nn[nid].z * (x.z - X[nid].z) < 0.0) ? 1 : 0;
+        return 0;
+    }
+    if(plab <= -2 && g_node_two && g_node_two[nid]) return (-plab - 2) == g_node_pmax[nid] ? 1 : 0;
     return 0;
 }
 __device__ __forceinline__ int vnode(int nid, double3 x, const int* has, const double3* X, const double3* nn, int stride, int plab = -1, const int* nlab = nullptr)
@@ -172,6 +368,95 @@ __device__ __forceinline__ int vnode(int nid, double3 x, const int* has, const d
 __device__ __forceinline__ int vside(int nid, double3 x, const int* has, const double3* X, const double3* nn, int stride, int plab = -1, const int* nlab = nullptr)
 {
     return vside_l(nid, x, plab, nlab, has, X, nn, stride);
+}
+// a particle whose cell corners are not all copy 0 cannot use its cell's voxel element (built on copy 0): it gets its own
+// 8-corner element (k_elastic_pp_*)
+__global__ void k_cut_special(int n, const int3* pbase, const double3* xp, int3 dims, const int* has, const double3* X, const double3* nn,
+                              int stride, const int* plab, const int* nlab, int* special)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n) return;
+    const int3 b = pbase[p];
+    int        s = 0;
+    for(int q = 0; q < 8 && !s; ++q)
+        s = vside_l(node_lin(b.x + ((q >> 2) & 1), b.y + ((q >> 1) & 1), b.z + (q & 1), dims), xp[p], plab[p], nlab, has, X, nn, stride) != 0;
+    special[p] = s;
+}
+// ---- persistent pieces: per-node piece set, contact between pieces, particle label encoding ----
+__global__ void k_fill_int(int n, int* a, int v)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if(i < n) a[i] = v;
+}
+// smallest / largest piece id among the particles that reference each lattice node (the 8 corners of the particle's cell)
+__global__ void k_piece_nodes(int n, const int3* pbase, const int* piece, int3 dims, int* pmin, int* pmax)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n) return;
+    const int3 b = pbase[p];
+    const int  id = piece[p];
+    for(int q = 0; q < 8; ++q)
+    {
+        const int nid = node_lin(b.x + ((q >> 2) & 1), b.y + ((q >> 1) & 1), b.z + (q & 1), dims);
+        atomicMin(&pmin[nid], id);
+        atomicMax(&pmax[nid], id);
+    }
+}
+// a particle touches another piece when a particle of a different piece is, or will be within this step at the current closing
+// speed, closer than rc
+__global__ void k_piece_touch(int n, const double3* xp, const double3* vp, const int* piece, const int* pidx, const int* cstart, const int* cend,
+                              double3 org, double dx, int3 dims, double rc, double dt, int* ptouch)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n) return;
+    ptouch[p] = 0;
+    const double3 x = xp[p], v = vp[p];
+    const int     id = piece[p];
+    int ci = (int)floor((x.x - org.x) / dx), cj = (int)floor((x.y - org.y) / dx), ck = (int)floor((x.z - org.z) / dx);
+    for(int a = -1; a <= 1; ++a)
+        for(int b = -1; b <= 1; ++b)
+            for(int c = -1; c <= 1; ++c)
+            {
+                int i = ci + a, j = cj + b, k = ck + c;
+                if(i < 0 || j < 0 || k < 0 || i >= dims.x || j >= dims.y || k >= dims.z) continue;
+                int cid = cell_lin(i, j, k, dims);
+                int s0 = cstart[cid];
+                if(s0 < 0) continue;
+                for(int e = s0; e < cend[cid]; ++e)
+                {
+                    int q = pidx[e];
+                    if(piece[q] == id) continue;
+                    double3 d = d3sub(xp[q], x);
+                    double  L = sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+                    if(L < rc) { ptouch[p] = 1; return; }
+                    double3 w = d3sub(vp[q], v);
+                    double  closing = -(w.x * d.x + w.y * d.y + w.z * d.z) / L * dt;
+                    if(closing > 0.0 && L - closing < rc) { ptouch[p] = 1; return; }
+                }
+            }
+}
+__global__ void k_piece_touch_nodes(int n, const int3* pbase, const int* ptouch, int3 dims, int* ntouch)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n || !ptouch[p]) return;
+    const int3 b = pbase[p];
+    for(int q = 0; q < 8; ++q) ntouch[node_lin(b.x + ((q >> 2) & 1), b.y + ((q >> 1) & 1), b.z + (q & 1), dims)] = 1;
+}
+// two-copy nodes: two pieces present, not in contact there, and not a node the cutter labels
+__global__ void k_piece_two(int nnode, const int* pmin, const int* pmax, const int* ntouch, const int* nlab, int* two, int* count)
+{
+    int nid = blockIdx.x * blockDim.x + threadIdx.x;
+    if(nid >= nnode) return;
+    const bool both = pmax[nid] >= 0 && pmin[nid] != pmax[nid];
+    const int  t = (both && !ntouch[nid] && nlab[nid] == 0) ? 1 : 0;
+    two[nid] = t;
+    if(both) atomicAdd(count + (t ? 0 : 1), 1);
+}
+__global__ void k_piece_encode(int n, const int* piece, int* plab)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if(p >= n) return;
+    if(plab[p] < 0) plab[p] = -(2 + piece[p]);
 }
 __global__ void k_plabel(int n, const int* near, const double3* wn, int* plab)
 {
@@ -903,7 +1188,8 @@ __global__ void k_write_node_slots(int            pool,
                                    const int*     bh_wall = nullptr,   // LIQ_BDF2_WALL_BE: these nodes keep the implicit-Euler predictor
                                    const double*  node_w  = nullptr,   // LIQ_WB: consistent nodal weight; gravity acts on it, not on the deposited mass
                                    const double*  node_mfl = nullptr,  // LIQ_WB_MFLOOR: per-node extra inertia floor (x rho dx^3), weightless
-                                   int            air_grav = 0)       // LIQ_WB_AIRGRAV: nodes with deposited mass but no geometric weight (above the free surface) weigh their deposit
+                                   int            air_grav = 0,       // LIQ_WB_AIRGRAV: nodes with deposited mass but no geometric weight (above the free surface) weigh their deposit
+                                   double         sticky_y = -1e300)   // model 1: lattice nodes with y <= sticky_y are held fixed (sticky ground)
 {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
     if(s >= pool) return;
@@ -993,12 +1279,14 @@ __global__ void k_write_node_slots(int            pool,
                 m *= 1.0 + kk;
             }
         }
+        const bool sticky = x.y <= sticky_y;
+        if(sticky) { v = make_double3(0, 0, 0); xtn = x; }
         vert[slot]  = x;
         overt[slot] = x;
         vel[slot]   = v;
         xt[slot]    = xtn;
         mass[slot]  = m;
-        btype[slot] = 0;
+        btype[slot] = sticky ? 1 : 0;
     }
     else if(s < n_active + n_ghost_slots)
     {   // 2b private ghost corner: fixed at its lattice point this step
@@ -1146,7 +1434,9 @@ __global__ void k_vox_data(int           nact,
                            int*          vox_nodes,
                            double*       voxV,
                            double*       voxJb,
-                           int3*         voxijk)
+                           int3*         voxijk,
+                           int           copies = 0)   // two-field cutter CPIC: a copy-0 corner may be unused (only its side-1 copy
+                                                       // exists) when every particle of the cell has its own element (k_elastic_pp_*)
 {
     int v = blockIdx.x * blockDim.x + threadIdx.x;
     if(v >= nact) return;
@@ -1158,7 +1448,7 @@ __global__ void k_vox_data(int           nact,
         int a = (q >> 2) & 1, b = (q >> 1) & 1, cc = q & 1;
         int n = node_lin(i + a, j + b, k + cc, dims);
         int s = node_slot[n];
-        if(s < 0) LIQ_FBK(10);   // voxel corner without a node slot: silently rerouted to slot 0 (must stay 0)
+        if(s < 0 && !copies) LIQ_FBK(10);   // voxel corner without a node slot: silently rerouted to slot 0 (must stay 0)
         vox_nodes[8 * v + q] = base + (s < 0 ? 0 : s);
     }
     voxV[v]   = Vc[c];
@@ -1950,6 +2240,484 @@ __global__ void k_vox_assemble(int              nvox,
         }
 }
 
+
+// ============================================================================
+// model 1: elastic solid (fixed corotated) on the particle deformation gradient, cell-mean quadrature
+//   psi(F) = mu |F - R|_F^2 + lam/2 (J - 1)^2,  P = 2 mu (F - R) + lam (J - 1) cof(F)      (Unified-GIPC ConstitutiveModel 0)
+//   per active cell c with corner displacements u_q:  A = I + sum_q u_q g_q^T,  F_p = A F_p^n for every particle in the cell,
+//   E_c = sum_p V0_p psi(F_p);  dE/du_q = sum_p V0_p (P F_p^nT) g_q;  d2E/du_q du_r = g_q^T H_A g_r with
+//   H_A[(a,b),(c,d)] = sum_p V0_p sum_{e,f} F_p^n[b][e] F_p^n[d][f] dP/dF[(a,e),(c,f)]  (then PSD-projected, x dt^2).
+// ============================================================================
+struct CorotEval
+{
+    double psi;
+    double P[3][3];
+    double K[9][9];   // dP/dF, vec index 3a+b (row a, col b)
+};
+__device__ inline void corotated_eval(const double F[3][3], double mu, double lam, bool want_K, CorotEval& out)
+{
+    Eigen::Matrix3d Fm;
+    for(int a = 0; a < 3; ++a)
+        for(int b = 0; b < 3; ++b) Fm(a, b) = F[a][b];
+    Eigen::Vector3d S;
+    Eigen::Matrix3d U, V;
+    __GEIGEN__::math::qr_svd(Fm, S, U, V);
+    Eigen::Matrix3d R = U * V.transpose();
+    double          C[3][3];
+    cofactor3(F, C);
+    const double J  = F[0][0] * C[0][0] + F[0][1] * C[0][1] + F[0][2] * C[0][2];
+    const double d0 = S(0) - 1.0, d1 = S(1) - 1.0, d2 = S(2) - 1.0;
+    out.psi         = mu * (d0 * d0 + d1 * d1 + d2 * d2) + 0.5 * lam * (J - 1.0) * (J - 1.0);
+    for(int a = 0; a < 3; ++a)
+        for(int b = 0; b < 3; ++b) out.P[a][b] = 2.0 * mu * (F[a][b] - R(a, b)) + lam * (J - 1.0) * C[a][b];
+    if(!want_K) return;
+    // dR/dF: for dF = E_cd, Ahat = U^T E_cd V (Ahat_ij = U(c,i) V(d,j)), Omega_ij = (Ahat_ij - Ahat_ji) / (s_i + s_j), dR = U Omega V^T
+    double den[3][3];
+    for(int i = 0; i < 3; ++i)
+        for(int j = 0; j < 3; ++j)
+        {
+            double v   = S(i) + S(j);
+            den[i][j]  = (fabs(v) < 1e-8) ? (v < 0.0 ? -1e-8 : 1e-8) : v;
+        }
+    for(int c = 0; c < 3; ++c)
+        for(int d = 0; d < 3; ++d)
+        {
+            double Om[3][3];
+            for(int i = 0; i < 3; ++i)
+                for(int j = 0; j < 3; ++j)
+                    Om[i][j] = (i == j) ? 0.0 : (U(c, i) * V(d, j) - U(c, j) * V(d, i)) / den[i][j];
+            // dR = U Om V^T
+            for(int a = 0; a < 3; ++a)
+                for(int b = 0; b < 3; ++b)
+                {
+                    double acc = 0.0;
+                    for(int i = 0; i < 3; ++i)
+                        for(int j = 0; j < 3; ++j) acc += U(a, i) * Om[i][j] * V(b, j);
+                    out.K[3 * a + b][3 * c + d] = -2.0 * mu * acc;
+                }
+        }
+    for(int a = 0; a < 3; ++a)
+        for(int b = 0; b < 3; ++b)
+            for(int c = 0; c < 3; ++c)
+                for(int d = 0; d < 3; ++d)
+                {
+                    double dcof = 0.0;
+                    for(int n = 0; n < 3; ++n)
+                        for(int q = 0; q < 3; ++q)
+                        {
+                            double e1 = levi(a, c, n);
+                            if(e1 == 0.0) continue;
+                            double e2 = levi(b, d, q);
+                            if(e2 == 0.0) continue;
+                            dcof += e1 * e2 * F[n][q];
+                        }
+                    double v = out.K[3 * a + b][3 * c + d] + lam * C[a][b] * C[c][d] + lam * (J - 1.0) * dcof;
+                    if(a == c && b == d) v += 2.0 * mu;
+                    out.K[3 * a + b][3 * c + d] = v;
+                }
+}
+
+// broken (damaged) particle: residual fraction r of the fixed-corotated energy, plus the remaining (1 - r) lam/2 (J - 1)^2 in
+// compression (J < 1): r = 0 resists compression only (no shear, no tension); r > 0 keeps a soft solid, so a breaking particle
+// does not turn into a fluid jet under the blade (r = 0 runs ejected broken particles at ~2 m/s and stopped on invalid CCD steps)
+__device__ inline void broken_eval(const double F[3][3], double mu, double lam, double r, bool want_K, CorotEval& out)
+{
+    const double J = F[0][0] * (F[1][1] * F[2][2] - F[1][2] * F[2][1]) - F[0][1] * (F[1][0] * F[2][2] - F[1][2] * F[2][0])
+                     + F[0][2] * (F[1][0] * F[2][1] - F[1][1] * F[2][0]);
+    corotated_eval(F, r * mu, r * lam, want_K, out);
+    if(J < 1.0 && r < 1.0)
+    {
+        CorotEval c2;
+        corotated_eval(F, 0.0, (1.0 - r) * lam, want_K, c2);
+        out.psi += c2.psi;
+        for(int a = 0; a < 3; ++a)
+            for(int b = 0; b < 3; ++b) out.P[a][b] += c2.P[a][b];
+        if(want_K)
+            for(int i = 0; i < 9; ++i)
+                for(int j = 0; j < 9; ++j) out.K[i][j] += c2.K[i][j];
+    }
+}
+__device__ __forceinline__ bool node_disp(const int* nodes, const int3 ijk, const double3* vert, double dx, double3 org, double u[8][3])
+{   // displacement of the 8 cell corners from their grid positions
+    bool fin = true;
+    for(int q = 0; q < 8; ++q)
+    {
+        const int     a = (q >> 2) & 1, b = (q >> 1) & 1, c = q & 1;
+        const double3 x0 = make_double3(org.x + (ijk.x + a) * dx, org.y + (ijk.y + b) * dx, org.z + (ijk.z + c) * dx);
+        const double3 uq = d3sub(vert[nodes[q]], x0);
+        u[q][0] = uq.x; u[q][1] = uq.y; u[q][2] = uq.z;
+        fin = fin && d3finite(uq);
+    }
+    return fin;
+}
+// PSD test of a symmetric 9x9 matrix by LDL^T without pivoting (device code: Eigen's LDLT is host-only). True when every pivot
+// is >= -1e-12 max|diag| (positive semi-definite up to round-off); a negative pivot, or a vanishing pivot with a non-zero column
+// below it, returns false and the caller projects through the eigen solver.
+__device__ __forceinline__ bool psd9(const Eigen::Matrix<double, 9, 9>& M)
+{
+    double sc = 0.0;
+    for(int i = 0; i < 9; ++i) sc = fmax(sc, fabs(M(i, i)));
+    if(!(sc > 0.0)) return true;
+    const double tol = 1e-12 * sc;
+    double       L[9][9], D[9];
+    for(int j = 0; j < 9; ++j)
+    {
+        double d = M(j, j);
+        for(int k = 0; k < j; ++k) d -= L[j][k] * L[j][k] * D[k];
+        if(d < -tol) return false;
+        D[j] = d;
+        for(int i = j + 1; i < 9; ++i)
+        {
+            double t = M(i, j);
+            for(int k = 0; k < j; ++k) t -= L[i][k] * L[j][k] * D[k];
+            if(d <= tol)
+            {
+                if(fabs(t) > 1e-9 * sc) return false;
+                L[i][j] = 0.0;
+            }
+            else
+                L[i][j] = t / d;
+        }
+    }
+    return true;
+}
+// F_p(u) = A_p F_p^n, A_p = I + sum_q u_q g_q(x_p)^T (particle_grads)
+__device__ __forceinline__ void particle_F(const double u[8][3], const double g[8][3], const double* Fn, double F[3][3])
+{
+    double A[3][3];
+    for(int r = 0; r < 3; ++r)
+        for(int t = 0; t < 3; ++t) A[r][t] = (r == t) ? 1.0 : 0.0;
+    for(int q = 0; q < 8; ++q)
+        for(int r = 0; r < 3; ++r)
+            for(int t = 0; t < 3; ++t) A[r][t] += u[q][r] * g[q][t];
+    for(int a = 0; a < 3; ++a)
+        for(int b = 0; b < 3; ++b) F[a][b] = A[a][0] * Fn[0 * 3 + b] + A[a][1] * Fn[1 * 3 + b] + A[a][2] * Fn[2 * 3 + b];
+}
+
+__global__ void k_elastic_assemble(int              nvox,
+                                   const int*       vox_nodes,
+                                   const int3*      voxijk,
+                                   const double3*   vert,
+                                   double           dx,
+                                   double3          org,
+                                   int3             dims,
+                                   const int*       cstart,
+                                   const int*       cend,
+                                   const int*       pidx,
+                                   const double*    Fp,
+                                   const double*    Vp0,
+                                   double           mu,
+                                   double           lam,
+                                   double           dt,
+                                   int              fem_off,
+                                   int              global_offset,
+                                   Eigen::Matrix3d* vals,
+                                   int*             rows,
+                                   int*             cols,
+                                   const double3*   xp,
+                                   int              pq,
+                                   const int*       dmg = nullptr,
+                                   double           dres = 0.0,
+                                   const int*       cmask = nullptr,   // cutter CPIC masks (k_cut_mask): one field per side
+                                   const int*       skip = nullptr)    // two-field cutter CPIC: particles with their own element (k_elastic_pp_*)
+{   // per particle p of the cell: gradient dE/du_q += V0 (P F_n^T) g_qp, Hessian block (q, r) += g_qp^T H_p g_rp with
+    // H_p[(a,b),(c,d)] = V0 sum_{e,f} F_n[b][e] F_n[d][f] dP/dF[(a,e),(c,f)] made PSD per particle (LDLT test, eigen projection
+    // only when indefinite); with pq = 0 every g_qp is the cell-centre value and this reduces to the former cell-mean assembly
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if(v >= nvox) return;
+    const int* nodes = vox_nodes + 8 * v;
+    int        toff  = global_offset + 36 * v;
+    int        kk    = 0;
+    for(int q = 0; q < 8; ++q)
+        for(int r = q; r < 8; ++r)
+        {   // write all 36 slots (zero blocks keep the layout stable)
+            int row = nodes[q] + fem_off, col = nodes[r] + fem_off;
+            rows[toff + kk] = (row <= col) ? row : col;
+            cols[toff + kk] = (row <= col) ? col : row;
+            vals[toff + kk].setZero();
+            ++kk;
+        }
+    const int3 ijk = voxijk[v];
+    const int  c   = cell_lin(ijk.x, ijk.y, ijk.z, dims);
+    const int  st = cstart[c], en = cend[c];
+    if(st < 0 || en <= st) return;
+    double u[8][3];
+    if(!node_disp(nodes, ijk, vert, dx, org, u)) return;
+    double          fq[8][3];
+    Eigen::Matrix3d B[36];
+    for(int q = 0; q < 8; ++q) fq[q][0] = fq[q][1] = fq[q][2] = 0.0;
+    for(int i = 0; i < 36; ++i) B[i].setZero();
+    for(int e = st; e < en; ++e)
+    {
+        const int     p  = pidx[e];
+        if(skip && skip[p]) continue;
+        const double* Fn = Fp + 9 * p;
+        double        g[8][3], F[3][3], Nq[8];
+        masked_lin(xp[p], ijk, org, dx, pq, cmask ? cmask[p] : LIQ_MASK_ALL, Nq, g);
+        particle_F(u, g, Fn, F);
+        CorotEval co;
+        if(!(dmg && dmg[p]))
+            corotated_eval(F, mu, lam, true, co);
+        else
+            broken_eval(F, mu, lam, dres, true, co);
+        const double V0 = Vp0[p];
+        double       GA[3][3];
+        for(int a = 0; a < 3; ++a)
+            for(int b = 0; b < 3; ++b) GA[a][b] = V0 * (co.P[a][0] * Fn[3 * b + 0] + co.P[a][1] * Fn[3 * b + 1] + co.P[a][2] * Fn[3 * b + 2]);
+        for(int q = 0; q < 8; ++q)
+            for(int a = 0; a < 3; ++a) fq[q][a] += GA[a][0] * g[q][0] + GA[a][1] * g[q][1] + GA[a][2] * g[q][2];
+        Eigen::Matrix<double, 9, 9> HA;
+        for(int a = 0; a < 3; ++a)
+            for(int b = 0; b < 3; ++b)
+                for(int cc = 0; cc < 3; ++cc)
+                    for(int d = 0; d < 3; ++d)
+                    {
+                        double acc = 0.0;
+                        for(int ee = 0; ee < 3; ++ee)
+                            for(int f = 0; f < 3; ++f) acc += Fn[3 * b + ee] * Fn[3 * d + f] * co.K[3 * a + ee][3 * cc + f];
+                        HA(3 * a + b, 3 * cc + d) = V0 * acc;
+                    }
+        HA = 0.5 * (HA + HA.transpose().eval());
+        {
+            if(!psd9(HA))
+            {
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 9, 9>> es(HA);
+                Eigen::Matrix<double, 9, 9> D = Eigen::Matrix<double, 9, 9>::Zero();
+                for(int i = 0; i < 9; ++i)
+                    if(es.eigenvalues()[i] > 0.0) D(i, i) = es.eigenvalues()[i];
+                HA = es.eigenvectors() * D * es.eigenvectors().transpose();
+            }
+        }
+        int k2 = 0;
+        for(int q = 0; q < 8; ++q)
+            for(int r = q; r < 8; ++r)
+            {
+                for(int a = 0; a < 3; ++a)
+                    for(int cc = 0; cc < 3; ++cc)
+                    {
+                        double acc = 0.0;
+                        for(int b = 0; b < 3; ++b)
+                            for(int d = 0; d < 3; ++d) acc += g[q][b] * HA(3 * a + b, 3 * cc + d) * g[r][d];
+                        B[k2](a, cc) += acc;
+                    }
+                ++k2;
+            }
+    }
+    const double dt2 = dt * dt;
+    for(int q = 0; q < 8; ++q)
+        for(int a = 0; a < 3; ++a) binned_deposit(g_gbin + ((size_t)nodes[q] * 3 + a) * BINNED_K, dt2 * fq[q][a]);
+    kk = 0;
+    for(int q = 0; q < 8; ++q)
+        for(int r = q; r < 8; ++r)
+        {
+            const Eigen::Matrix3d Bd = dt2 * B[kk];
+            int row = nodes[q] + fem_off, col = nodes[r] + fem_off;
+            vals[toff + kk] = (row <= col) ? Bd : Eigen::Matrix3d(Bd.transpose());
+            ++kk;
+        }
+}
+
+__global__ void k_elastic_debug(int nvox, const int3* voxijk, int3 dims, const int* cstart, const int* cend, const int* pidx, const double* Fp,
+                                int* out_count, double* out_maxdev)
+{
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if(v >= nvox) return;
+    const int3 ijk = voxijk[v];
+    const int  c   = cell_lin(ijk.x, ijk.y, ijk.z, dims);
+    const int  st = cstart[c], en = cend[c];
+    if(st < 0 || en <= st) return;
+    atomicAdd(out_count, en - st);
+    double dev = 0.0;
+    for(int k = st; k < en; ++k)
+    {
+        const double* F = Fp + 9 * pidx[k];
+        for(int r = 0; r < 9; ++r) dev = fmax(dev, fabs(F[r] - ((r % 4 == 0) ? 1.0 : 0.0)));
+    }
+    atomicMax((unsigned long long*)out_maxdev, __double_as_longlong(dev));
+}
+
+__global__ void k_elastic_energy(int nvox, const int* vox_nodes, const int3* voxijk, const double3* vert, double dx, double3 org, int3 dims,
+                                 const int* cstart, const int* cend, const int* pidx, const double* Fp, const double* Vp0, double mu, double lam,
+                                 double* partial, const double3* xp, int pq, const int* dmg = nullptr, double dres = 0.0,
+                                 const int* cmask = nullptr, const int* skip = nullptr)
+{
+    extern __shared__ double sh[];
+    int    v = blockIdx.x * blockDim.x + threadIdx.x;
+    double e = 0.0;
+    if(v < nvox)
+    {
+        const int3 ijk = voxijk[v];
+        const int  c   = cell_lin(ijk.x, ijk.y, ijk.z, dims);
+        const int  st = cstart[c], en = cend[c];
+        if(st >= 0 && en > st)
+        {
+            double u[8][3];
+            if(node_disp(vox_nodes + 8 * v, ijk, vert, dx, org, u))
+            {
+                for(int k = st; k < en; ++k)
+                {
+                    const int p = pidx[k];
+                    if(skip && skip[p]) continue;
+                    double    g[8][3], F[3][3], Nq[8];
+                    masked_lin(xp[p], ijk, org, dx, pq, cmask ? cmask[p] : LIQ_MASK_ALL, Nq, g);
+                    particle_F(u, g, Fp + 9 * p, F);
+                    CorotEval co;
+                    if(!(dmg && dmg[p]))
+                        corotated_eval(F, mu, lam, false, co);
+                    else
+                        broken_eval(F, mu, lam, dres, false, co);
+                    e += Vp0[p] * co.psi;
+                }
+            }
+            else
+                e = 1e300;   // non-finite corner: reject the step in the line search
+        }
+    }
+    sh[threadIdx.x] = e;
+    __syncthreads();
+    for(int sN = blockDim.x / 2; sN > 0; sN >>= 1)
+    {
+        if(threadIdx.x < sN) sh[threadIdx.x] += sh[threadIdx.x + sN];
+        __syncthreads();
+    }
+    if(threadIdx.x == 0) partial[blockIdx.x] = sh[0];
+}
+
+// two-field cutter CPIC: the elastic element of a particle whose cell corners include a side-1 copy (k_cut_special). Same energy,
+// gradient and per-particle PSD Hessian as k_elastic_energy / k_elastic_assemble, on the 8 corner slots this particle uses (vnode).
+__device__ __forceinline__ bool pp_nodes(int p, const int3* pbase, const double3* xp, const int* node_slot, int base, int3 dims, const int* has,
+                                         const double3* X, const double3* nn, int stride, const int* plab, const int* nlab, int nodes[8])
+{
+    const int3 b = pbase[p];
+    for(int q = 0; q < 8; ++q)
+    {
+        const int nid = vnode(node_lin(b.x + ((q >> 2) & 1), b.y + ((q >> 1) & 1), b.z + (q & 1), dims), xp[p], has, X, nn, stride, plab[p], nlab);
+        const int sl  = node_slot[nid];
+        if(sl < 0) return false;   // must not happen: the particle's own P2G activated every copy it uses
+        nodes[q] = base + sl;
+    }
+    return true;
+}
+__global__ void k_elastic_pp_energy(int nsp, const int* splist, const int3* pbase, const double3* xp, const int* node_slot, int base, int3 dims,
+                                    const int* has, const double3* X, const double3* nn, int stride, const int* plab, const int* nlab,
+                                    const double3* vert, double dx, double3 org, const double* Fp, const double* Vp0, double mu, double lam,
+                                    int pq, const int* dmg, double dres, double* partial)
+{
+    extern __shared__ double sh[];
+    int    k = blockIdx.x * blockDim.x + threadIdx.x;
+    double e = 0.0;
+    if(k < nsp)
+    {
+        const int p = splist[k];
+        int       nodes[8];
+        double    u[8][3];
+        if(!pp_nodes(p, pbase, xp, node_slot, base, dims, has, X, nn, stride, plab, nlab, nodes) || !node_disp(nodes, pbase[p], vert, dx, org, u))
+            e = 1e300;
+        else
+        {
+            double g[8][3], F[3][3];
+            particle_grads(xp[p], pbase[p], org, dx, pq, g);
+            particle_F(u, g, Fp + 9 * p, F);
+            CorotEval co;
+            if(!(dmg && dmg[p]))
+                corotated_eval(F, mu, lam, false, co);
+            else
+                broken_eval(F, mu, lam, dres, false, co);
+            e = Vp0[p] * co.psi;
+        }
+    }
+    sh[threadIdx.x] = e;
+    __syncthreads();
+    for(int sN = blockDim.x / 2; sN > 0; sN >>= 1)
+    {
+        if(threadIdx.x < sN) sh[threadIdx.x] += sh[threadIdx.x + sN];
+        __syncthreads();
+    }
+    if(threadIdx.x == 0) partial[blockIdx.x] = sh[0];
+}
+__global__ void k_elastic_pp_assemble(int nsp, const int* splist, const int3* pbase, const double3* xp, const int* node_slot, int base, int3 dims,
+                                      const int* has, const double3* X, const double3* nn, int stride, const int* plab, const int* nlab,
+                                      const double3* vert, double dx, double3 org, const double* Fp, const double* Vp0, double mu, double lam,
+                                      int pq, const int* dmg, double dres, double dt, int fem_off, int global_offset, Eigen::Matrix3d* vals,
+                                      int* rows, int* cols)
+{
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if(k >= nsp) return;
+    const int p    = splist[k];
+    int       toff = global_offset + 36 * k;
+    int       nodes[8];
+    const bool ok = pp_nodes(p, pbase, xp, node_slot, base, dims, has, X, nn, stride, plab, nlab, nodes);
+    int kk = 0;
+    for(int q = 0; q < 8; ++q)
+        for(int r = q; r < 8; ++r)
+        {   // all 36 slots written (a failed lookup leaves zero blocks on the pool's first diagonal)
+            int row = base + fem_off, col = base + fem_off;
+            if(ok) { row = nodes[q] + fem_off; col = nodes[r] + fem_off; }
+            rows[toff + kk] = (row <= col) ? row : col;
+            cols[toff + kk] = (row <= col) ? col : row;
+            vals[toff + kk].setZero();
+            ++kk;
+        }
+    if(!ok) { LIQ_FBK(11); return; }
+    const int3 ijk = pbase[p];
+    double     u[8][3];
+    if(!node_disp(nodes, ijk, vert, dx, org, u)) return;
+    const double* Fn = Fp + 9 * p;
+    double        g[8][3], F[3][3];
+    particle_grads(xp[p], ijk, org, dx, pq, g);
+    particle_F(u, g, Fn, F);
+    CorotEval co;
+    if(!(dmg && dmg[p]))
+        corotated_eval(F, mu, lam, true, co);
+    else
+        broken_eval(F, mu, lam, dres, true, co);
+    const double V0 = Vp0[p];
+    double       GA[3][3];
+    for(int a = 0; a < 3; ++a)
+        for(int b = 0; b < 3; ++b) GA[a][b] = V0 * (co.P[a][0] * Fn[3 * b + 0] + co.P[a][1] * Fn[3 * b + 1] + co.P[a][2] * Fn[3 * b + 2]);
+    Eigen::Matrix<double, 9, 9> HA;
+    for(int a = 0; a < 3; ++a)
+        for(int b = 0; b < 3; ++b)
+            for(int cc = 0; cc < 3; ++cc)
+                for(int d = 0; d < 3; ++d)
+                {
+                    double acc = 0.0;
+                    for(int ee = 0; ee < 3; ++ee)
+                        for(int f = 0; f < 3; ++f) acc += Fn[3 * b + ee] * Fn[3 * d + f] * co.K[3 * a + ee][3 * cc + f];
+                    HA(3 * a + b, 3 * cc + d) = V0 * acc;
+                }
+    HA = 0.5 * (HA + HA.transpose().eval());
+    if(!psd9(HA))
+    {
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 9, 9>> es(HA);
+        Eigen::Matrix<double, 9, 9> D = Eigen::Matrix<double, 9, 9>::Zero();
+        for(int i = 0; i < 9; ++i)
+            if(es.eigenvalues()[i] > 0.0) D(i, i) = es.eigenvalues()[i];
+        HA = es.eigenvectors() * D * es.eigenvectors().transpose();
+    }
+    const double dt2 = dt * dt;
+    for(int q = 0; q < 8; ++q)
+        for(int a = 0; a < 3; ++a)
+            binned_deposit(g_gbin + ((size_t)nodes[q] * 3 + a) * BINNED_K, dt2 * (GA[a][0] * g[q][0] + GA[a][1] * g[q][1] + GA[a][2] * g[q][2]));
+    kk = 0;
+    for(int q = 0; q < 8; ++q)
+        for(int r = q; r < 8; ++r)
+        {
+            Eigen::Matrix3d Bm;
+            for(int a = 0; a < 3; ++a)
+                for(int cc = 0; cc < 3; ++cc)
+                {
+                    double acc = 0.0;
+                    for(int b = 0; b < 3; ++b)
+                        for(int d = 0; d < 3; ++d) acc += g[q][b] * HA(3 * a + b, 3 * cc + d) * g[r][d];
+                    Bm(a, cc) = dt2 * acc;
+                }
+            int row = nodes[q] + fem_off, col = nodes[r] + fem_off;
+            vals[toff + kk] = (row <= col) ? Bm : Eigen::Matrix3d(Bm.transpose());
+            ++kk;
+        }
+}
+
 // CPIC bookkeeping: the voxel (pressure) force the fluid exerts on the FIXED ghost nodes = the part of the liquid load that a
 // Dirichlet ghost absorbs instead of the wall it stands in. Reported so the support-force budget closes (acceptance test 1).
 __global__ void k_vox_ghost_force(int nvox, const int* vox_nodes, const double* voxV, const double* voxJb, const int3* voxijk, const double3* vert,
@@ -2466,7 +3234,20 @@ __global__ void k_g2p(int            n,
                       const double*  fl_vg  = nullptr,    //   inactive corners otherwise pull the particle's velocity and J update toward rest
                       int            jcell  = 0,          // LIQ_G2P_JCELL: J update = the volume ratio of the particle's OWN element over the step
                       const double3* jc_a   = nullptr,    //   (full: det(I + dt sum v_q g_q^T); cut: 1 + dt sum a_q.v_q / V_g) instead of the interpolated C
-                      int            fluid_only = 0)     // LIQ_G2P_FLUID proper (the map may be passed for JCELL alone)
+                      int            fluid_only = 0,      // LIQ_G2P_FLUID proper (the map may be passed for JCELL alone)
+                      double*        Fp = nullptr,         // model 1: F_p <- (I + dt grad v) F_p, J_p = det F_p
+                      double         pl_stretch = 0.0,     // model 1 plasticity (LiquidParams::pl_*): return mapping on the committed F_p
+                      double         pl_compress = 0.0,
+                      double         pl_yield = 0.0,
+                      int            el_pq = 1,            // model 1: per-particle quadrature (particle_grads), 0 = cell-mean
+                      int            el_lin = 0,           // model 1: particles move with their own cell's trilinear field (see below)
+                      int*           dmg = nullptr,        // model 1 damage flags (LiquidParams::pl_damage), set here, never cleared
+                      double         pl_damage = 0.0,
+                      double*        epl = nullptr,        // model 1 accumulated equivalent plastic strain (LiquidParams::pl_dmg_eps)
+                      double         pl_dmg_eps = 0.0,
+                      const int*     touch = nullptr,      // model 1 cutter gate: damage only where touch[p] (LiquidParams::cut_v0)
+                      int            cut_masks = 0,        // model 1 linear transfer: pmask / pwinv are cutter CPIC masks (k_cut_mask)
+                      const double*  dmg_scale = nullptr)  // model 1: per-particle factor on pl_damage (set_particle_material)
 {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
     if(p >= n) return;
@@ -2484,7 +3265,8 @@ __global__ void k_g2p(int            n,
     const int    mask = pmask ? pmask[p] : LIQ_MASK_ALL;
     const double winv = pwinv ? pwinv[p] : 1.0;
     double       jr_sum = 0.0, jr_w = 0.0;   // LIQ_G2P_JCELL=2
-    if(mask == LIQ_MASK_ALL)
+    const int    cmask = (cut_masks && Fp && el_lin) ? mask : LIQ_MASK_ALL;   // model 1: its own masked linear transfer below
+    if(mask == LIQ_MASK_ALL || (cut_masks && Fp && el_lin))
     {   // unmasked: the original cell-centre route (velocity = centre interpolation of the 8-corner averages,
         // affine velocity = centre interpolation of the cell-centre gradients)
         for(int a = 0; a < 2; ++a)
@@ -2667,6 +3449,31 @@ __global__ void k_g2p(int            n,
                     for(int r = 0; r < 9; ++r) Cn[r] += w * G[r];
                 }
     }
+    if(Fp && el_lin)
+    {   // model 1, linear transfer: the particle moves with the trilinear interpolation of its own cell's 8 node velocities, the
+        // field whose gradient (particle_grads) updates F_p. The two-hop cell-centre velocity above moved particles in ways
+        // F_p did not register: a 2 mm-grid elastic body compacted under gravity with max|F - I| ~ 0.006, independent of E.
+        int ci = (int)floor((x.x - org.x) / dx), cj = (int)floor((x.y - org.y) / dx), ck = (int)floor((x.z - org.z) / dx);
+        ci = max(0, min(dims.x - 1, ci)); cj = max(0, min(dims.y - 1, cj)); ck = max(0, min(dims.z - 1, ck));
+        double gq[8][3], Nq[8];
+        masked_lin(x, make_int3(ci, cj, ck), org, dx, 1, cmask, Nq, gq);   // cutter CPIC: the corners on the particle's side only
+        vn = vo = make_double3(0, 0, 0);
+#pragma unroll
+        for(int r = 0; r < 9; ++r) Cn[r] = 0.0;
+        for(int q = 0; q < 8; ++q)
+        {
+            const int    a = (q >> 2) & 1, b = (q >> 1) & 1, c = q & 1;
+            const double N = Nq[q];
+            if(N == 0.0 && gq[q][0] == 0.0 && gq[q][1] == 0.0 && gq[q][2] == 0.0) continue;
+            const int    nid = vnode(node_lin(ci + a, cj + b, ck + c, dims), x, nref_has, nref_X, nref_n, stride, plabel ? plabel[p] : -1, nlab);
+            const double3 v = nflag[nid] ? vi[nid] : make_double3(0, 0, 0);
+            vn = d3add(vn, d3scale(v, N));
+            if(flip > 0.0 && nflag[nid]) vo = d3add(vo, d3scale(vi_old[nid], N));
+            const double va[3] = {v.x, v.y, v.z};
+            for(int r = 0; r < 3; ++r)
+                for(int t = 0; t < 3; ++t) Cn[3 * r + t] += va[r] * gq[q][t];
+        }
+    }
     // J update: exact determinant of (I + dt C)
     double M[3][3];
     for(int r = 0; r < 3; ++r)
@@ -2776,12 +3583,125 @@ __global__ void k_g2p(int            n,
 #pragma unroll
     for(int r = 0; r < 9; ++r) Cp[9 * p + r] = apic ? apic_ratio * (vi_vel ? Cn2[r] : Cn[r]) : 0.0;
     Jp[p] = J;
+    if(Fp)
+    {   // elastic solid: commit F_p <- A_p F_p with the SAME map the energy/assembly used (A_p = I + sum_q dt v_q g_q(x_p)^T over
+        // the containing cell, g at the particle (el_pq) or at the cell centre), so the committed state is exactly the converged
+        // trial state (no ratchet from neighbouring empty cells)
+        double* Fo = Fp + 9 * p;
+        double  Acell[3][3];
+        for(int r = 0; r < 3; ++r)
+            for(int t = 0; t < 3; ++t) Acell[r][t] = (r == t) ? 1.0 : 0.0;
+        {
+            int ci = (int)floor((x.x - org.x) / dx), cj = (int)floor((x.y - org.y) / dx), ck = (int)floor((x.z - org.z) / dx);
+            ci = max(0, min(dims.x - 1, ci)); cj = max(0, min(dims.y - 1, cj)); ck = max(0, min(dims.z - 1, ck));
+            double gp[8][3], Np[8];
+            masked_lin(x, make_int3(ci, cj, ck), org, dx, el_pq, el_lin ? cmask : LIQ_MASK_ALL, Np, gp);
+            for(int q = 0; q < 8; ++q)
+            {
+                const int     a = (q >> 2) & 1, b = (q >> 1) & 1, c = q & 1;
+                const double3 vq = vi[vnode(node_lin(ci + a, cj + b, ck + c, dims), x, nref_has, nref_X, nref_n, stride, plabel ? plabel[p] : -1, nlab)];
+                const double  uq[3] = {dt * vq.x, dt * vq.y, dt * vq.z};
+                for(int r = 0; r < 3; ++r)
+                    for(int t = 0; t < 3; ++t) Acell[r][t] += uq[r] * gp[q][t];
+            }
+        }
+        double  Fn9[9];
+        for(int r = 0; r < 3; ++r)
+            for(int t = 0; t < 3; ++t) Fn9[3 * r + t] = Acell[r][0] * Fo[t] + Acell[r][1] * Fo[3 + t] + Acell[r][2] * Fo[6 + t];
+        bool ok = true;
+        for(int r = 0; r < 9; ++r) ok = ok && isfinite(Fn9[r]);
+        if(ok)
+            for(int r = 0; r < 9; ++r) Fo[r] = Fn9[r];
+        if(ok && dmg && pl_damage > 0.0 && !dmg[p] && (!touch || touch[p]))
+        {   // damage: a particle whose largest principal stretch exceeds 1 + pl_damage breaks for good (tested on the trial state,
+            // before any plastic clamp); a broken particle keeps pl_dmg_res of its energy + full compression (broken_eval)
+            Eigen::Matrix3d Fm;
+            for(int r = 0; r < 3; ++r)
+                for(int t = 0; t < 3; ++t) Fm(r, t) = Fo[3 * r + t];
+            Eigen::Vector3d S;
+            Eigen::Matrix3d U, V;
+            __GEIGEN__::math::qr_svd(Fm, S, U, V);
+            if(fmax(fabs(S(0)), fmax(fabs(S(1)), fabs(S(2)))) > 1.0 + pl_damage * (dmg_scale ? dmg_scale[p] : 1.0)) dmg[p] = 1;
+        }
+        if(ok && (pl_stretch > 0.0 || pl_compress > 0.0 || pl_yield > 0.0))
+        {   // plasticity: keep only the elastic part F_e = U S' V^T of the committed state (the plastic part is not needed by the
+            // fixed-corotated energy). pl_yield: von Mises on the Hencky strain, |dev ln S| <= pl_yield; pl_stretch / pl_compress:
+            // principal stretches clamped to [1 - pl_compress, 1 + pl_stretch] (tension cut-off = the material tears open)
+            Eigen::Matrix3d Fm;
+            for(int r = 0; r < 3; ++r)
+                for(int t = 0; t < 3; ++t) Fm(r, t) = Fo[3 * r + t];
+            Eigen::Vector3d S;
+            Eigen::Matrix3d U, V;
+            __GEIGEN__::math::qr_svd(Fm, S, U, V);
+            bool changed = false;
+            double e0[3];   // trial Hencky strains: the return mapping's change is the plastic strain increment (ductile damage)
+            for(int i = 0; i < 3; ++i) e0[i] = log(fmax(fabs(S(i)), 1e-6));
+            if(pl_yield > 0.0)
+            {
+                double e[3], m = 0.0;
+                for(int i = 0; i < 3; ++i)
+                {
+                    e[i] = log(fmax(fabs(S(i)), 1e-6));
+                    m += e[i] / 3.0;
+                }
+                const double dn = sqrt((e[0] - m) * (e[0] - m) + (e[1] - m) * (e[1] - m) + (e[2] - m) * (e[2] - m));
+                if(dn > pl_yield)
+                {
+                    for(int i = 0; i < 3; ++i) S(i) = exp(m + (e[i] - m) * pl_yield / dn);
+                    changed = true;
+                }
+            }
+            for(int i = 0; i < 3; ++i)
+            {
+                double s = S(i);
+                if(pl_stretch > 0.0) s = fmin(s, 1.0 + pl_stretch);
+                if(pl_compress > 0.0) s = fmax(s, 1.0 - pl_compress);
+                changed = changed || s != S(i);
+                S(i) = s;
+            }
+            if(changed && epl)
+            {   // ductile damage: accumulate the equivalent plastic strain sqrt(2/3) |delta ln S|; past pl_dmg_eps the particle
+                // breaks for good (the material the knife edge shears through, while the bulk around it stays intact)
+                double de = 0.0;
+                for(int i = 0; i < 3; ++i)
+                {
+                    const double d = e0[i] - log(fmax(fabs(S(i)), 1e-6));
+                    de += d * d;
+                }
+                epl[p] += sqrt(2.0 / 3.0 * de);
+                if(dmg && pl_dmg_eps > 0.0 && epl[p] > pl_dmg_eps && (!touch || touch[p])) dmg[p] = 1;
+            }
+            if(changed)
+            {
+                const Eigen::Matrix3d Fe = U * S.asDiagonal() * V.transpose();
+                for(int r = 0; r < 3; ++r)
+                    for(int t = 0; t < 3; ++t) Fo[3 * r + t] = Fe(r, t);
+            }
+        }
+        Jp[p] = Fo[0] * (Fo[4] * Fo[8] - Fo[5] * Fo[7]) - Fo[1] * (Fo[3] * Fo[8] - Fo[5] * Fo[6]) + Fo[2] * (Fo[3] * Fo[7] - Fo[4] * Fo[6]);
+    }
 }
 
 __global__ void k_particle_stencil(int n, const double3* xp, double3 org, double dx, int3 dims, int3* pbase, double3* pfrac)
 {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
     if(p >= n) return;
+    if(g_liq_lin)
+    {   // linear transfer: the containing cell and the position in it
+        const double3 x = xp[p];
+        const double  r[3] = {(x.x - org.x) / dx, (x.y - org.y) / dx, (x.z - org.z) / dx};
+        const int     nd[3] = {dims.x, dims.y, dims.z};
+        int           b[3];
+        double        f[3];
+        for(int a = 0; a < 3; ++a)
+        {
+            b[a] = max(0, min(nd[a] - 1, (int)floor(r[a])));
+            f[a] = fmin(1.0, fmax(0.0, r[a] - b[a]));
+        }
+        pbase[p] = make_int3(b[0], b[1], b[2]);
+        pfrac[p] = make_double3(f[0], f[1], f[2]);
+        return;
+    }
     CentreStencil s = centre_stencil(xp[p], org, dx, dims);
     pbase[p] = make_int3(s.b[0], s.b[1], s.b[2]);
     pfrac[p] = make_double3(s.w[0][1], s.w[1][1], s.w[2][1]);
@@ -2936,6 +3856,16 @@ __global__ void k_contact_scan(int nblk, const int* rows, const int* cols, const
         return;
     }
     atomicAdd(&counters[0], 1);
+}
+// cutter gate: a particle with a contact block against the cutter body's vertices [v0, v1) is marked for good (the blade has
+// touched it); k_g2p then lets only marked particles break, so the damage stays in the band the blade sweeps
+__global__ void k_cutter_touch(int nblk, const int* rows, const int* cols, int pbase_v, int n_particles, int v0, int v1, int* touch)
+{
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if(b >= nblk) return;
+    int r = rows[b], c = cols[b];
+    if(r >= pbase_v && r < pbase_v + n_particles && c >= v0 && c < v1) touch[r - pbase_v] = 1;
+    if(c >= pbase_v && c < pbase_v + n_particles && r >= v0 && r < v1) touch[c - pbase_v] = 1;
 }
 // pass 2a: emit cross blocks (t, p) -> (t, node_i) * W_i
 __global__ void k_emit_cross(int nblk, const int* rows, const int* cols, const Eigen::Matrix3d* vals, int pbase_v, int n_particles,
@@ -4290,6 +5220,38 @@ LiquidSystem::~LiquidSystem() { free_device(); }
 void LiquidSystem::configure(const LiquidParams& p, const std::vector<double3>& x0, double pv)
 {
     P               = p;
+    if(P.model == 1)
+    {   // elastic solid: no liquid-only regularisation, sleeping, re-anchoring or surface tension
+        liquid_require(P.young > 0.0 && std::isfinite(P.young) && P.poisson > -1.0 && P.poisson < 0.5, "elastic model: young must be positive and -1 < poisson < 0.5");
+        P.mu_e       = P.young / (2.0 * (1.0 + P.poisson));
+        P.lam_e      = P.young * P.poisson / ((1.0 + P.poisson) * (1.0 - 2.0 * P.poisson));
+        P.push_apart = 0.0;
+        P.j_mode     = 0;
+        P.st_gamma = P.sti_gamma = P.stm_sigma = 0.0;
+        P.rest_damp = P.sleep_v = P.isl_v = P.rest_k = 0.0;
+        P.stick_h    = 0.0;
+        P.ug         = 0;   // UG mode is water-only (model 0); model 1 uses the main-path elastic/plastic/damage/cutting grid
+        printf("[liquid] model 1 (elastic, fixed corotated): E %.3g Pa, nu %.3f -> mu %.3g, lambda %.3g\n", P.young, P.poisson, P.mu_e, P.lam_e);
+        P.pl_stretch  = liquid_env("LIQ_PL_STRETCH", P.pl_stretch);
+        P.pl_compress = liquid_env("LIQ_PL_COMPRESS", P.pl_compress);
+        P.pl_yield    = liquid_env("LIQ_PL_YIELD", P.pl_yield);
+        P.el_pq       = (int)liquid_env("LIQ_EL_PQ", P.el_pq);
+        P.el_lin      = (int)liquid_env("LIQ_EL_LIN", P.el_lin);
+        P.pl_damage   = liquid_env("LIQ_PL_DAMAGE", P.pl_damage);
+        P.pl_dmg_res  = liquid_env("LIQ_PL_DMG_RES", P.pl_dmg_res);
+        P.pl_dmg_eps  = liquid_env("LIQ_PL_DMG_EPS", P.pl_dmg_eps);
+        if(P.pl_dmg_eps > 0.0) printf("[liquid] model 1 ductile damage: a particle breaks for good when its accumulated plastic strain exceeds %.4g\n", P.pl_dmg_eps);
+        if(P.cut_v0 >= 0) printf("[liquid] model 1 cutter gate: only particles touched by vertices [%d, %d) may break\n", P.cut_v0, P.cut_v1);
+        if(P.pl_damage > 0.0) printf("[liquid] model 1 damage: broken particles keep %.3g of the elastic energy (+ full compression)\n", P.pl_dmg_res);
+        if(P.pl_damage > 0.0) printf("[liquid] model 1 damage: a particle breaks for good when its largest principal stretch exceeds %.4f\n", 1.0 + P.pl_damage);
+        printf("[liquid] model 1 particle transfer: %s\n", P.el_lin ? "linear (own cell's trilinear field)" : "two-hop cell-centre");
+        printf("[liquid] model 1 quadrature: %s\n", P.el_pq ? "per particle (trilinear gradients at each particle)" : "cell-mean (one point per cell)");
+        liquid_require(P.pl_stretch >= 0.0 && P.pl_compress >= 0.0 && P.pl_compress < 1.0 && P.pl_yield >= 0.0,
+                       "elastic model plasticity: pl_stretch, pl_yield >= 0 and 0 <= pl_compress < 1");
+        if(P.pl_stretch > 0.0 || P.pl_compress > 0.0 || P.pl_yield > 0.0)
+            printf("[liquid] model 1 plasticity: principal stretch in [%.4f, %.4f] (0 = no bound), von Mises |dev ln S| <= %.4g (0 = off)\n",
+                   P.pl_compress > 0.0 ? 1.0 - P.pl_compress : 0.0, P.pl_stretch > 0.0 ? 1.0 + P.pl_stretch : 0.0, P.pl_yield);
+    }
     P.tension_ratio = liquid_env("LIQ_TENSION", P.tension_ratio);
     P.vbar = liquid_env("LIQ_VOX_BAR", P.vbar);
     P.vbar_k = liquid_env("LIQ_VOX_BAR_K", P.vbar_k);
@@ -4355,6 +5317,9 @@ void LiquidSystem::configure(const LiquidParams& p, const std::vector<double3>& 
     P.cpic_fields = liquid_env("LIQ_CPIC_FIELDS", P.cpic_fields);
     liquid_require(P.cpic_fields == 1 || P.cpic_fields == 2, "LIQ_CPIC_FIELDS must be 1 or 2");
     P.cpic_pghost = liquid_env("LIQ_CPIC_PGHOST", P.cpic_pghost);
+    P.cut_fields = (int)liquid_env("LIQ_CUT_FIELDS", P.cut_fields);
+    liquid_require(P.cut_fields == 1 || (P.cut_fields == 2 && P.model == 1 && P.el_lin && !P.cpic),
+                   "LIQ_CUT_FIELDS must be 1, or 2 for a model-1 solid with linear transfer (LIQ_EL_LIN=1) and without LIQ_CPIC");
     P.wfc_k = liquid_env("LIQ_WFC_K", P.wfc_k);
     P.wfc_r = liquid_env("LIQ_WFC_R", P.wfc_r);
     P.gp = liquid_env("LIQ_GP", P.gp);
@@ -4505,6 +5470,7 @@ void LiquidSystem::configure(const LiquidParams& p, const std::vector<double3>& 
     P.ug_rep_r0   = liquid_env("LIQ_UG_REP_R0", P.ug_rep_r0);
     liquid_require(finite_nonnegative(P.ug_rep) && finite_positive(P.ug_rep_r0) && P.ug_rep_r0 < 1.0, "LIQ_UG_REP must be nonnegative and LIQ_UG_REP_R0 in (0, 1) seed spacings");
     liquid_require(P.ug == 0 || P.ug == 1, "LIQ_UG must be 0 or 1");
+    liquid_require(!(P.ug && P.model != 0), "LIQ_UG is only supported for model 0 (water)");
     liquid_require(P.ug_bspline == 0 || P.ug_bspline == 1, "LIQ_UG_BSPLINE must be 0 or 1");
     liquid_require(finite_nonnegative(P.ug_reanchor) && P.ug_reanchor <= 1.0, "LIQ_UG_REANCHOR must be in [0, 1]");
     liquid_require(finite_nonnegative(P.ug_feasible) && P.ug_feasible <= 1.0, "LIQ_UG_FEASIBLE must be in [0, 1]");
@@ -4546,7 +5512,7 @@ void LiquidSystem::configure(const LiquidParams& p, const std::vector<double3>& 
         liquid_require(v == 0 || v == 1, "liquid boolean options must be 0 or 1");
     n_cells = checked_grid_count(P.dims.x, P.dims.y, P.dims.z);
     n_nodes = checked_grid_count(P.dims.x, P.dims.y, P.dims.z, 1);
-    n_vnodes = (P.cpic && P.cpic_fields == 2) ? 2 * n_nodes : n_nodes;
+    n_vnodes = ((P.cpic && P.cpic_fields == 2) || P.cut_fields == 2) ? 2 * n_nodes : n_nodes;
     if(P.j_mode == 4)
         liquid_require(n_cells <= std::numeric_limits<int>::max() / 64, "fill reconstruction exceeds 32-bit sub-grid indexing");
     h_x0            = x0;
@@ -4626,6 +5592,19 @@ void LiquidSystem::alloc_device()
     CUDA_SAFE_CALL(cudaMemcpy(d_Jp, ones.data(), n * sizeof(double), cudaMemcpyHostToDevice));
     CUDA_SAFE_CALL(cudaMemcpy(d_mp, mp.data(), n * sizeof(double), cudaMemcpyHostToDevice));
     CUDA_SAFE_CALL(cudaMemcpy(d_Vp0, vp0.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+    if(P.model == 1)
+    {
+        std::vector<double> I9((size_t)n * 9, 0.0);
+        for(int i = 0; i < n; ++i) I9[9 * (size_t)i + 0] = I9[9 * (size_t)i + 4] = I9[9 * (size_t)i + 8] = 1.0;
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_Fp, (size_t)n * 9 * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemcpy(d_Fp, I9.data(), (size_t)n * 9 * sizeof(double), cudaMemcpyHostToDevice));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_dmg, (size_t)n * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMemset(d_dmg, 0, (size_t)n * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_epl, (size_t)n * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemset(d_epl, 0, (size_t)n * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_touch, (size_t)n * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMemset(d_touch, 0, (size_t)n * sizeof(int)));
+    }
 
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_mc, n_cells * sizeof(double)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_mvc, n_cells * sizeof(double3)));
@@ -4704,6 +5683,7 @@ void LiquidSystem::alloc_device()
       CUDA_SAFE_CALL(cudaMemcpy(d_pmask, all.data(), n * sizeof(int), cudaMemcpyHostToDevice));
       CUDA_SAFE_CALL(cudaMemcpy(d_pwinv, one.data(), n * sizeof(double), cudaMemcpyHostToDevice)); }
     { int* fp = d_fallback; CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_liq_fbk, &fp, sizeof(int*))); }
+    { int lin = (P.model == 1 && P.el_lin) ? 1 : 0; CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_liq_lin, &lin, sizeof(int))); }
     CUDA_SAFE_CALL(cudaMemset(d_pflag, 0, n * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_stuck, n * sizeof(int)));
     CUDA_SAFE_CALL(cudaMemset(d_stuck, 0, n * sizeof(int)));
@@ -4906,6 +5886,20 @@ void LiquidSystem::set_containers(const std::vector<LiquidContainer>& c, const d
 
 void LiquidSystem::free_device()
 {
+    if(d_Fp) { cudaFree(d_Fp); d_Fp = nullptr; }
+    if(d_dmg) { cudaFree(d_dmg); d_dmg = nullptr; }
+    if(d_Vel) { cudaFree(d_Vel); d_Vel = nullptr; }
+    if(d_dscale) { cudaFree(d_dscale); d_dscale = nullptr; }
+    if(d_epl) { cudaFree(d_epl); d_epl = nullptr; }
+    if(d_cut_edge) { cudaFree(d_cut_edge); d_cut_edge = nullptr; cut_edge_cap = 0; }
+    if(d_cut_count) { cudaFree(d_cut_count); d_cut_count = nullptr; }
+    if(d_cut_special) { cudaFree(d_cut_special); d_cut_special = nullptr; }
+    for(int** q : {&d_piece, &d_ptouch, &d_node_pmin, &d_node_pmax, &d_node_touch, &d_node_two})
+        if(*q) { cudaFree(*q); *q = nullptr; }
+    piece_on = false;
+    if(d_cut_splist) { cudaFree(d_cut_splist); d_cut_splist = nullptr; }
+    if(d_cut_red) { cudaFree(d_cut_red); d_cut_red = nullptr; }
+    if(d_touch) { cudaFree(d_touch); d_touch = nullptr; }
     if(d_ptet) { cudaFree(d_ptet); d_ptet = nullptr; }
     if(d_pbary) { cudaFree(d_pbary); d_pbary = nullptr; }
     if(d_tet_cnt) { cudaFree(d_tet_cnt); d_tet_cnt = nullptr; }
@@ -5247,6 +6241,7 @@ void LiquidSystem::pre_step(device_TetraData& m, double dt, double3 gravity)
         }
         push_apart_pass();
     }
+    if(P.model == 1) build_neighbor_grid();   // elastic: per-cell particle lists for the energy / assembly kernels
     if(pump_r > 0.0 && pump_mode == 2)
     {   // chamber pressure -> column: census, gas state, 1-DOF implicit axial update
         if(!d_pump_red) CUDA_SAFE_CALL(cudaMalloc((void**)&d_pump_red, 4 * sizeof(double)));
@@ -5369,6 +6364,56 @@ void LiquidSystem::pre_step(device_TetraData& m, double dt, double3 gravity)
         return;
     }
     if((P.wfc || P.cpic) && d_faces && n_faces > 0) wall_geometry(m);   // nearest wall per particle (+ masks), step-start solid positions
+    if(cut_on || piece_on)
+    {   // cutter CPIC (set_cut_plane): masks from the step-start positions and the cutter pose given for this step
+        CutPlaneDev cp;
+        for(int i = 0; i < 9; ++i) cp.M[i] = cut_M[i];
+        for(int i = 0; i < 3; ++i) cp.t[i] = cut_t[i];
+        cp.zm = cut_zm; cp.s0 = cut_s0; cp.ds = cut_ds; cp.lead = cut_lead; cp.band = cut_band; cp.K = cut_on ? cut_K : 0;
+        CUDA_SAFE_CALL(cudaMemsetAsync(d_cut_count, 0, 2 * sizeof(int)));
+        if(P.cut_fields == 2)
+        {   // two fields: side labels, node labels, the two-sided nodes' reference plane, and the particles that need their own element
+            if(cut_on) k_cut_label<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, P.origin, P.dx, cp, d_cut_edge, d_plabel, d_cut_count);
+            else       k_fill_int<<<blocks_for(n), 256>>>(n, d_plabel, -1);
+            CUDA_SAFE_CALL(cudaMemsetAsync(d_nlab, 0, n_nodes * sizeof(int)));
+            if(cut_on) k_cut_nlab<<<blocks_for(n), 256>>>(n, d_pbase, d_plabel, P.dims, d_nlab);
+            const double3 nn = make_double3(cut_M[6], cut_M[7], cut_M[8]);
+            const double  n2 = nn.x * nn.x + nn.y * nn.y + nn.z * nn.z, sX = (cut_zm - cut_t[2]) / n2;
+            k_cut_nref<<<blocks_for(n_nodes), 256>>>(n_nodes, d_nlab, make_double3(nn.x * sX, nn.y * sX, nn.z * sX), nn, d_nref_has, d_nref_X, d_nref_n);
+            if(piece_on)
+            {   // persistent pieces: which nodes carry two pieces that are not in contact (-> two copies), particle labels
+                k_fill_int<<<blocks_for(n_nodes), 256>>>(n_nodes, d_node_pmin, 0x7fffffff);
+                k_fill_int<<<blocks_for(n_nodes), 256>>>(n_nodes, d_node_pmax, -1);
+                CUDA_SAFE_CALL(cudaMemsetAsync(d_node_touch, 0, n_nodes * sizeof(int)));
+                k_piece_nodes<<<blocks_for(n), 256>>>(n, d_pbase, d_piece, P.dims, d_node_pmin, d_node_pmax);
+                build_neighbor_grid();
+                k_piece_touch<<<blocks_for(n), 256>>>(n, d_xp, d_vp, d_piece, d_pidx, d_cstart, d_cend, P.origin, P.dx, P.dims, piece_rc * std::cbrt(particle_volume), dt, d_ptouch);
+                k_piece_touch_nodes<<<blocks_for(n), 256>>>(n, d_pbase, d_ptouch, P.dims, d_node_touch);
+                CUDA_SAFE_CALL(cudaMemsetAsync(d_cut_count, 0, 2 * sizeof(int)));
+                k_piece_two<<<blocks_for(n_nodes), 256>>>(n_nodes, d_node_pmin, d_node_pmax, d_node_touch, d_nlab, d_node_two, d_cut_count);
+                if(steps_done % 200 == 0)
+                {
+                    int pc[2] = {0, 0};
+                    CUDA_SAFE_CALL(cudaMemcpy(pc, d_cut_count, 2 * sizeof(int), cudaMemcpyDeviceToHost));
+                    printf("[liquid] pieces: %d grid nodes are shared by two pieces: %d kept apart (two copies), %d merged (pieces in contact within %.2f mm) (step %d)\n",
+                           pc[0] + pc[1], pc[0], pc[1], 1e3 * piece_rc * std::cbrt(particle_volume), steps_done);
+                }
+                CUDA_SAFE_CALL(cudaMemsetAsync(d_cut_count, 0, 2 * sizeof(int)));
+                k_piece_encode<<<blocks_for(n), 256>>>(n, d_piece, d_plabel);
+                k_set_piece_globals<<<1, 1>>>(d_node_two, d_node_pmax);
+            }
+            k_cut_special<<<blocks_for(n), 256>>>(n, d_pbase, d_xp, P.dims, d_nref_has, d_nref_X, d_nref_n, n_nodes, d_plabel, d_nlab, d_cut_special);
+            int* e = thrust::copy_if(thrust::device, thrust::make_counting_iterator(0), thrust::make_counting_iterator(n), d_cut_special, d_cut_splist,
+                                     CutNonZero());
+            h_cut_special = (int)(e - d_cut_splist);
+        }
+        else if(cut_on)
+            k_cut_mask<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, P.origin, P.dx, cp, d_cut_edge, d_pmask, d_pwinv, d_cut_count);
+        int cc[2] = {0, 0};
+        CUDA_SAFE_CALL(cudaMemcpy(cc, d_cut_count, 2 * sizeof(int), cudaMemcpyDeviceToHost));
+        h_cut_masked = cc[0]; h_cut_degenerate = cc[1];
+        if(cc[1] > 0) { static int warned = 0; if(warned++ < 5) printf("[liquid] cutter CPIC: %d particles had no weighted corner on their side (full stencil kept)\n", cc[1]); }
+    }
     if(P.sti_gamma > 0.0 || rep_on()) cohesion_pairs();
     if(P.stm_sigma > 0.0) stm_setup();
     if(P.bdf2)
@@ -5415,14 +6460,15 @@ void LiquidSystem::pre_step(device_TetraData& m, double dt, double3 gravity)
                                   (P.wb && P.wb_ybar && d_ybar) ? d_ybar : nullptr, liquid_up(gravity));
     k_cell_finalize<<<blocks_for(n_cells), 256>>>(n_cells, d_mc, d_mvc, d_Gc, d_Vc, d_piVc, d_Jbc, d_cell_flag, P.kappa, P.tension_ratio, P.j_mode,
                                                   P.rho * P.dx * P.dx * P.dx, (split || twof) ? d_mc2 : nullptr, d_Vc2, d_piVc2, (split || twof) ? d_Jbc2 : nullptr);
-    if(P.cpic && P.cpic_p2g)
-    {   // masked direct particle -> node transfer (identical to the cell route where nothing is masked)
+    if((P.cpic && P.cpic_p2g) || cut2f())
+    {   // masked direct particle -> node transfer (identical to the cell route where nothing is masked); the two-field cutter CPIC
+        // deposits into each particle's own copies (the linear stencil's 8 corners)
         CUDA_SAFE_CALL(cudaMemsetAsync(d_mi, 0, n_vnodes * sizeof(double)));
         CUDA_SAFE_CALL(cudaMemsetAsync(d_mvi, 0, n_vnodes * sizeof(double3)));
         CUDA_SAFE_CALL(cudaMemsetAsync(d_node_ref, 0, n_vnodes * sizeof(int)));
         k_p2g_nodes<<<blocks_for(n), 256>>>(n, d_xp, d_vp, d_Cp, d_mp, d_pbase, d_pfrac, d_pmask, d_pwinv, P.origin, P.dx, P.dims, P.apic, d_mi, d_mvi, d_node_ref,
-                                            d_nref_has, d_nref_X, d_nref_n, twof ? n_nodes : 0, d_plabel, d_nlab);
-        k_node_flag<<<blocks_for(n_vnodes), 256>>>(n_vnodes, d_mi, d_node_ref, P.cpic_ghost, d_node_flag, d_node_ghost);
+                                            d_nref_has, d_nref_X, d_nref_n, (twof || cut2f()) ? n_nodes : 0, d_plabel, d_nlab);
+        k_node_flag<<<blocks_for(n_vnodes), 256>>>(n_vnodes, d_mi, d_node_ref, P.cpic ? P.cpic_ghost : 0, d_node_flag, d_node_ghost);
     }
     else
         k_node_gather<<<blocks_for(n_nodes), 256>>>(n_nodes, P.dims, P.dx, d_mc, d_mvc, d_Gc, d_cell_flag, d_mi, d_mvi, d_node_flag);
@@ -5728,7 +6774,8 @@ void LiquidSystem::pre_step(device_TetraData& m, double dt, double3 gravity)
                                                          P.rho, P.rest_k, P.rest_kv, dt, gravity, node_slot_base, m.vertexes, m.o_vertexes, m.velocities,
                                                          m.xTilta, m.masses, m.BoundaryType, P.bdf2 ? d_bh_mvi : nullptr, P.bdf2 ? d_bh_vb : nullptr,
                                                          P.bdf2 ? d_bh_xt : nullptr, (P.bdf2 && P.bdf2_wall_be) ? d_bh_wall : nullptr,
-                                                         (P.wb && d_node_w) ? d_node_w : nullptr, (P.wb && P.wb_mfloor > 0.0) ? d_wb_mfl : nullptr, P.wb_airgrav);
+                                                         (P.wb && d_node_w) ? d_node_w : nullptr, (P.wb && P.wb_mfloor > 0.0) ? d_wb_mfl : nullptr, P.wb_airgrav,
+                                                         (P.model == 1 && P.sticky_ground && P.clamp_lo_y > -1e299) ? P.clamp_lo_y + 0.5 * P.dx : -1e300);
     fp_xt = m.xTilta; fp_mass = m.masses;   // LIQ_FORCE_PROBE
     if(P.wb && P.wb_slip && d_wall_t && h_active_nodes > 0)
         gipc_liquid_wb::k_wb_slip_project<<<blocks_for(h_active_nodes), 256>>>(h_active_nodes, node_slot_base, d_wall_t, d_wall_n, m.velocities, P.wall_tang < 1.0);
@@ -5761,7 +6808,7 @@ void LiquidSystem::pre_step(device_TetraData& m, double dt, double3 gravity)
     }
     else if(!split && h_active_cells > 0)
         k_vox_data<<<blocks_for(h_active_cells), 256>>>(h_active_cells, d_active_cells, d_node_slot, P.dims, d_Vc, d_Jbc, node_slot_base, d_vox_nodes,
-                                                        d_vox_V, d_vox_Jb, d_vox_ijk);
+                                                        d_vox_V, d_vox_Jb, d_vox_ijk, cut2f() ? 1 : 0);
     if(P.wb && P.wb_ybar && !split && h_active_cells > 0 && d_ybar && d_vox_yc)
     {
         const double gm = sqrt(last_gravity.x * last_gravity.x + last_gravity.y * last_gravity.y + last_gravity.z * last_gravity.z);
@@ -5815,13 +6862,13 @@ void LiquidSystem::pre_step(device_TetraData& m, double dt, double3 gravity)
 void LiquidSystem::apply_particle_positions(double3* vertexes, const double3* temp, double3* xTilta)
 {
     const int n = n_particles;
-    k_particle_positions<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, particle_slot_base, vertexes, temp, xTilta, d_xp, d_nref_has, d_nref_X, d_nref_n, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+    k_particle_positions<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, particle_slot_base, vertexes, temp, xTilta, d_xp, d_nref_has, d_nref_X, d_nref_n, vstride(), d_plabel, d_nlab);
 }
 
 void LiquidSystem::apply_particle_movedir(double3* md)
 {
     const int n = n_particles;
-    k_particle_movedir<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, particle_slot_base, md, d_xp, d_nref_has, d_nref_X, d_nref_n, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+    k_particle_movedir<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, particle_slot_base, md, d_xp, d_nref_has, d_nref_X, d_nref_n, vstride(), d_plabel, d_nlab);
     static const bool dbg = liq_env_flag("LIQ_DEBUG");
     if(dbg)
     {
@@ -6689,6 +7736,82 @@ __global__ void k_gp_energy(int np, const int2* pairs, int3 d, const int* node_s
     if(threadIdx.x == 0) part[blockIdx.x] = sh[0];
 }
 
+void LiquidSystem::set_cut_plane(const double* M12, double zm, double s0, double ds, const double* edge, int K, double lead, double band)
+{
+    liquid_require(P.model == 1 && P.el_lin, "set_cut_plane: the cutter CPIC needs a model-1 solid with linear transfer (LIQ_EL_LIN=1)");
+    liquid_require(!P.cpic, "set_cut_plane: not with LIQ_CPIC (both write the particle masks)");
+    liquid_require(K >= 2 && ds > 0.0 && std::isfinite(ds) && std::isfinite(lead) && std::isfinite(band), "set_cut_plane: need K >= 2 edge samples, ds > 0, finite lead / band");
+    for(int i = 0; i < 3; ++i)
+    {
+        for(int j = 0; j < 3; ++j) cut_M[3 * i + j] = M12[4 * i + j];
+        cut_t[i] = M12[4 * i + 3];
+    }
+    cut_zm = zm; cut_s0 = s0; cut_ds = ds; cut_lead = lead; cut_band = band;
+    if(K > cut_edge_cap)
+    {
+        if(d_cut_edge) cudaFree(d_cut_edge);
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_edge, (size_t)K * sizeof(double)));
+        cut_edge_cap = K;
+    }
+    if(!d_cut_count) CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_count, 2 * sizeof(int)));
+    if(P.cut_fields == 2 && !d_cut_special)
+    {
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_special, (size_t)n_particles * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_splist, (size_t)n_particles * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_red, (size_t)(blocks_for(n_particles, 256) + 1) * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemset(d_cut_special, 0, (size_t)n_particles * sizeof(int)));
+    }
+    CUDA_SAFE_CALL(cudaMemcpy(d_cut_edge, edge, (size_t)K * sizeof(double), cudaMemcpyHostToDevice));
+    cut_K = K;
+    if(!cut_on)
+        printf("[liquid] cutter CPIC ON (%s): particles within %.2f mm of the cutter's mid-plane (blade span %.1f mm, crack front %.2f mm beyond the edge) "
+               "couple only to the grid corners on their side\n", P.cut_fields == 2 ? "two fields: side-1 node copies" : "one field: far corners masked",
+               1e3 * band, 1e3 * ds * (K - 1), 1e3 * lead);
+    cut_on = true;
+}
+
+void LiquidSystem::set_pieces(const int* ids, int n, double rc)
+{   // persistent pieces of one MPM body (the slices of a cut cucumber): pieces only interact through the grid where their particles are
+    // within rc seed spacings of each other; elsewhere a node both reference is split into two copies. ids = nullptr turns it off.
+    if(!ids)
+    {
+        piece_on = false;
+        k_set_piece_globals<<<1, 1>>>(nullptr, nullptr);
+        return;
+    }
+    liquid_require(P.cut_fields == 2, "set_pieces: needs the two-field layout (LIQ_CUT_FIELDS=2: model-1 solid with LIQ_EL_LIN=1)");
+    liquid_require(n == n_particles, "set_pieces: one piece id per particle");
+    liquid_require(std::isfinite(rc) && rc > 0.0 && rc <= 2.0, "set_pieces: contact distance must be in (0, 2] seed spacings");
+    for(int i = 0; i < n; ++i) liquid_require(ids[i] >= 0 && ids[i] < 1000000, "set_pieces: piece ids must be in [0, 1e6)");
+    if(!d_piece)
+    {
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_piece, (size_t)n * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_ptouch, (size_t)n * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_node_pmin, (size_t)n_nodes * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_node_pmax, (size_t)n_nodes * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_node_touch, (size_t)n_nodes * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_node_two, (size_t)n_nodes * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMemset(d_node_two, 0, (size_t)n_nodes * sizeof(int)));
+    }
+    if(!d_cut_count) CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_count, 2 * sizeof(int)));
+    if(!d_cut_special)
+    {
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_special, (size_t)n_particles * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_splist, (size_t)n_particles * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_cut_red, (size_t)(blocks_for(n_particles, 256) + 1) * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemset(d_cut_special, 0, (size_t)n_particles * sizeof(int)));
+    }
+    CUDA_SAFE_CALL(cudaMemcpy(d_piece, ids, (size_t)n * sizeof(int), cudaMemcpyHostToDevice));
+    int npieces = 0;
+    { std::vector<int> u(ids, ids + n); std::sort(u.begin(), u.end()); npieces = (int)(std::unique(u.begin(), u.end()) - u.begin()); }
+    if(!piece_on || npieces != h_pieces)
+        printf("[liquid] pieces ON: %d pieces; a grid node shared by two pieces is split unless their particles are within %.2f seed spacings (%.2f mm)\n",
+               npieces, rc, 1e3 * rc * std::cbrt(particle_volume));
+    h_pieces = npieces;
+    piece_rc = rc;
+    piece_on = true;
+}
+
 void LiquidSystem::wall_geometry(device_TetraData& m)
 {
     const int n = n_particles;
@@ -6783,7 +7906,7 @@ void LiquidSystem::wfc_points(device_TetraData& m)
     if(!d_wp_valid) return;
     const int total = h_tri_total;
     k_wfc_bind<<<blocks_for(n), 256>>>(n, d_wp_near, d_wp_cell, d_node_slot, P.dims, node_slot_base, d_wp_vid, d_xp, d_nref_has, d_nref_X, d_nref_n,
-                                       (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab, d_wp_valid);
+                                       vstride(), d_plabel, d_nlab, d_wp_valid);
     h_wp = thrust::reduce(thrust::device, thrust::device_pointer_cast(d_wp_valid), thrust::device_pointer_cast(d_wp_valid) + n, 0);
     h_gp = 0;
     h_gm = 0;
@@ -6865,7 +7988,7 @@ void LiquidSystem::wfc_points(device_TetraData& m)
                 CUDA_SAFE_CALL(cudaMemsetAsync(d_gp_cutc, 0, n_cells * sizeof(int)));
                 k_gp_cut_vel<<<blocks_for(n), 256>>>(n, d_wp_valid, d_wp_cell, P.dims, d_wp_tri, d_wp_b, d_faces, m.velocities, d_gp_cutv, d_gp_cutc);
             }
-            k_gp_weight<<<blocks_for(h_gp), 256>>>(h_gp, d_gp_pairs, P.dims, d_mi, d_mvi, P.gp_vlo, P.gp_vhi, d_gp_w, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab,
+            k_gp_weight<<<blocks_for(h_gp), 256>>>(h_gp, d_gp_pairs, P.dims, d_mi, d_mvi, P.gp_vlo, P.gp_vhi, d_gp_w, vstride(), d_plabel, d_nlab,
                                                    rel ? d_gp_cutv : nullptr, rel ? d_gp_cutc : nullptr);
             if(steps_done % 200 == 0)
             {
@@ -6957,7 +8080,7 @@ void LiquidSystem::chain_rule_contact(double3* fb, GIPCTripletMatrix& T)
         CUDA_SAFE_CALL(cudaMemcpy(d_counters + 1, &cursor2, sizeof(int), cudaMemcpyHostToDevice));
         const double Kgp = P.gp * P.kappa * P.dx * P.dx * P.dx * last_dt * last_dt;
         k_gp_assemble<<<blocks_for(h_gp), 256>>>(h_gp, d_gp_pairs, P.dims, d_node_slot, node_slot_base, P.dx, P.origin, wfc_x, Kgp, P.gp_full, d_gp_cutn, (P.gp_full == 6 || P.gp_full == 7) ? d_gp_w : nullptr, fb, d_counters + 1,
-                                                 T.block_row_indices(), T.block_col_indices(), T.block_values(), (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+                                                 T.block_row_indices(), T.block_col_indices(), T.block_values(), vstride(), d_plabel, d_nlab);
         T.global_triplet_offset = live2 + (int)need2;
         CUDA_SAFE_CALL(cudaGetLastError());
     }
@@ -7119,7 +8242,7 @@ void LiquidSystem::chain_rule_contact_particles(double3* fb, GIPCTripletMatrix& 
     const int n    = n_particles;
     const int live = T.global_triplet_offset;
     g_prof.start();
-    k_contact_grad_chain<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, particle_slot_base, fb, d_xp, d_nref_has, d_nref_X, d_nref_n, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+    k_contact_grad_chain<<<blocks_for(n), 256>>>(n, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, particle_slot_base, fb, d_xp, d_nref_has, d_nref_X, d_nref_n, vstride(), d_plabel, d_nlab);
     g_prof.stop(1);
     g_prof.start();
     CUDA_SAFE_CALL(cudaMemsetAsync(d_Hpp, 0, 9 * (size_t)n * sizeof(double)));
@@ -7129,6 +8252,8 @@ void LiquidSystem::chain_rule_contact_particles(double3* fb, GIPCTripletMatrix& 
     h_expanded_blocks   = 0;
     if(live <= 0) return;
     k_contact_scan<<<blocks_for(live), 256>>>(live, T.block_row_indices(), T.block_col_indices(), T.block_values(), particle_slot_base, n, d_Hpp, d_pflag, d_counters);
+    if(d_touch && P.cut_v0 >= 0)
+        k_cutter_touch<<<blocks_for(live), 256>>>(live, T.block_row_indices(), T.block_col_indices(), particle_slot_base, n, P.cut_v0, P.cut_v1, d_touch);
     int cnt[2] = {0, 0};
     CUDA_SAFE_CALL(cudaMemcpy(cnt, d_counters, 2 * sizeof(int), cudaMemcpyDeviceToHost));
     int nflag = thrust::reduce(thrust::device, thrust::device_pointer_cast(d_pflag), thrust::device_pointer_cast(d_pflag) + n, 0);
@@ -7164,7 +8289,7 @@ void LiquidSystem::chain_rule_contact_particles(double3* fb, GIPCTripletMatrix& 
                                                      P.dims, d_node_slot, node_slot_base, d_counters + 1, T.block_row_indices(), T.block_col_indices(), T.block_values());
         else
             k_emit_cross<<<blocks_for(live), 256>>>(live, T.block_row_indices(), T.block_col_indices(), T.block_values(), particle_slot_base, n, d_pbase, d_pfrac,
-                                                    d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, d_counters + 1, T.block_row_indices(), T.block_col_indices(), T.block_values(), d_xp, d_nref_has, d_nref_X, d_nref_n, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+                                                    d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, d_counters + 1, T.block_row_indices(), T.block_col_indices(), T.block_values(), d_xp, d_nref_has, d_nref_X, d_nref_n, vstride(), d_plabel, d_nlab);
     }
     if(!no_diag)
     {
@@ -7173,10 +8298,10 @@ void LiquidSystem::chain_rule_contact_particles(double3* fb, GIPCTripletMatrix& 
                                                  T.block_col_indices(), T.block_values());
         else if(lump_diag)
             k_emit_diag_lumped<<<blocks_for(n), 256>>>(n, d_pflag, d_Hpp, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, d_counters + 1, T.block_row_indices(),
-                                                       T.block_col_indices(), T.block_values(), d_xp, d_nref_has, d_nref_X, d_nref_n, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+                                                       T.block_col_indices(), T.block_values(), d_xp, d_nref_has, d_nref_X, d_nref_n, vstride(), d_plabel, d_nlab);
         else
             k_emit_diag<<<blocks_for(n), 256>>>(n, d_pflag, d_Hpp, d_pbase, d_pfrac, d_pmask, d_pwinv, d_node_slot, P.dims, node_slot_base, d_counters + 1, T.block_row_indices(),
-                                                T.block_col_indices(), T.block_values(), d_xp, d_nref_has, d_nref_X, d_nref_n, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+                                                T.block_col_indices(), T.block_values(), d_xp, d_nref_has, d_nref_X, d_nref_n, vstride(), d_plabel, d_nlab);
     }
     T.global_triplet_offset = live + (int)need;
     CUDA_SAFE_CALL(cudaGetLastError());
@@ -7375,6 +8500,45 @@ void LiquidSystem::assemble(const double3* vertexes, int fem_off, double dt, int
         }
     }
     g_prof.start();
+    if(P.model == 1)
+    {
+        static int dbg_every = (int)liquid_env("LIQ_ELASTIC_DEBUG", 0.0);
+        if(dbg_every > 0 && (steps_done % dbg_every) == 0)
+        {
+            static int* d_cnt = nullptr; static double* d_dev = nullptr;
+            if(!d_cnt) { CUDA_SAFE_CALL(cudaMalloc((void**)&d_cnt, sizeof(int))); CUDA_SAFE_CALL(cudaMalloc((void**)&d_dev, sizeof(double))); }
+            CUDA_SAFE_CALL(cudaMemset(d_cnt, 0, sizeof(int))); CUDA_SAFE_CALL(cudaMemset(d_dev, 0, sizeof(double)));
+            k_elastic_debug<<<blocks_for(h_elements, 64), 64>>>(h_elements, d_vox_ijk, P.dims, d_cstart, d_cend, d_pidx, d_Fp, d_cnt, d_dev);
+            int h_cnt = 0; double h_dev = 0.0;
+            CUDA_SAFE_CALL(cudaMemcpy(&h_cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(&h_dev, d_dev, sizeof(double), cudaMemcpyDeviceToHost));
+            double e_now = 0.0;
+            if(d_reduce)
+            {
+                const int b = blocks_for(h_elements, 256);
+                k_elastic_energy<<<b, 256, 256 * sizeof(double)>>>(h_elements, d_vox_nodes, d_vox_ijk, vertexes, P.dx, P.origin, P.dims, d_cstart, d_cend, d_pidx, d_Fp, d_Vel ? d_Vel : d_Vp0, P.mu_e, P.lam_e, d_reduce, d_xp, P.el_pq, d_dmg, P.pl_dmg_res,
+                                                                   (cut_on && !cut2f()) ? d_pmask : nullptr, cut2f() ? d_cut_special : nullptr);
+                std::vector<double> part(b); CUDA_SAFE_CALL(cudaMemcpy(part.data(), d_reduce, b * sizeof(double), cudaMemcpyDeviceToHost));
+                for(double x : part) e_now += x;
+            }
+            printf("[elastic-debug] step %d: elements %d, particles reached %d / %d, max|F-I| %.3e, energy %.6e (x dt^2 %.3e), mu %.3e lam %.3e\n",
+                   steps_done, h_elements, h_cnt, n_particles, h_dev, e_now, e_now * dt * dt, P.mu_e, P.lam_e);
+        }
+        k_elastic_assemble<<<blocks_for(h_elements, 64), 64>>>(h_elements, d_vox_nodes, d_vox_ijk, vertexes, P.dx, P.origin, P.dims, d_cstart, d_cend, d_pidx,
+                                                               d_Fp, d_Vel ? d_Vel : d_Vp0, P.mu_e, P.lam_e, dt, fem_off, global_offset, vals, rows, cols, d_xp, P.el_pq, d_dmg, P.pl_dmg_res,
+                                                               (cut_on && !cut2f()) ? d_pmask : nullptr, cut2f() ? d_cut_special : nullptr);
+        CUDA_SAFE_CALL(cudaGetLastError());
+        if(cut2f() && h_cut_special > 0)
+        {   // two-field cutter CPIC: the particles next to the crack, each on its own side's corner copies (after the wall / aggregate blocks)
+            k_elastic_pp_assemble<<<blocks_for(h_cut_special, 64), 64>>>(h_cut_special, d_cut_splist, d_pbase, d_xp, d_node_slot, node_slot_base, P.dims,
+                                                                          d_nref_has, d_nref_X, d_nref_n, n_nodes, d_plabel, d_nlab, vertexes, P.dx, P.origin,
+                                                                          d_Fp, d_Vel ? d_Vel : d_Vp0, P.mu_e, P.lam_e, P.el_pq, d_dmg, P.pl_dmg_res, dt, fem_off,
+                                                                          global_offset + 36 * h_elements + (wall_active() ? h_active_nodes : 0) + 45 * h_ag,
+                                                                          vals, rows, cols);
+            CUDA_SAFE_CALL(cudaGetLastError());
+        }
+    }
+    else
     k_vox_assemble<<<blocks_for(h_elements, 128), 128>>>(h_elements, d_vox_nodes, d_vox_V, d_vox_Jb, d_vox_ijk, vertexes, P.dx, P.origin, P.kappa, P.tension_ratio, dt,
                                                              fem_off, global_offset, vals, rows, cols, h_cc > 0 ? d_vox_cc : nullptr, d_vox_a, d_vox_vg,
                                                              P.vbar, P.vbar_k * P.kappa, P.wb ? d_vox_f : nullptr, (P.wb && P.wb_hg > 0.0) ? d_wb_hg : nullptr, P.wb_hg * P.kappa, P.wb_det,
@@ -7430,12 +8594,25 @@ void LiquidSystem::energy_device_out(const double3* vertexes, double* out_slot)
     const int t = 256;
     int       b = blocks_for(h_elements, t);
     g_prof.start();
+    if(P.model == 1)
+        k_elastic_energy<<<b, t, t * sizeof(double)>>>(h_elements, d_vox_nodes, d_vox_ijk, vertexes, P.dx, P.origin, P.dims, d_cstart, d_cend, d_pidx,
+                                                       d_Fp, d_Vel ? d_Vel : d_Vp0, P.mu_e, P.lam_e, d_reduce, d_xp, P.el_pq, d_dmg, P.pl_dmg_res,
+                                                       (cut_on && !cut2f()) ? d_pmask : nullptr, cut2f() ? d_cut_special : nullptr);
+    else
     k_vox_energy<<<b, t, t * sizeof(double)>>>(h_elements, d_vox_nodes, d_vox_V, d_vox_Jb, d_vox_ijk, vertexes, P.dx, P.origin, P.kappa, P.tension_ratio, d_reduce,
                                                h_cc > 0 ? d_vox_cc : nullptr, d_vox_a, d_vox_vg, P.vbar,
                                                P.vbar_k * P.kappa, P.wb ? d_vox_f : nullptr, (P.wb && P.wb_hg > 0.0) ? d_wb_hg : nullptr, P.wb_hg * P.kappa, P.invert_ok, P.wb_det,
                                                (P.wb && P.wb_surfk > 0.0) ? d_vox_s : nullptr, P.wb_surfk * P.rho * sqrt(last_gravity.x * last_gravity.x + last_gravity.y * last_gravity.y + last_gravity.z * last_gravity.z), liquid_up(last_gravity),
                                                (P.wb && P.wb_geov && d_vox_Vr) ? d_vox_Vr : nullptr, P.wb ? P.wb_fullf : 0);
     k_sum_partials<<<1, 1>>>(b, d_reduce, out_slot);
+    if(P.model == 1 && cut2f() && h_cut_special > 0)
+    {
+        const int bs = blocks_for(h_cut_special, t);
+        k_elastic_pp_energy<<<bs, t, t * sizeof(double)>>>(h_cut_special, d_cut_splist, d_pbase, d_xp, d_node_slot, node_slot_base, P.dims, d_nref_has, d_nref_X,
+                                                           d_nref_n, n_nodes, d_plabel, d_nlab, vertexes, P.dx, P.origin, d_Fp, d_Vel ? d_Vel : d_Vp0, P.mu_e, P.lam_e,
+                                                           P.el_pq, d_dmg, P.pl_dmg_res, d_cut_red);
+        k_add_partials<<<1, 1>>>(bs, d_cut_red, out_slot);
+    }
     if(P.visc > 0.0 && h_elements > 0 && last_dt > 0.0)
     {
         if(!d_visc_red) CUDA_SAFE_CALL(cudaMalloc((void**)&d_visc_red, (blocks_for(max_voxels, 256) + 1) * sizeof(double)));
@@ -7478,7 +8655,7 @@ void LiquidSystem::energy_device_out(const double3* vertexes, double* out_slot)
     {
         int bw = blocks_for(h_gp, t);
         k_gp_energy<<<bw, t, t * sizeof(double)>>>(h_gp, d_gp_pairs, P.dims, d_node_slot, node_slot_base, P.dx, P.origin, vertexes,
-                                                   P.gp * P.kappa * P.dx * P.dx * P.dx, P.gp_full, d_gp_cutn, (P.gp_full == 6 || P.gp_full == 7) ? d_gp_w : nullptr, d_gp_red, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab);
+                                                   P.gp * P.kappa * P.dx * P.dx * P.dx, P.gp_full, d_gp_cutn, (P.gp_full == 6 || P.gp_full == 7) ? d_gp_w : nullptr, d_gp_red, vstride(), d_plabel, d_nlab);
         k_add_partials<<<1, 1>>>(bw, d_gp_red, out_slot);
     }
     if(wfc_active() && P.gm && h_gm > 0 && d_overt && last_dt > 0.0)
@@ -7647,12 +8824,14 @@ void LiquidSystem::post_step(device_TetraData& m, double dt)
                                   (P.j_mode == 0 || P.j_mode == 3) ? P.J_track_min : P.J_min,
                                   (P.j_mode == 0 || P.j_mode == 3) ? P.J_track_max : 2.0, lo, hi, d_pmask, d_pwinv,
                                   P.cpic ? d_wp_near : nullptr, d_wp_X, d_wp_n, d_wp_tri, d_wp_b, d_faces, m.vertexes, m.o_vertexes, P.cpic_c,
-                                  d_nref_has, d_nref_X, d_nref_n, (P.cpic && P.cpic_fields == 2) ? n_nodes : 0, d_plabel, d_nlab,
+                                  d_nref_has, d_nref_X, d_nref_n, vstride(), d_plabel, d_nlab,
                                   P.bdf2 ? d_bh_vel : nullptr, P.bdf2 ? d_bh_vp : nullptr, P.bdf2 ? d_bh_Cp : nullptr,
                                   (P.wb && P.wb_g2p && d_cell2elem) ? d_cell2elem : nullptr, d_vox_cc, d_vox_w, d_vox_a, d_vox_vg,
                                   (P.wb_g2p == 2) ? d_vox_wc : nullptr, P.wb_g2p_fmin, P.dx * P.dx * P.dx,
                                   (P.wb && (P.g2p_fluid || P.g2p_jcell) && d_cell2elem) ? d_cell2elem : nullptr, d_vox_cc, d_vox_vg,
-                                  P.g2p_jcell, d_vox_a, P.g2p_fluid);
+                                  P.g2p_jcell, d_vox_a, P.g2p_fluid,
+                                  P.model == 1 ? d_Fp : nullptr, P.pl_stretch, P.pl_compress, P.pl_yield, P.el_pq, P.el_lin,
+                                  d_dmg, P.pl_damage, d_epl, P.pl_dmg_eps, P.cut_v0 >= 0 ? d_touch : nullptr, cut_on ? 1 : 0, d_dscale);
     porous_post(m, dt);   // sponge: pore water follows the foam (kinematic retention), excess keeps the solved motion
     if(P.jfilt > 0.0 && P.wb && d_wb_hcol && d_wb_blo)
     {   // LIQ_JFILT (see k_jf_deposit): hydrostatically corrected null-space filter of the tracked particle J
@@ -7990,6 +9169,62 @@ void LiquidSystem::get_particles(double* out) const
 void LiquidSystem::get_particle_velocities(double* out) const
 {
     CUDA_SAFE_CALL(cudaMemcpy(out, d_vp, n_particles * sizeof(double3), cudaMemcpyDeviceToHost));
+}
+void LiquidSystem::get_particle_F(double* out9) const
+{
+    const size_t n = (size_t)n_particles * 9;
+    if(d_Fp)
+        CUDA_SAFE_CALL(cudaMemcpy(out9, d_Fp, n * sizeof(double), cudaMemcpyDeviceToHost));
+    else
+        for(int i = 0; i < n_particles; ++i)
+            for(int r = 0; r < 9; ++r) out9[9 * (size_t)i + r] = (r % 4 == 0) ? 1.0 : 0.0;
+}
+void LiquidSystem::set_particle_material(const double* young_scale, const double* damage_scale, int n)
+{
+    liquid_require(P.model == 1, "set_particle_material: needs the elastic particle model (model 1)");
+    liquid_require(n == n_particles && d_Vp0, "set_particle_material: one value per particle, after configure()");
+    if(young_scale)
+    {   // the elastic kernels weigh each particle's energy density by its rest volume: volume x factor = modulus x factor
+        std::vector<double> w((size_t)n);
+        double lo = 1e300, hi = 0.0;
+        for(int i = 0; i < n; ++i)
+        {
+            liquid_require(std::isfinite(young_scale[i]) && young_scale[i] > 0.0, "set_particle_material: young_scale must be finite and positive");
+            w[(size_t)i] = particle_volume * young_scale[i];
+            lo = std::min(lo, young_scale[i]);
+            hi = std::max(hi, young_scale[i]);
+        }
+        if(!d_Vel) CUDA_SAFE_CALL(cudaMalloc((void**)&d_Vel, (size_t)n * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemcpy(d_Vel, w.data(), (size_t)n * sizeof(double), cudaMemcpyHostToDevice));
+        printf("[liquid] per-particle Young's modulus: %.3g .. %.3g x %.3g Pa\n", lo, hi, P.young);
+    }
+    if(damage_scale)
+    {
+        double lo = 1e300, hi = 0.0;
+        for(int i = 0; i < n; ++i)
+        {
+            liquid_require(std::isfinite(damage_scale[i]) && damage_scale[i] > 0.0, "set_particle_material: damage_scale must be finite and positive");
+            lo = std::min(lo, damage_scale[i]);
+            hi = std::max(hi, damage_scale[i]);
+        }
+        if(!d_dscale) CUDA_SAFE_CALL(cudaMalloc((void**)&d_dscale, (size_t)n * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemcpy(d_dscale, damage_scale, (size_t)n * sizeof(double), cudaMemcpyHostToDevice));
+        printf("[liquid] per-particle damage stretch threshold: 1 + %.3g .. %.3g x %.4g\n", lo, hi, P.pl_damage);
+    }
+}
+void LiquidSystem::get_particle_damage(int* out) const
+{
+    if(d_dmg)
+        CUDA_SAFE_CALL(cudaMemcpy(out, d_dmg, n_particles * sizeof(int), cudaMemcpyDeviceToHost));
+    else
+        for(int i = 0; i < n_particles; ++i) out[i] = 0;
+}
+void LiquidSystem::get_particle_plastic_strain(double* out) const
+{
+    if(d_epl)
+        CUDA_SAFE_CALL(cudaMemcpy(out, d_epl, n_particles * sizeof(double), cudaMemcpyDeviceToHost));
+    else
+        for(int i = 0; i < n_particles; ++i) out[i] = 0.0;
 }
 void LiquidSystem::get_particle_J(double* out) const
 {
