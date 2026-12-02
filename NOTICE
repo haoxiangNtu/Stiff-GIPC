@@ -24,3 +24,8 @@ under the Apache License, Version 2.0 (full text in StiffGIPC/muda/LICENSE).
    - Directory: MeshProcess/External/METIS/, MeshProcess/External/GKlib/
    - Copyright Regents of the University of Minnesota
    - License: Apache License, Version 2.0
+
+4. MPM-Lite Python Reference Subpackage
+   - Directory: stiff_physics/liquid/mpmlite/
+   - License: Apache License, Version 2.0 (see stiff_physics/liquid/mpmlite/LICENSE
+     and stiff_physics/liquid/mpmlite/NOTICE)
