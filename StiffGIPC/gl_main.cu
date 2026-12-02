@@ -21,6 +21,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <cuda_profiler_api.h>  // [bench-1125]
+#include <gipc/utils/timer.h>   // [bench-1125]
 #include <map>
 // #include "GIPC.cuh"
 #include "device_launch_parameters.h"
@@ -80,6 +82,9 @@ double           motion_rate                    = 1;
 bool             g_skip_rendering               = false;
 bool             g_headless_benchmark           = false;
 int              g_headless_max_steps           = 500;
+// [bench] Headless benchmark & verification counters read around each frame (used with --headless <N>).
+extern double total_Cg_count;
+extern int    totalNT;
 int              g_scene_no                     = 5;
 double           linear_system_buff_scale       = 1.0;
 mesh_obj         obj;
@@ -1082,9 +1087,11 @@ void set_case2()
     linear_system_buff_scale = 1.0;
     double Youngth_Modulus = 1e4;
     string mesh0_path      = assets_dir + "tetMesh/bunny2.msh";
+    // [bench-1125] STIFF_BENCH_CASE2_FEMFEM=1: upper bunny FEM too (libuipc sample 88 replaced the ABD bunny)
     importer.load_geometry(tetMesh,
                            3,
-                           gipc::BodyType::ABD,
+                           getenv("STIFF_BENCH_CASE2_FEMFEM") ? gipc::BodyType::FEM :
+                                                                gipc::BodyType::ABD,
                            transform,
                            Youngth_Modulus,
                            mesh0_path,
@@ -3881,6 +3888,18 @@ void initScene()
     std::filesystem::exists(metis_dir) || std::filesystem::create_directory(metis_dir);
     ipc.pcg_data.P_type = 1;
 
+    // [bench-1125] overrides applied after LoadSettings(): STIFF_BENCH_DT=<s>, STIFF_BENCH_SEMI=<Kmin>,<beta_tol>
+    if(const char* s = getenv("STIFF_BENCH_DT"))
+        ipc.IPC_dt = atof(s);
+    if(const char* s = getenv("STIFF_BENCH_SEMI"))
+    {
+        ipc.semi_implicit_enabled = true;
+        sscanf(s, "%d,%lf", &ipc.semi_implicit_min_iter, &ipc.semi_implicit_beta_tol);
+    }
+    printf("[bench] dt=%g semi_implicit=%d Kmin=%d beta_tol=%g case2_femfem=%d\n",
+           ipc.IPC_dt, (int)ipc.semi_implicit_enabled, ipc.semi_implicit_min_iter,
+           ipc.semi_implicit_beta_tol, getenv("STIFF_BENCH_CASE2_FEMFEM") ? 1 : 0);
+
     int scene_no            = g_scene_no;
     g_joint_control_enabled = false;
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -4511,7 +4530,8 @@ void display(void)
                                   cudaMemcpyHostToDevice));
     }
 
-    if(!ipc.m_skip_all_collision && ipc.edge_Num > 0)
+    // [bench-1125] the BVH copy only feeds the viewer's debug draw: skipped when headless
+    if(!ipc.m_skip_all_collision && ipc.edge_Num > 0 && !g_headless_benchmark)
     {
         CUDA_SAFE_CALL(cudaMemcpy(
             &bvs[0], ipc.bvh_e._bvs, (2 * ipc.edge_Num - 1) * sizeof(AABB), cudaMemcpyDeviceToHost));
@@ -4785,6 +4805,11 @@ int main(int argc, char** argv)
         {
             g_scene_no = atoi(argv[++i]);
         }
+        else if(strcmp(argv[i], "--headless") == 0 && i + 1 < argc)  // [bench-1125]
+        {
+            g_headless_benchmark = true;
+            g_headless_max_steps = atoi(argv[++i]);
+        }
         else if(argv[i][0] != '-')
         {
             g_scene_no = atoi(argv[i]);
@@ -4807,14 +4832,32 @@ int main(int argc, char** argv)
     {
         glutHideWindow();
         stop = false;
+        // [bench-1125] the viewer writes a surface OBJ every frame by default (saveSurface = true);
+        // that disk write is not solver work, so headless runs skip it unless STIFF_BENCH_SAVE is set.
+        saveSurface = getenv("STIFF_BENCH_SAVE") != nullptr;
         std::cout << "[headless] Entering headless benchmark loop..." << std::endl;
 
         int max_steps = g_headless_max_steps;
+        // [bench-1125] STIFF_BENCH_TIMERS=1: re-enable the engine's gipc::Timer scopes (they synchronise
+        // the device at every tick/tock: diagnostics only, never for timed runs)
+        if(getenv("STIFF_BENCH_TIMERS"))
+            gipc::Timer::enable_all();
+        cudaProfilerStart();  // [bench-1125] nsys --capture-range=cudaProfilerApi covers only the frames
         auto total_start = std::chrono::high_resolution_clock::now();
 
         for(int s = 0; s < max_steps; s++)
         {
+            // [bench-1125] per-frame wall time of display() (solve + device sync + vertex read-back)
+            const double cg0 = total_Cg_count;
+            const int    nt0 = totalNT;
+            auto         t0  = std::chrono::high_resolution_clock::now();
             display();
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::high_resolution_clock::now() - t0)
+                                  .count();
+            printf("[bench] frame %d ms %.3f newton %d pcg %.0f\n", s + 1, ms, totalNT - nt0,
+                   total_Cg_count - cg0);
+            fflush(stdout);
         }
 
         auto total_end = std::chrono::high_resolution_clock::now();
@@ -4823,7 +4866,22 @@ int main(int argc, char** argv)
         std::cout << "[headless] Completed " << max_steps << " steps in "
                   << total_s << " s (" << (max_steps / total_s) << " FPS)" << std::endl;
         std::cout << "==============================" << std::endl;
-        return 0;
+        // [bench-1125] STIFF_BENCH_DUMP=<file>: every vertex position after the last frame, raw doubles
+        // (input order as held by the viewer), for bit-level A/B comparisons.
+        if(const char* f = getenv("STIFF_BENCH_DUMP"))
+        {
+            if(FILE* fp = fopen(f, "wb"))
+            {
+                fwrite(tetMesh.vertexes.data(), sizeof(double3), tetMesh.vertexes.size(), fp);
+                fclose(fp);
+            }
+        }
+        cudaProfilerStop();
+        fflush(stdout);
+        fflush(stderr);
+        // [bench-1125] skip static destructors: muda buffers freed after the CUDA runtime unloads
+        // abort the process (cudaErrorCudartUnloading) and nsys loses the tail of the trace.
+        std::_Exit(0);
     }
 
     glDepthMask(GL_TRUE);

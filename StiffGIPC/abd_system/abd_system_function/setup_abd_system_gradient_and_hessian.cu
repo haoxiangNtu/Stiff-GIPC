@@ -1,4 +1,5 @@
 #include <abd_system/abd_system.h>
+#include <gipc/utils/symbol_cache.h>  // [nv-port 6]
 #include <muda/launch.h>
 #include <muda/ext/eigen/evd.h>
 #include <muda/ext/eigen/atomic.h>
@@ -47,8 +48,8 @@ void ABDSystem::_abd_binned_open(ABDSimData& sim_data)
     { if(m_abd_hessbin) cudaFree(m_abd_hessbin); cudaMalloc((void**)&m_abd_hessbin, hb * sizeof(double)); m_abd_hessbin_cap = hb; }
     cudaMemset(m_abd_sysbin, 0, sg * sizeof(double));
     cudaMemset(m_abd_hessbin, 0, hb * sizeof(double));
-    cudaMemcpyToSymbol(g_abd_sysbin, &m_abd_sysbin, sizeof(double*));
-    cudaMemcpyToSymbol(g_abd_hessbin, &m_abd_hessbin, sizeof(double*));
+    gipc_to_symbol_cached(g_abd_sysbin, &m_abd_sysbin, sizeof(double*));
+    gipc_to_symbol_cached(g_abd_hessbin, &m_abd_hessbin, sizeof(double*));
 }
 void ABDSystem::_abd_binned_close(ABDSimData& sim_data)
 {
@@ -69,7 +70,7 @@ void ABDSystem::couple_bin_open(int n_dofs)
     if(sg > m_abd_sysbin_cap)
     { if(m_abd_sysbin) cudaFree(m_abd_sysbin); cudaMalloc((void**)&m_abd_sysbin, sg * sizeof(double)); m_abd_sysbin_cap = sg; }
     cudaMemset(m_abd_sysbin, 0, sg * sizeof(double));
-    cudaMemcpyToSymbol(g_abd_sysbin, &m_abd_sysbin, sizeof(double*));
+    gipc_to_symbol_cached(g_abd_sysbin, &m_abd_sysbin, sizeof(double*));
 }
 void ABDSystem::couple_bin_close(int n_dofs)
 {
@@ -369,7 +370,7 @@ void ABDSystem::_cal_abd_body_gradient_and_hessian(ABDSimData& sim_data)
 
     auto boundary_type = sim_data.body_id_to_boundary_type();
 
-    ParallelFor(256)
+    ParallelFor(abd_small_block())
         .kernel_name(__FUNCTION__)
         .apply(N,
                [boundary_type = boundary_type.cviewer().name("btype"),
@@ -800,7 +801,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         if(bcooNum > 0)
             joint_output_start += 16 * bcooNum;
 
-        ParallelFor(256)
+        ParallelFor(abd_small_block())
             .kernel_name("write_joint_cross_hessian")
             .apply(m_num_joints,
                    [joints        = m_joint_data.cviewer().name("joint_data"),
@@ -831,7 +832,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
             drv_output_start += 16 * bcooNum;
         drv_output_start += joint_triplet_blocks;  // after joint cross-hessians
 
-        ParallelFor(256)
+        ParallelFor(abd_small_block())
             .kernel_name("write_revolute_driving_cross_hessian")
             .apply(m_num_revolute_driving,
                    [drvs          = m_revolute_driving_data.cviewer().name("drv_data"),
@@ -863,7 +864,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         pris_output_start += joint_triplet_blocks;
         pris_output_start += revolute_driving_triplet_blocks;
 
-        ParallelFor(256)
+        ParallelFor(abd_small_block())
             .kernel_name("write_prismatic_cross_hessian")
             .apply(m_num_prismatic,
                    [prisms        = m_prismatic_data.cviewer().name("prism_data"),
@@ -896,7 +897,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         pris_drv_output_start += revolute_driving_triplet_blocks;
         pris_drv_output_start += prismatic_triplet_blocks;
 
-        ParallelFor(256)
+        ParallelFor(abd_small_block())
             .kernel_name("write_prismatic_driving_cross_hessian")
             .apply(m_num_prismatic_driving,
                    [drvs          = m_prismatic_driving_data.cviewer().name("pris_drv_data"),
@@ -932,7 +933,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         stitch_output_start += prismatic_triplet_blocks;
         stitch_output_start += prismatic_driving_triplet_blocks;
 
-        ParallelFor(256)
+        ParallelFor(abd_small_block())
             .kernel_name("write_stitch_cross_hessian")
             .apply(m_stitch_count,
                    [stitch_paired_vertex = m_d_stitch_paired_vertex,
@@ -2094,7 +2095,7 @@ void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
     {
         using namespace muda;
         auto Ms = sim_data.device.body_id_to_abd_mass.cviewer().name("M");
-        ParallelFor(256)
+        ParallelFor(abd_small_block())
             .kernel_name("seed_preconditioner_with_mass")
             .apply(body_hessian_size,
                    [P = abd_system_diag_preconditioner.viewer().name("P"),
@@ -2155,7 +2156,7 @@ void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
                            }
                    });
         int count = sim_data.abd_fem_count_info().abd_body_num;
-        ParallelFor(256)
+        ParallelFor(abd_small_block())
             .kernel_name(__FUNCTION__)
             .apply(count,
                    [P = abd_system_diag_preconditioner.viewer().name("P")] __device__(int i) mutable

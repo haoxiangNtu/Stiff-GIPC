@@ -21,6 +21,18 @@ __global__ inline void moveMemory_2(T* data, int output_start, int input_start, 
 constexpr bool UseRadixSort   = true;
 constexpr bool UseReduceByKey = false;
 
+// [nv-port 4] The order-independent binned merge below exists for the strict (bit-identical)
+// contract. Outside strict mode its zeroed K-bin scratch, gather copy and per-entry atomics buy
+// nothing, so the fast path sums each sorted segment directly (stable sort => emission order within
+// a key, the same run-to-run variance as the plain-atomic bins[0] fast path it replaces). Same gate
+// as set_det_reduce() in GIPC.cu; STIFF_CONV_BINNED=1 forces the binned path for A/B.
+static bool conv_strict_merge()
+{
+    static const bool v = std::getenv("STIFF_SPMV_DET") || std::getenv("STIFF_DIAG_BINNED_GRAD")
+                          || std::getenv("STIFF_CONV_BINNED");
+    return v;
+}
+
 void Converter::convert(GIPCTripletMatrix& global_triplets,
                         const int&                          start,
                         const int&                          length,
@@ -29,6 +41,11 @@ void Converter::convert(GIPCTripletMatrix& global_triplets,
     gipc::Timer timer("convert3x3");
     if(length < 1)
         return;
+    if(!conv_strict_merge())
+    {
+        _convert_segmented_fast(global_triplets, start, length, out_start_id);
+        return;
+    }
     _radix_sort_indices_and_blocks(global_triplets, start, length, out_start_id);
     //CUDA_SAFE_CALL(cudaDeviceSynchronize());
 
@@ -240,6 +257,85 @@ void Converter::_make_unique_block_warp_reduction(GIPCTripletMatrix& global_trip
                            dd[c] = binned_combine(mbin + ((size_t)u * 9 + c) * BINNED_K);
                    });
     }
+}
+
+void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
+                                        const int&         start,
+                                        const int&         length,
+                                        const int&         out_start_id)
+{
+    using namespace muda;
+    auto row_indices = global_triplets.block_row_indices(start);
+    auto col_indices = global_triplets.block_col_indices(start);
+    auto src_blocks  = global_triplets.block_values(start);       // unsorted input, read-only here
+    auto scratch     = global_triplets.block_values(out_start_id);  // [0, nuniq) sums, then copied back
+    auto keys_in     = global_triplets.block_hash_value();
+    auto keys_sorted = global_triplets.block_sort_hash_value();
+    auto idx_in      = global_triplets.block_index();
+    auto idx_sorted  = global_triplets.block_sort_index();
+    auto heads       = global_triplets.block_temp_buffer();  // head flags, then segment starts
+
+    // 1. keys (row, col) and identity permutation (same key layout as the strict path)
+    ParallelFor(256)
+        .kernel_name("conv_fast_keys")
+        .apply(length,
+               [row_indices, col_indices, keys_in, idx_in] __device__(int i) mutable
+               {
+                   keys_in[i] = (uint64_t{(uint32_t)row_indices[i]} << 32) + uint64_t{(uint32_t)col_indices[i]};
+                   idx_in[i]  = i;
+               });
+    DeviceRadixSort().SortPairs(keys_in, keys_sorted, idx_in, idx_sorted, length);
+
+    // 2. segment heads -> exclusive scan = unique index of every sorted entry (into idx_in, free now)
+    ParallelFor(256)
+        .kernel_name("conv_fast_heads")
+        .apply(length,
+               [heads, keys_sorted, n = length] __device__(int i) mutable
+               { heads[i] = (i + 1 < n) ? (keys_sorted[i] != keys_sorted[i + 1] ? 1 : 0) : 0; });
+    auto uid = idx_in;
+    DeviceScan().ExclusiveSum(heads, uid, length);
+
+    // 3. unique row/col + segment start of every unique block (heads buffer reused: the scan consumed it)
+    ParallelFor(256)
+        .kernel_name("conv_fast_unique")
+        .apply(length,
+               [row_indices, col_indices, keys_sorted, uid, seg_start = heads] __device__(int i) mutable
+               {
+                   const int u = uid[i];
+                   if(i == 0 || u != uid[i - 1])
+                   {
+                       const uint64_t key = keys_sorted[i];
+                       row_indices[u]     = (int)(key >> 32);
+                       col_indices[u]     = (int)(key & 0xffffffffu);
+                       seg_start[u]       = i;
+                   }
+               });
+    CUDA_SAFE_CALL(cudaMemcpy(&(global_triplets.h_unique_key_number),
+                              uid + length - 1,
+                              sizeof(int),
+                              cudaMemcpyDeviceToHost));
+    global_triplets.h_unique_key_number += 1;
+    const int nuniq = global_triplets.h_unique_key_number;
+
+    // 4. sum each segment in sorted (stable = emission) order, reading through the permutation
+    ParallelFor(256)
+        .kernel_name("conv_fast_segment_sum")
+        .apply(nuniq,
+               [src_blocks, scratch, idx_sorted, seg_start = heads, nuniq, n = length] __device__(int u) mutable
+               {
+                   const int b = seg_start[u];
+                   const int e = (u + 1 < nuniq) ? seg_start[u + 1] : n;
+                   Eigen::Matrix3d s = src_blocks[idx_sorted[b]];
+                   for(int i = b + 1; i < e; ++i)
+                       s += src_blocks[idx_sorted[i]];
+                   scratch[u] = s;
+               });
+    // 5. results back to [start, start + nuniq) (the input was still being read by step 4)
+    CUDA_SAFE_CALL(cudaMemcpyAsync(src_blocks,
+                                   scratch,
+                                   (size_t)nuniq * sizeof(Eigen::Matrix3d),
+                                   cudaMemcpyDeviceToDevice,
+                                   0));
 }
 
 Converter::~Converter()

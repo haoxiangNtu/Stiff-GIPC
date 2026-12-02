@@ -1,4 +1,5 @@
 #include <abd_system/abd_system.h>
+#include <gipc/utils/symbol_cache.h>  // [nv-port 6]
 #include <muda/launch/parallel_for.h>
 #include <gipc/utils/parallel_algorithm/transform.h>
 #include <gipc/utils/parallel_algorithm/scatter.h>
@@ -59,7 +60,7 @@ void ABDSystem::_massbin_prep(size_t total_components)
     if(need > m_massbin_cap)
     { if(m_massbin) cudaFree(m_massbin); cudaMalloc((void**)&m_massbin, need * sizeof(double)); m_massbin_cap = need; }
     cudaMemset(m_massbin, 0, need * sizeof(double));
-    cudaMemcpyToSymbol(g_massbin, &m_massbin, sizeof(double*));
+    gipc_to_symbol_cached(g_massbin, &m_massbin, sizeof(double*));
 }
 void ABDSystem::init_system(ABDSimData& sim_data)
 {

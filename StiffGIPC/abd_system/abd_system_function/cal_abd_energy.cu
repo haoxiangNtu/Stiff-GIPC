@@ -15,7 +15,7 @@ Float ABDSystem::cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host)
     auto  boundry_type   = sim_data.body_id_to_boundary_type();
     if(!abd_count)
         return 0;
-    ParallelFor()
+    ParallelFor(abd_small_block())
         .kernel_name(__FUNCTION__)
         .apply(abd_count,
                [kinetic_energies = m_kinetic_energy_per_affine_body.viewer().name("kinetic_energies"),
@@ -174,7 +174,7 @@ Float ABDSystem::cal_abd_shape_energy(ABDSimData& sim_data, bool copy_to_host)
         return 0;
     m_shape_energy_per_affine_body.resize(abd_count);
 
-    ParallelFor()
+    ParallelFor(abd_small_block())
         .kernel_name(__FUNCTION__)
         .apply(abd_count,
                [shape_energies = m_shape_energy_per_affine_body.viewer().name("abd_shape_energy"),
@@ -209,7 +209,7 @@ Float ABDSystem::cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host)
 
     m_joint_energy_per_joint.resize(num_joints);
 
-    ParallelFor()
+    ParallelFor(abd_small_block())
         .kernel_name(__FUNCTION__)
         .apply(num_joints,
                [energies       = m_joint_energy_per_joint.viewer().name("joint_energies"),
@@ -299,33 +299,33 @@ double ABDSystem::cal_abd_energy_perenv(ABDSimData& sim_data,
     // per-body terms: kinetic, shape (element i -> body i)
     if(abd_count > 0)
     {
-        ParallelFor(256).apply(abd_count,
+        ParallelFor(abd_small_block()).apply(abd_count,
             [E = m_kinetic_energy_per_affine_body.cviewer().name("K"),
              body_to_group, ng, ebin] __device__(int i) mutable
             { int g = body_to_group[i]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });
-        ParallelFor(256).apply(abd_count,
+        ParallelFor(abd_small_block()).apply(abd_count,
             [E = m_shape_energy_per_affine_body.cviewer().name("V"),
              body_to_group, ng, ebin] __device__(int i) mutable
             { int g = body_to_group[i]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });
     }
     // constraint terms: keyed by parent_body_id (parent/child same env after P1)
     if(m_num_joints > 0)
-        ParallelFor(256).apply(m_num_joints,
+        ParallelFor(abd_small_block()).apply(m_num_joints,
             [E = m_joint_energy_per_joint.cviewer().name("J"),
              d = m_joint_data.cviewer().name("jd"), body_to_group, ng, ebin] __device__(int i) mutable
             { int g = body_to_group[d(i).parent_body_id]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });
     if(m_num_revolute_driving > 0)
-        ParallelFor(256).apply(m_num_revolute_driving,
+        ParallelFor(abd_small_block()).apply(m_num_revolute_driving,
             [E = m_revolute_driving_energy_per.cviewer().name("R"),
              d = m_revolute_driving_data.cviewer().name("rd"), body_to_group, ng, ebin] __device__(int i) mutable
             { int g = body_to_group[d(i).parent_body_id]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });
     if(m_num_prismatic > 0)
-        ParallelFor(256).apply(m_num_prismatic,
+        ParallelFor(abd_small_block()).apply(m_num_prismatic,
             [E = m_prismatic_energy_per.cviewer().name("P"),
              d = m_prismatic_data.cviewer().name("pd"), body_to_group, ng, ebin] __device__(int i) mutable
             { int g = body_to_group[d(i).parent_body_id]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });
     if(m_num_prismatic_driving > 0)
-        ParallelFor(256).apply(m_num_prismatic_driving,
+        ParallelFor(abd_small_block()).apply(m_num_prismatic_driving,
             [E = m_prismatic_driving_energy_per.cviewer().name("PD"),
              d = m_prismatic_driving_data.cviewer().name("pdd"), body_to_group, ng, ebin] __device__(int i) mutable
             { int g = body_to_group[d(i).parent_body_id]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });

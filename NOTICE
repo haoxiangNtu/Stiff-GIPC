@@ -1,0 +1,26 @@
+Stiff-GIPC / stiff-physics Third-Party Notices
+==============================================
+
+Stiff-GIPC is primarily distributed under the Mozilla Public License Version 2.0
+(MPL-2.0, see LICENSE). Under MPL-2.0 Section 1.7 and Section 3.3 ("Larger Work"),
+this distribution combines MPL-2.0 Covered Software with separate files licensed
+under the Apache License, Version 2.0 (full text in StiffGIPC/muda/LICENSE).
+
+1. Register-Resident MAS Cluster Inverse Kernel
+   - File: StiffGIPC/gipc/utils/mas_inverse_sweep48.cuh
+   - Origin: Adapted from spiriMirror/libuipc
+     (src/backends/cuda/finite_element/mas_preconditioner_engine.cu, PR #516)
+   - Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+   - License: Apache License, Version 2.0 (see StiffGIPC/muda/LICENSE)
+   - Modifications: Adapted to Stiff-GIPC MasMatrixSymT / MasMatrixSymf storage
+     layout (BANKSIZE = 16, 48x48 symmetric cluster blocks) and packaged as a
+     standalone header.
+
+2. MUDA (MUlti-paradigm Device Abstraction)
+   - Directory: StiffGIPC/muda/
+   - License: Apache License, Version 2.0 (see StiffGIPC/muda/LICENSE)
+
+3. METIS & GKlib
+   - Directory: MeshProcess/External/METIS/, MeshProcess/External/GKlib/
+   - Copyright Regents of the University of Minnesota
+   - License: Apache License, Version 2.0

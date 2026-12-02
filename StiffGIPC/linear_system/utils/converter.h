@@ -34,6 +34,13 @@ class Converter
 
     void ge2sym(GIPCTripletMatrix& global_triplets);
 
+    // [nv-port 4] non-strict conversion: sort keys, mark segment heads, sum every segment straight from
+    // the unsorted blocks through the sort permutation (no gather copy, no zeroed scratch, no atomics).
+    void _convert_segmented_fast(GIPCTripletMatrix& global_triplets,
+                                 const int&         start,
+                                 const int&         length,
+                                 const int&         out_start_id);
+
     ~Converter();
 
   private:

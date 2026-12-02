@@ -1,4 +1,5 @@
 #include <abd_system/abd_system.h>
+#include <gipc/utils/symbol_cache.h>  // [nv-port 6]
 #include <abd_system/abd_driving_joint.h>   // [force-control] extract_A, RevoluteDrivingGPUData
 #include <muda/cub/device/device_reduce.h>
 #include <gipc/utils/timer.h>
@@ -55,7 +56,7 @@ void ABDSystem::cal_q_tilde(ABDSimData& sim_data)
         if(wn > m_abd_wrenchbin_cap)
         { if(m_abd_wrenchbin) cudaFree(m_abd_wrenchbin); cudaMalloc((void**)&m_abd_wrenchbin, wn * sizeof(double)); m_abd_wrenchbin_cap = wn; }
         cudaMemset(m_abd_wrenchbin, 0, wn * sizeof(double));
-        cudaMemcpyToSymbol(g_abd_wrenchbin, &m_abd_wrenchbin, sizeof(double*));
+        gipc_to_symbol_cached(g_abd_wrenchbin, &m_abd_wrenchbin, sizeof(double*));
     }
     if(m_num_revolute_driving > 0)
     {

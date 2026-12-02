@@ -1799,9 +1799,6 @@ __global__ void _calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInvers
     }
 #endif
 
-
-    
-
     Eigen::Vector<double, 9> pepf = __GEIGEN__::__Mat3x3_to_vec9_Eigen_double(PEPF);
 
 
@@ -1881,6 +1878,198 @@ __global__ void _calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInvers
         }
     }
 }
+
+__global__ void _calculate_fem_gradient_hessian_sparse(__GEIGEN__::Matrix3x3d* DmInverses,
+                                                const double3* vertexes,
+                                                const uint4*   tetrahedras,
+                                                const double*    volume,
+                                                double3*         gradient,
+                                                int              tetrahedraNum,
+                                                const double*    lenRate,
+                                                const double*    volRate,
+                                                //uint4*           tet_ids,
+                                                int              global_offset,
+                                                Eigen::Matrix3d* triplet_values,
+                                                int*             row_ids,
+                                                int*             col_ids,
+                                                double IPC_dt,int global_hessian_fem_offset,
+                                                const int* tet_to_abd_body /* nullable */)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if(idx >= tetrahedraNum)
+        return;
+
+    // [Phase 4 hybrid] If this tet is rigid-internal (all 4 verts pinned to
+    // the SAME ABD body), its strain energy is structurally redundant w.r.t.
+    // the ABD body's own E_orth orthogonality penalty (per Phase 0/3 design).
+    // Skip the SVD + makePD work; write 10 zero-valued triplets at (v0, v0)
+    // to keep the global triplet array layout stable for the downstream
+    // chain-rule kernel and CSR converter (each FEM tet must occupy 10 slots).
+    if(tet_to_abd_body != nullptr && tet_to_abd_body[idx] >= 0)
+    {
+        int v0      = tetrahedras[idx].x;
+        int row     = v0 + global_hessian_fem_offset;
+        int gtrioff = global_offset + idx * 10;
+        for(int kk = 0; kk < 10; ++kk)
+        {
+            row_ids[gtrioff + kk] = row;
+            col_ids[gtrioff + kk] = row;
+            triplet_values[gtrioff + kk].setZero();
+        }
+        return;
+    }
+
+    // [nv-port 7] structured dF/dx: PFPX(3c+d, 3a+d) = D[a][c] (a = vertex, c = column of F), zero
+    // elsewhere; D[0][c] summed in the order of __computePFPX3D_Eigen_double (bitwise the same D).
+    double Dc[4][3];
+    {
+        const __GEIGEN__::Matrix3x3d& Dm = DmInverses[idx];
+        for(int c = 0; c < 3; c++)
+        {
+            Dc[0][c] = -(Dm.m[0][c] + Dm.m[1][c] + Dm.m[2][c]);
+            Dc[1][c] = Dm.m[0][c];
+            Dc[2][c] = Dm.m[1][c];
+            Dc[3][c] = Dm.m[2][c];
+        }
+    }
+
+    __GEIGEN__::Matrix3x3d Ds;
+    __calculateDms3D_double(vertexes, tetrahedras[idx], Ds);
+    __GEIGEN__::Matrix3x3d F;
+    __M_Mat_multiply(Ds, DmInverses[idx], F);
+
+    double I2 = __GEIGEN__::__squaredNorm(F);
+    double I3 = __GEIGEN__::__Determiant(F);
+#ifdef USE_SNK2
+    __GEIGEN__::Matrix3x3d PEPF =
+        __computePEPF_StableNHK3D2_double(F, I2, I3, lenRate[idx], volRate[idx]);
+#elif USE_SNK1
+    __GEIGEN__::Matrix3x3d PEPF =
+        __computePEPF_StableNHK3D1_double(F, I2, I3, lenRate[idx], volRate[idx]);
+#else
+    Eigen::Matrix<double, 3, 3> MF, UU, VV;
+    Eigen::Matrix<double, 3, 1> SS;
+    for(int i = 0; i < 3; i++)
+    {
+        for(int j = 0; j < 3; j++)
+        {
+            MF(i, j) = F.m[i][j];
+        }
+    }
+    __GEIGEN__::math::qr_svd(MF, SS, UU, VV);
+    Eigen::Matrix<double, 3, 3> eso_PEPF =
+        computePEPF_ARAP_double(MF, UU, VV, lenRate[idx]);
+    __GEIGEN__::Matrix3x3d PEPF;
+    for(int i = 0; i < 3; i++)
+    {
+        for(int j = 0; j < 3; j++)
+        {
+            PEPF.m[i][j] = eso_PEPF(i, j);
+        }
+    }
+#endif
+
+    Eigen::Vector<double, 9> pepf = __GEIGEN__::__Mat3x3_to_vec9_Eigen_double(PEPF);
+
+
+    //__GEIGEN__::Matrix12x9d PFPXTranspose = __GEIGEN__::__Transpose9x12(PFPX);
+    // f_a = s * sum_c D[a][c] * (column c of dE/dF), s = dt^2 * volume
+    double f[12];
+    {
+        const double sG = IPC_dt * IPC_dt * volume[idx];
+        for(int a = 0; a < 4; a++)
+            for(int d = 0; d < 3; d++)
+            {
+                double acc = 0.0;
+                for(int c = 0; c < 3; c++)
+                    acc += Dc[a][c] * pepf[3 * c + d];
+                f[3 * a + d] = sG * acc;
+            }
+    }
+        //__GEIGEN__::__s_vec12_multiply(__GEIGEN__::__M12x9_v9_multiply(PFPXTranspose, pepf),
+                                       //IPC_dt * IPC_dt * volume[idx]);
+    //printf("%f  %f  %f  %f  %f  %f  %f  %f  %f  %f  %f  %f\n", f.v[0], f.v[1], f.v[2], f.v[3], f.v[4], f.v[5], f.v[6], f.v[7], f.v[8], f.v[9], f.v[10], f.v[11]);
+
+    {
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].x) * 3 + 0) * BINNED_K, f[0]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].x) * 3 + 1) * BINNED_K, f[1]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].x) * 3 + 2) * BINNED_K, f[2]);
+
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].y) * 3 + 0) * BINNED_K, f[3]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].y) * 3 + 1) * BINNED_K, f[4]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].y) * 3 + 2) * BINNED_K, f[5]);
+
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].z) * 3 + 0) * BINNED_K, f[6]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].z) * 3 + 1) * BINNED_K, f[7]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].z) * 3 + 2) * BINNED_K, f[8]);
+
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].w) * 3 + 0) * BINNED_K, f[9]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].w) * 3 + 1) * BINNED_K, f[10]);
+        binned_deposit(g_gbin + ((size_t)(tetrahedras[idx].w) * 3 + 2) * BINNED_K, f[11]);
+    }
+
+#ifdef USE_SNK2
+    Matrix<double, 9, 9> Hq;
+    __project_StabbleNHK_H_3D2_makePD(Hq, F, I2, I3, lenRate[idx], volRate[idx]);
+#elif USE_SNK1
+    Eigen::Matrix<double, 9,9> Hq;
+    __project_StabbleNHK_H_3D1_makePD(Hq, I3, lenRate[idx], volRate[idx], F);
+#else
+    Eigen::Matrix<double, 9, 9> Hq = project_ARAP_H_3D(SS, UU, VV, lenRate[idx]);
+#endif
+
+    // H_ab = sH * sum_{c,c'} D[a][c] * Hq_blk(c, c') * D[b][c'] for a <= b: about 600 FMAs instead of
+    // the dense 12x9x9 + 12x9x12 triple product, and no 9x12 / 12x12 local matrices. Written in the
+    // original order (ii <= jj), transposed when the global row exceeds the column.
+    const double sH = volume[idx] * IPC_dt * IPC_dt;
+    unsigned int fem_index[4] = {tetrahedras[idx].x + global_hessian_fem_offset,
+                                 tetrahedras[idx].y + global_hessian_fem_offset,
+                                 tetrahedras[idx].z + global_hessian_fem_offset,
+                                 tetrahedras[idx].w + global_hessian_fem_offset};
+    int triplet_offset = global_offset + 10 * idx;
+    int kk             = 0;
+    for(int ii = 0; ii < 4; ii++)
+    {
+        double G[3][3][3];  // G[c'][d][e] = sum_c D[ii][c] * Hq(3c+d, 3c'+e)
+        for(int cp = 0; cp < 3; cp++)
+            for(int d = 0; d < 3; d++)
+                for(int e = 0; e < 3; e++)
+                {
+                    double acc = 0.0;
+                    for(int c = 0; c < 3; c++)
+                        acc += Dc[ii][c] * Hq(3 * c + d, 3 * cp + e);
+                    G[cp][d][e] = acc;
+                }
+        for(int jj = ii; jj < 4; jj++)
+        {
+            Eigen::Matrix3d blk;
+            for(int d = 0; d < 3; d++)
+                for(int e = 0; e < 3; e++)
+                {
+                    double acc = 0.0;
+                    for(int cp = 0; cp < 3; cp++)
+                        acc += G[cp][d][e] * Dc[jj][cp];
+                    blk(d, e) = sH * acc;
+                }
+            int row = fem_index[ii];
+            int col = fem_index[jj];
+            if(row <= col)
+            {
+                row_ids[triplet_offset + kk]        = row;
+                col_ids[triplet_offset + kk]        = col;
+                triplet_values[triplet_offset + kk] = blk;
+            }
+            else
+            {
+                row_ids[triplet_offset + kk]        = col;
+                col_ids[triplet_offset + kk]        = row;
+                triplet_values[triplet_offset + kk] = blk.transpose();
+            }
+            kk++;
+        }
+    }
+}
+
 
 __device__ __host__ double g_sl(double s, double sLimit, double sHat)
 {

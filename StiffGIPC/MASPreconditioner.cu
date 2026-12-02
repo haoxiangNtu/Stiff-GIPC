@@ -7,6 +7,8 @@
 //
 
 #include "MASPreconditioner.cuh"
+#include <gipc/utils/symbol_cache.h>  // [nv-port 6]
+#include <gipc/utils/thrust_cached_alloc.h>  // [nv-port 5]
 #include <linear_system/utils/binned_reduce.cuh>  // [4.3] MAS determinism: binned reproducible FP
 #include "cuda_tools/cuda_tools.h"
 #include "device_launch_parameters.h"
@@ -811,6 +813,9 @@ __global__ void __inverse6_P96x96(__GEIGEN__::MasMatrixSymf* _preMatrix,
     }
 }
 
+
+// [nv-port 2] Standalone Apache-2.0 register-sweep MAS cluster inverse (MPL-2.0 Larger Work boundary)
+#include <gipc/utils/mas_inverse_sweep48.cuh>
 
 __global__ void __buildMultiLevelR_optimized_new(const double3* _R,
                                                  Eigen::Vector3f*  _multiLR,
@@ -1976,7 +1981,7 @@ void MASPreconditioner::BuildLevel1()
     int numBlocks = (number + blockSize - 1) / blockSize;
     //exclusive(d_prefixOriginal, d_prefixSumOriginal); wait to do;
     int warpNum = (number + BANKSIZE - 1) / BANKSIZE;
-    thrust::exclusive_scan(thrust::device_ptr<int>(d_prefixOriginal),
+    thrust::exclusive_scan(GIPC_THRUST_POLICY, thrust::device_ptr<int>(d_prefixOriginal),
                            thrust::device_ptr<int>(d_prefixOriginal) + warpNum,
                            thrust::device_ptr<int>(d_prefixSumOriginal));
     // [per-env MAS] pad each env's level-1 clusters to a BANKSIZE-aligned block (no bank sharing).
@@ -2005,7 +2010,7 @@ void MASPreconditioner::BuildLevel1()
     int numBlocks = (number + blockSize - 1) / blockSize;
     //exclusive(d_prefixOriginal, d_prefixSumOriginal); wait to do;
     int warpNum = (number + BANKSIZE - 1) / BANKSIZE;
-    thrust::exclusive_scan(thrust::device_ptr<int>(d_prefixOriginal),
+    thrust::exclusive_scan(GIPC_THRUST_POLICY, thrust::device_ptr<int>(d_prefixOriginal),
                            thrust::device_ptr<int>(d_prefixOriginal) + warpNum,
                            thrust::device_ptr<int>(d_prefixSumOriginal));
     _buildLevel1<<<numBlocks, blockSize>>>(d_levelSize,
@@ -2085,7 +2090,7 @@ void MASPreconditioner::PrefixSumLx(int level)
     int numBlocks  = (number + blockSize - 1) / blockSize;
 
     int warpNum = (number + BANKSIZE - 1) / BANKSIZE;
-    thrust::exclusive_scan(thrust::device_ptr<unsigned int>(d_nextPrefix),
+    thrust::exclusive_scan(GIPC_THRUST_POLICY, thrust::device_ptr<unsigned int>(d_nextPrefix),
                            thrust::device_ptr<unsigned int>(d_nextPrefix) + warpNum,
                            thrust::device_ptr<unsigned int>(d_nextPrefixSum));
     // [per-env MAS] pad each env's level-(level+1) clusters to a BANKSIZE-aligned block.
@@ -2237,7 +2242,7 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
             CUDA_SAFE_CALL(cudaMemset(
                 d_matbin + (size_t)startC * MAS_NB * 9 * BINNED_K, 0,
                 (size_t)(endC - startC) * MAS_NB * 9 * BINNED_K * sizeof(double)));
-        CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_matbin, &d_matbin, sizeof(double*)));
+        CUDA_SAFE_CALL(gipc_to_symbol_cached(g_matbin, &d_matbin, sizeof(double*)));
     }
     if(true)
     {
@@ -2540,7 +2545,44 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
             _mas_comb_mat<<<(nblk + 255) / 256, 256>>>(d_inverseMatMas, d_matbin, startC, endC);
     }
 
-    __inverse6_P96x96<<<numBlocks2, blockSize2>>>(d_precondMatMas, d_inverseMatMas, number2);
+    // [nv-port 2] register sweep inverse (one 96-thread block per cluster); STIFF_MAS_INV_GJ=1 = old kernel
+    static const bool s_mas_inv_gj = getenv("STIFF_MAS_INV_GJ") != nullptr;
+    if(s_mas_inv_gj)
+        __inverse6_P96x96<<<numBlocks2, blockSize2>>>(d_precondMatMas, d_inverseMatMas, number2);
+    else
+    {
+        const int nmat = totalNumberClusters / BANKSIZE;
+        if(nmat > 0)
+            _mas_inverse_sweep48<<<nmat, MAS_SWEEP_THREADS>>>(d_precondMatMas, d_inverseMatMas, nmat);
+        // [nv-port 2] STIFF_MAS_INV_CHECK=1: for the first 5 assemblies also run the old kernel on the
+        // same input and print max |sweep - GJ| and max |entry| over every stored float.
+        static const bool s_check   = getenv("STIFF_MAS_INV_CHECK") != nullptr;
+        static int        s_checked = 0;
+        if(s_check && nmat > 0 && s_checked < 5)
+        {
+            ++s_checked;
+            __GEIGEN__::MasMatrixSymf* ref = nullptr;
+            unsigned int*              acc = nullptr;
+            CUDA_SAFE_CALL(cudaMalloc((void**)&ref, (size_t)nmat * sizeof(__GEIGEN__::MasMatrixSymf)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&acc, 3 * sizeof(unsigned int)));
+            CUDA_SAFE_CALL(cudaMemset(acc, 0, 3 * sizeof(unsigned int)));
+            __inverse6_P96x96<<<numBlocks2, blockSize2>>>(ref, d_inverseMatMas, number2);
+            const size_t n = (size_t)nmat * sizeof(__GEIGEN__::MasMatrixSymf) / sizeof(float);
+            _mas_inv_cmp<<<(unsigned)((n + 255) / 256), 256>>>(
+                reinterpret_cast<const float*>(d_precondMatMas), reinterpret_cast<const float*>(ref), n, acc);
+            unsigned int h[3];
+            CUDA_SAFE_CALL(cudaMemcpy(h, acc, sizeof(h), cudaMemcpyDeviceToHost));
+            float max_abs_diff, max_entry, max_rel;
+            memcpy(&max_abs_diff, &h[0], 4);
+            memcpy(&max_entry, &h[1], 4);
+            memcpy(&max_rel, &h[2], 4);
+            printf("[mas-inv-check] clusters=%d floats=%zu max|sweep-GJ|=%.3e max|entry|=%.3e "
+                   "max rel (entries > 1e-3 max)=%.3e\n",
+                   nmat, n, max_abs_diff, max_entry, max_rel);
+            CUDA_SAFE_CALL(cudaFree(ref));
+            CUDA_SAFE_CALL(cudaFree(acc));
+        }
+    }
 
     //cudaEventRecord(end1);
 
@@ -3029,8 +3071,8 @@ void MASPreconditioner::initPreconditioner_Matrix()
     // [MAS graph-capture] bind the binned-accumulator device symbols ONCE here —
     // the per-call cudaMemcpyToSymbol in preconditioning() was a synchronous API
     // call inside the PCG-graph capture region (cudaErrorStreamCaptureUnsupported).
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_mRbin, &d_mRbin, sizeof(double*)));
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_mZbin, &d_mZbin, sizeof(double*)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_mRbin, &d_mRbin, sizeof(double*)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_mZbin, &d_mZbin, sizeof(double*)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_matbin,
                               (size_t)(totalCluster / BANKSIZE) * MAS_NB * 9 * BINNED_K
                                   * sizeof(double)));
@@ -3076,8 +3118,8 @@ void MASPreconditioner::ensureOutputClusterCapacity(int need)
     CUDA_SAFE_CALL(cudaFree(d_mZbin));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_mZbin,
                               (size_t)3 * newCap * BINNED_K * sizeof(double)));
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_mRbin, &d_mRbin, sizeof(double*)));
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_mZbin, &d_mZbin, sizeof(double*)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_mRbin, &d_mRbin, sizeof(double*)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_mZbin, &d_mZbin, sizeof(double*)));
     CUDA_SAFE_CALL(cudaFree(d_matbin));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_matbin,
                               (size_t)(newCap / BANKSIZE) * MAS_NB * 9 * BINNED_K

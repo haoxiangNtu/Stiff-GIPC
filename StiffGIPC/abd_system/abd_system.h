@@ -11,6 +11,25 @@
 #include "linear_system/linear_system/global_matrix.h"
 #include <Eigen/Dense>
 #include <unordered_map>
+#include <cstdlib>
+
+namespace gipc
+{
+// [nv-port 3] Block size for kernels whose threads are bodies or joints (a few hundred at most).
+// With 256-thread blocks 574 bodies occupy 3 SMs while every thread runs a heavy FP64 / local-memory
+// workload; one-warp blocks spread the same threads over ~18 SMs. Idea from libuipc PR #514
+// (NVIDIA: "kernels that cover a few joints or bodies launch one-warp blocks"). Only the launch shape
+// changes, not the per-thread arithmetic. STIFF_ABD_BS=<n> overrides (256 = v0.8.5.5 behaviour).
+inline int abd_small_block()
+{
+    static const int bs = [] {
+        const char* s = std::getenv("STIFF_ABD_BS");
+        int         v = s ? std::atoi(s) : 32;
+        return v > 0 ? v : 32;
+    }();
+    return bs;
+}
+}  // namespace gipc
 namespace gipc
 {
 

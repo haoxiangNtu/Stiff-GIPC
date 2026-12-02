@@ -27,3 +27,4 @@ dev = ["pytest", "black", "ruff"]
 cmake.build-type = "Release"
 cmake.args = ["-DBUILD_GL_VIEWER=OFF"]
 wheel.packages = ["stiff_physics"]
+wheel.license-files = ["LICENSE", "NOTICE", "StiffGIPC/muda/LICENSE"]

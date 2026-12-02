@@ -7,6 +7,8 @@
 //
 
 #include "GIPC.cuh"
+#include <gipc/utils/symbol_cache.h>  // [nv-port 6]
+#include <gipc/utils/thrust_cached_alloc.h>  // [nv-port 5]
 #include "eigen_data.h"  // Vector12 for stitch local-frame fix
 #include <stdexcept>     // [d-floor fail-fast] ground-distance collapse -> throw
 #include <string>
@@ -3215,16 +3217,16 @@ __device__ int g_ground_hess_legacy = 0;
 // foldshirt strict by f0k2; default 1 restores 17-digit reproducibility). The latch only RELAXES
 // to 0 for merged/isolated.
 __device__ int g_det_reduce = 1;
-static void set_det_reduce(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_det_reduce, &v, sizeof(int))); }
-static void set_binned_on(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_binned_on, &v, sizeof(int))); }
+static void set_det_reduce(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_det_reduce, &v, sizeof(int))); }
+static void set_binned_on(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_binned_on, &v, sizeof(int))); }
 // [xenv crack] target verts for the reliable (low-volume) deposit trace — set via env.
 __device__ int g_bar_trace = 0;
 __device__ int g_tgt0 = -1;
 __device__ int g_tgt1 = -1;
 static void set_bar_targets(int t, int a, int b){
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_bar_trace, &t, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_tgt0, &a, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_tgt1, &b, sizeof(int))); }
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_bar_trace, &t, sizeof(int)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_tgt0, &a, sizeof(int)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_tgt1, &b, sizeof(int))); }
 __device__ inline void _gfxAdd(int v, int comp, double val)
 {
     if(g_bar_trace && (v == g_tgt0 || v == g_tgt1))
@@ -9374,7 +9376,7 @@ void GIPC::MALLOC_DEVICE_MEM()
     {   // [PSD clamp] ground-Hessian projection opt-out (see g_ground_hess_legacy)
         const char* v      = getenv("STIFF_GROUND_HESS_LEGACY");
         int         legacy = (v && v[0] && v[0] != '0') ? 1 : 0;
-        CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ground_hess_legacy, &legacy, sizeof(int)));
+        CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ground_hess_legacy, &legacy, sizeof(int)));
     }
 
     // [multi-env S1] per-env feasible-alpha substrate (physics-neutral until S2).
@@ -9418,7 +9420,7 @@ void GIPC::MALLOC_DEVICE_MEM()
     // [multi-env determinism 4.3] binned gradient accumulator (BINNED_K bins per vert*comp).
     CUDA_SAFE_CALL(cudaMalloc((void**)&g_grad_binned,
                               3 * (size_t)vertexNum * BINNED_K * sizeof(double)));
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_gbin, &g_grad_binned, sizeof(double*)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_gbin, &g_grad_binned, sizeof(double*)));
 
     pcg_data.Malloc_DEVICE_MEM(vertexNum, tetrahedraNum);
 }
@@ -9887,12 +9889,12 @@ void GIPC::carryFrictionAnchors()
     }
     if((void*)sym != m_fric_sym_last)
     {
-        CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_fric_anchor_d, &sym, sizeof(double3*)));
+        CUDA_SAFE_CALL(gipc_to_symbol_cached(g_fric_anchor_d, &sym, sizeof(double3*)));
         m_fric_sym_last = (void*)sym;
     }
     if((void*)sym_gd != m_fric_sym_gd_last)
     {
-        CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_fric_anchor_gd_d, &sym_gd, sizeof(double3*)));
+        CUDA_SAFE_CALL(gipc_to_symbol_cached(g_fric_anchor_gd_d, &sym_gd, sizeof(double3*)));
         m_fric_sym_gd_last = (void*)sym_gd;
     }
 }
@@ -12422,7 +12424,9 @@ void calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInverses,
         return;
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
-    _calculate_fem_gradient_hessian<<<blockNum, threadNum>>>(
+    // [nv-port 7] structured dF/dx kernel by default; STIFF_FEM_DENSE=1 = the original dense products
+    static const bool s_fem_dense = getenv("STIFF_FEM_DENSE") != nullptr;
+    (s_fem_dense ? _calculate_fem_gradient_hessian : _calculate_fem_gradient_hessian_sparse)<<<blockNum, threadNum>>>(
         DmInverses + tetrahedraNum_ABD,
         vertexes,
         tetrahedras + tetrahedraNum_ABD,
@@ -12903,7 +12907,7 @@ void updateNeighborInfo(unsigned int*   _neighborList,
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;  //
     _updateNeighborNum<<<blockNum, threadNum>>>(_neighborNumInit, _neighborNum, sortIndex, numbers);
-    thrust::exclusive_scan(thrust::device_ptr<unsigned int>(_neighborNum),
+    thrust::exclusive_scan(GIPC_THRUST_POLICY, thrust::device_ptr<unsigned int>(_neighborNum),
                            thrust::device_ptr<unsigned int>(_neighborNum) + numbers,
                            thrust::device_ptr<unsigned int>(_neighborStartTemp));
     _updateNeighborList<<<blockNum, threadNum>>>(d_neighborListInit,
@@ -13553,17 +13557,43 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                               3 * (size_t)vertexNum * BINNED_K * sizeof(double)));
     CUDA_SAFE_CALL(cudaMemset(TetMesh.shape_grads, 0, vertexNum * sizeof(double3)));
 
-    // [multi-env determinism 4.3] zero the WHOLE triplet buffer (block values + row/col) to the
-    // reserved capacity. The triplet count is a provable UPPER BOUND (16 slots/pair, but PP/PE/PT
-    // write fewer) → reserved-but-unwritten slots otherwise hold GARBAGE that the converter
-    // processes → non-deterministic matrix. Zeroing makes them (0,0)=0 (benign + deterministic).
+    // [multi-env determinism 4.3] zero the triplet buffer (block values + row/col). The triplet count is
+    // a provable UPPER BOUND (16 slots/pair, but PP/PE/PT write fewer) → reserved-but-unwritten slots
+    // otherwise hold GARBAGE that the converter processes → non-deterministic matrix. Zeroing makes
+    // them (0,0)=0 (benign + deterministic).
+    // [nv-port 1/ bounded memset, ported from feat/mpm-liquid 10-09] Only the contact sections at the
+    // head of the stream (barrier, friction, ground) can hold such slots: every later writer fills its
+    // slots completely, and the converter / partition / ABD scratch regions are written before they are
+    // read. So zero [0, contact end) instead of the whole capacity (5.4 GB + 2 x 0.3 GB per Newton
+    // iteration on case2 = ~6 ms) -- bit-identical. The host counts are the ones the barrier / friction
+    // / ground assembly uses to advance the offset. STIFF_TRIPLET_FULL_MEMSET=1 restores the
+    // whole-capacity memset; STIFF_TRIPLET_POISON=1 fills everything past the contact prefix with
+    // NaN / -1 to prove nothing reads it unwritten.
     {
-        size_t cap = gipc_global_triplet.triplet_capacity();
-        if(cap > 0)
+        static const bool s_full   = getenv("STIFF_TRIPLET_FULL_MEMSET") != nullptr;
+        static const bool s_poison = getenv("STIFF_TRIPLET_POISON") != nullptr;
+        size_t            cap      = gipc_global_triplet.triplet_capacity();
+        long long         contact_end =
+            static_cast<long long>(h_cpNum[4]) * M12_Off + static_cast<long long>(h_cpNum[3]) * M9_Off
+            + static_cast<long long>(h_cpNum[2]) * M6_Off + static_cast<long long>(h_gpNum);
+#ifdef USE_FRICTION
+        contact_end += static_cast<long long>(h_cpNum_last[4]) * M12_Off
+                       + static_cast<long long>(h_cpNum_last[3]) * M9_Off
+                       + static_cast<long long>(h_cpNum_last[2]) * M6_Off
+                       + static_cast<long long>(h_gpNum_last);
+#endif
+        size_t n = s_full ? cap : std::min(cap, static_cast<size_t>(std::max(0LL, contact_end)));
+        if(n > 0)
         {
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_values(), 0, cap * 9 * sizeof(double)));
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_row_indices(), 0, cap * sizeof(int)));
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_col_indices(), 0, cap * sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_values(), 0, n * 9 * sizeof(double)));
+            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_row_indices(), 0, n * sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_col_indices(), 0, n * sizeof(int)));
+        }
+        if(s_poison && cap > n)
+        {
+            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_values() + n, 0xFF, (cap - n) * 9 * sizeof(double)));
+            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_row_indices() + n, 0xFF, (cap - n) * sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_col_indices() + n, 0xFF, (cap - n) * sizeof(int)));
         }
     }
 

@@ -1,4 +1,5 @@
 #include <linear_system/solver/pcg_solver.h>
+#include <gipc/utils/symbol_cache.h>  // [nv-port 6]
 #include <linear_system/linear_system/global_linear_system.h>   // [P3] system_ptr()->m_s4_*
 #include <linear_system/utils/binned_reduce.cuh>                // [P3] exact per-env dot
 #include <gipc/utils/timer.h>
@@ -26,7 +27,7 @@ extern int g_dec_k;
 // fast plain shared-atomic into bin 0 (correct, non-deterministic order). Combine sums K bins → works
 // for both (non-binned leaves bins 1..K-1 = 0). Set once from STIFF_FAST_GRAD (same gate as g_binned_on).
 __device__ int g_seg_binned = 1;
-static void set_seg_binned(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_seg_binned, &v, sizeof(int))); }
+static void set_seg_binned(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_seg_binned, &v, sizeof(int))); }
 // [warp-reduce] per-warp fixed-tree pre-sum before the shared-bin deposit: one deposit per WARP
 // instead of one per thread (32x fewer same-address shared atomics — ncu shows this kernel at
 // healthy 62-79% occupancy yet 18.5% of the strict frame: pure atomic-replay serialization).
@@ -37,7 +38,7 @@ static void set_seg_binned(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_seg_binne
 // ulps because their DOF ranges sit at different warp phases; each env stays deterministic.)
 // Warps straddling an env boundary (~1 per 1000 with ~32k DOFs/env) fall back to per-lane deposits.
 __device__ int g_seg_warp = 1;
-static void set_seg_warp(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_seg_warp, &v, sizeof(int))); }
+static void set_seg_warp(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_seg_warp, &v, sizeof(int))); }
 __global__ void _seg_dot_deposit(const double* a, const double* b, const int* d2g,
                                  double* segbin, int ng, int n)
 {

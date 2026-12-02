@@ -7,6 +7,8 @@
 //
 
 #include "mlbvh.cuh"
+#include <gipc/utils/symbol_cache.h>  // [nv-port 6]
+#include <gipc/utils/thrust_cached_alloc.h>  // [nv-port 5]
 #include <cub/device/device_radix_sort.cuh>   // [perenv-parallel #2] malloc-free Morton sort
 #include <cmath>
 #include <cstdlib>   // [ee-lb] getenv/atoi for the launch-variant pick
@@ -31,16 +33,16 @@ __device__ int g_ccd_cp_cap = 0x7fffffff;
 // If counts become env-symmetric ⇒ the dedup line is the asymmetry; if still asymmetric ⇒
 // the edge-tree candidate enumeration (Morton) is.
 __device__ int g_ee_nodedup = 0;
-void set_ee_nodedup(int v) { CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ee_nodedup, &v, sizeof(int))); }
+void set_ee_nodedup(int v) { CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ee_nodedup, &v, sizeof(int))); }
 // [xenv pin/fix] when 1, canonicalize each EE edge's endpoint order by POSITION before _dType_EE
 // (env-invariant since geometry is bit-identical) → kills the flipped-edge-order asymmetry.
 __device__ int g_ee_canon = 0;
-void set_ee_canon(int v) { CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ee_canon, &v, sizeof(int))); }
+void set_ee_canon(int v) { CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ee_canon, &v, sizeof(int))); }
 __device__ __forceinline__ bool _pos_lt(const double3& a, const double3& b)
 { if(a.x != b.x) return a.x < b.x; if(a.y != b.y) return a.y < b.y; return a.z < b.z; }
 // [env-det] global→env-local vertex id (mirror across identical envs); FINAL tie-break in canon.
 __device__ const int* g_vloc = nullptr;
-void set_ee_vloc(const int* p) { CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_vloc, &p, sizeof(int*))); }
+void set_ee_vloc(const int* p) { CUDA_SAFE_CALL(gipc_to_symbol_cached(g_vloc, &p, sizeof(int*))); }
 // [env-det] TOTAL env-invariant vertex order: position lexicographic, ties broken by env-local id.
 __device__ __forceinline__ bool _vless(const double3& a, uint32_t ia, const double3& b, uint32_t ib)
 { if(a.x != b.x) return a.x < b.x; if(a.y != b.y) return a.y < b.y; if(a.z != b.z) return a.z < b.z;
@@ -67,7 +69,7 @@ __device__ __forceinline__ double _seg_seg_d(double3 p1,double3 q1,double3 p2,do
 // [xenv pin] when 1, force the near-parallel EE mollifier OFF (add_e=-1) → drops the -obj_idx-2
 // global-edge-index encoding. Tests whether the residual barrier-gradient asymmetry is the mollifier.
 __device__ int g_ee_nomollify = 0;
-void set_ee_nomollify(int v) { CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ee_nomollify, &v, sizeof(int))); }
+void set_ee_nomollify(int v) { CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ee_nomollify, &v, sizeof(int))); }
 // [xenv crack] log near-threshold EE candidate TESTS (full 4 ids = both edges) to localize the
 // membership residual: did env1 TEST a candidate env0 emitted? (enumeration vs classification)
 __device__ int g_ee_trace = 0;
@@ -76,12 +78,12 @@ __device__ int g_max_stack = 0;  // [ovf] max traversal stack depth reached
 // hottest traversal loops (selfQuery_* = top-2 frame cost). The report side was already gated on
 // STIFF_STACK_DIAG (GIPC.cu) — the probe itself never was. Default OFF.
 __device__ int g_bvh_audit = 0;
-void set_bvh_audit(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_bvh_audit,&v,sizeof(int))); }
+void set_bvh_audit(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_bvh_audit,&v,sizeof(int))); }
 void reset_max_stack(){ int z=0; CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_max_stack,&z,sizeof(int))); }
 int get_max_stack(){ int v=0; CUDA_SAFE_CALL(cudaMemcpyFromSymbol(&v,g_max_stack,sizeof(int))); return v; }
-void set_ee_trace(int v) { CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ee_trace, &v, sizeof(int))); }
+void set_ee_trace(int v) { CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ee_trace, &v, sizeof(int))); }
 __device__ int g_ee_tgt0 = -1; __device__ int g_ee_tgt1 = -1;
-void set_ee_tgt(int a, int b){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ee_tgt0,&a,sizeof(int))); CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ee_tgt1,&b,sizeof(int))); }
+void set_ee_tgt(int a, int b){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ee_tgt0,&a,sizeof(int))); CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ee_tgt1,&b,sizeof(int))); }
 // [env-det] env-LOCAL EE dedup: the once-only ownership `obj < self` uses GLOBAL edge indices, which
 // are not env-mirror ⇒ co-located envs keep different directed instances. Compare the two edges by
 // their env-local vertex-id key instead (mirror-invariant). g_ee_canon gates; needs g_vloc.
@@ -96,7 +98,7 @@ __device__ __forceinline__ uint64_t _edge_lkey(const uint2& e)
 // distance (geometric) instead of the order-sensitive dtype-selected sub-distance ⇒ identical-geometry
 // envs make the SAME emit decision for near-dHat-threshold contacts (the last bit-identity layer).
 __device__ int g_ee_detgate = 0;
-void set_ee_detgate(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ee_detgate, &v, sizeof(int))); }
+void set_ee_detgate(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ee_detgate, &v, sizeof(int))); }
 // [env-det BVH] Morton sort for the per-env (active) build. Default = thrust::sort_by_key (unstable:
 // equal-Morton ties resolved by index VALUE ⇒ env-asymmetric for co-located near-degenerate geometry).
 // STIFF_BVH_ENVDET ⇒ stable_sort_by_key: equal-Morton ties keep the (env-local-canonical) active-list
@@ -161,8 +163,8 @@ void set_emit_caps(int dcd_cap, int ccd_cap)
                 "the CCD mirror buffer can overflow. A pair-buffer grow site "
                 "raised the DCD cap without growing the CCD mirror.\n",
                 dcd_cap, ccd_cap);
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_dcd_cp_cap, &dcd_cap, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_ccd_cp_cap, &ccd_cap, sizeof(int)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_dcd_cp_cap, &dcd_cap, sizeof(int)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_ccd_cp_cap, &ccd_cap, sizeof(int)));
 }
 
 
@@ -1556,7 +1558,7 @@ __global__ void _calcLeafNodes_indirect(Node*           _nodes,
 // sort into separate contiguous blocks (env-symmetric tree), instead of the default global-index
 // tie-break that interleaves equal-Morton co-located prims non-deterministically. STIFF_BVH_ENVDET.
 __device__ int g_bvh_envmajor = 0;
-void set_bvh_envmajor(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_bvh_envmajor, &v, sizeof(int))); }
+void set_bvh_envmajor(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_bvh_envmajor, &v, sizeof(int))); }
 __global__ void _calcMChash(uint64_t* _MChash, AABB* _bvs, int number, const int* prim_env,
                             const int* prim_localid, const double3* env_offset,
                             const uint32_t* prim_v0)
@@ -1679,7 +1681,7 @@ __global__ void _sortBvs(const uint32_t* _indices, AABB* _bvs, AABB* _temp_bvs, 
 
 // [env-part B] traversal pruning gate: skip other-env subtrees by env-id (no cross-env candidates).
 __device__ int g_bvh_envpart = 0;
-void set_bvh_envpart(int v){ CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_bvh_envpart, &v, sizeof(int))); }
+void set_bvh_envpart(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_bvh_envpart, &v, sizeof(int))); }
 
 // [perenv-par] per-vertex env id (= d_point_to_group); cross-env self-collision pairs skipped at
 // emission when set. -1 = ungrouped/static (never skipped). Null = gate off (byte-for-byte legacy).
@@ -1687,7 +1689,7 @@ __device__ const int* g_self_p2g = nullptr;
 __device__ unsigned long long g_xskip = 0;   // [debug] count of cross-env pairs skipped
 void set_self_p2g(const int* p){
     if(getenv("STIFF_XSKIP_DBG")) fprintf(stderr, "[self_p2g] set to %p\n", (const void*)p);
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_self_p2g, &p, sizeof(const int*)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_self_p2g, &p, sizeof(const int*)));
 }
 unsigned long long get_xskip(){ unsigned long long h=0; cudaMemcpyFromSymbol(&h, g_xskip, sizeof(h)); return h; }
 
@@ -1706,7 +1708,7 @@ __device__ inline bool _same_env(int vA, int vB)
 }
 void mlbvh_set_vertex_env_id(const int* d_vertex_env_id)
 {
-    CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_vertex_env_id, &d_vertex_env_id, sizeof(const int*)));
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_vertex_env_id, &d_vertex_env_id, sizeof(const int*)));
 }
 
 // [perenv-par] skip a self-collision pair iff both representative verts are in DIFFERENT non-negative
@@ -2808,9 +2810,9 @@ double lbvh_f::Construct(cudaStream_t stream)
     //CUDA_SAFE_CALL(cudaDeviceSynchronize());
     scene = calcMaxBV(_bvs, _tempLeafBox, face_number);
     calcMChash(_MChash, _bvs, face_number, m_prim_env, m_prim_localid, m_env_offset, m_prim_v0);
-    thrust::sequence(thrust::device_ptr<uint32_t>(_indices),
+    thrust::sequence(GIPC_THRUST_POLICY, thrust::device_ptr<uint32_t>(_indices),
                      thrust::device_ptr<uint32_t>(_indices) + face_number);
-    thrust::sort_by_key(thrust::device_ptr<uint64_t>(_MChash),
+    thrust::sort_by_key(GIPC_THRUST_POLICY, thrust::device_ptr<uint64_t>(_MChash),
                         thrust::device_ptr<uint64_t>(_MChash) + face_number,
                         thrust::device_ptr<uint32_t>(_indices));
     sortBvs(_indices, _bvs, _tempLeafBox, face_number);
@@ -2849,10 +2851,10 @@ double lbvh_f::ConstructFullCCD(const double3* moveDir, const double& alpha, cud
                         alpha_dev);
     scene = calcMaxBV(_bvs, _tempLeafBox, face_number);
     calcMChash(_MChash, _bvs, face_number, m_prim_env, m_prim_localid, m_env_offset, m_prim_v0);
-    thrust::sequence(thrust::device_ptr<uint32_t>(_indices),
+    thrust::sequence(GIPC_THRUST_POLICY, thrust::device_ptr<uint32_t>(_indices),
                      thrust::device_ptr<uint32_t>(_indices) + face_number);
 
-    thrust::sort_by_key(thrust::device_ptr<uint64_t>(_MChash),
+    thrust::sort_by_key(GIPC_THRUST_POLICY, thrust::device_ptr<uint64_t>(_MChash),
                         thrust::device_ptr<uint64_t>(_MChash) + face_number,
                         thrust::device_ptr<uint32_t>(_indices));
     sortBvs(_indices, _bvs, _tempLeafBox, face_number);
@@ -2897,11 +2899,11 @@ double lbvh_e::Construct(cudaStream_t stream)
                 _bodyId, _collision_skip_matrix, _collision_body_count);
     scene = calcMaxBV(_bvs, _tempLeafBox, edge_number);
     calcMChash(_MChash, _bvs, edge_number, m_prim_env, m_prim_localid, m_env_offset, m_prim_v0);
-    thrust::sequence(thrust::device_ptr<uint32_t>(_indices),
+    thrust::sequence(GIPC_THRUST_POLICY, thrust::device_ptr<uint32_t>(_indices),
                      thrust::device_ptr<uint32_t>(_indices) + edge_number);
     //cudaEventRecord(end0);
 
-    thrust::sort_by_key(thrust::device_ptr<uint64_t>(_MChash),
+    thrust::sort_by_key(GIPC_THRUST_POLICY, thrust::device_ptr<uint64_t>(_MChash),
                         thrust::device_ptr<uint64_t>(_MChash) + edge_number,
                         thrust::device_ptr<uint32_t>(_indices));
     sortBvs(_indices, _bvs, _tempLeafBox, edge_number);
@@ -2955,10 +2957,10 @@ double lbvh_e::ConstructFullCCD(const double3* moveDir, const double& alpha, cud
                         alpha_dev);
     scene = calcMaxBV(_bvs, _tempLeafBox, edge_number);
     calcMChash(_MChash, _bvs, edge_number, m_prim_env, m_prim_localid, m_env_offset, m_prim_v0);
-    thrust::sequence(thrust::device_ptr<uint32_t>(_indices),
+    thrust::sequence(GIPC_THRUST_POLICY, thrust::device_ptr<uint32_t>(_indices),
                      thrust::device_ptr<uint32_t>(_indices) + edge_number);
 
-    thrust::sort_by_key(thrust::device_ptr<uint64_t>(_MChash),
+    thrust::sort_by_key(GIPC_THRUST_POLICY, thrust::device_ptr<uint64_t>(_MChash),
                         thrust::device_ptr<uint64_t>(_MChash) + edge_number,
                         thrust::device_ptr<uint32_t>(_indices));
     sortBvs(_indices, _bvs, _tempLeafBox, edge_number);

@@ -216,6 +216,23 @@ __global__ void _calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInvers
                                                 double           IPC_dt,
                                                 int global_hessian_fem_offset,
                                                 const int* tet_to_abd_body /* nullable */);
+// [nv-port 7] same contract, structured dF/dx products (STIFF_FEM_DENSE=1 selects the dense kernel)
+__global__ void _calculate_fem_gradient_hessian_sparse(__GEIGEN__::Matrix3x3d* DmInverses,
+                                                const double3* vertexes,
+                                                const uint4*   tetrahedras,
+                                                const double* volume,
+                                                double3*      gradient,
+                                                int           tetrahedraNum,
+                                                const double* lenRate,
+                                                const double* volRate,
+                                                //uint4*        tet_ids,
+                                                int           global_offset,
+                                                Eigen::Matrix3d* triplet_values,
+                                                int*             row_ids,
+                                                int*             col_ids,
+                                                double           IPC_dt,
+                                                int global_hessian_fem_offset,
+                                                const int* tet_to_abd_body /* nullable */);
 __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* trimInverses,
                                                          const double3* vertexes,
                                                          const uint3* triangles,
