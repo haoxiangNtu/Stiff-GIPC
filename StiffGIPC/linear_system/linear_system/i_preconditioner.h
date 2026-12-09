@@ -33,6 +33,9 @@ class IPreconditioner
     // r·z of the FINAL z). seg_pcg fuses only when the global AND all locals are capable.
     virtual bool seg_dot_capable() const { return false; }
     virtual void arm_seg_dot(double* /*partials*/, const int* /*d2g*/, int /*ng*/) {}
+    virtual bool scalar_dot_capable() const { return false; }
+    virtual void arm_scalar_dot(double* /*partials*/, bool /*subtract_old*/) {}
+    virtual uint64_t graph_hash() const { return 0ULL; }
     // [pcg-graph] whether apply() is CUDA-graph-capturable (no stream sync / alloc
     // inside). Conservative default false — MAS and unknown preconditioners keep
     // the PCG graph OFF (capture of a syncing apply throws

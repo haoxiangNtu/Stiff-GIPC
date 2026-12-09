@@ -132,6 +132,8 @@ void DeviceBuffer<T>::copy_from(const std::vector<T>& host)
 template <typename T>
 void DeviceBuffer<T>::resize(size_t new_size)
 {
+    if(new_size == m_size)
+        return;
     BufferLaunch()
         .resize(*this, new_size)  //
         .wait();

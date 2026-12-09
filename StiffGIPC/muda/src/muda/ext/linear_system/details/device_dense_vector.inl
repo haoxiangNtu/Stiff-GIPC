@@ -60,6 +60,9 @@ void DeviceDenseVector<T>::reserve(size_t size)
 template <typename T>
 void DeviceDenseVector<T>::resize(size_t size)
 {
+    if(size == m_data.size() && (m_descr != nullptr || size == 0))
+        return;
+
     if(m_descr)
     {
         checkCudaErrors(cusparseDestroyDnVec(m_descr));

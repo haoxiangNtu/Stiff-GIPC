@@ -824,7 +824,8 @@ __global__ void __buildMultiLevelR_optimized_new(const double3* _R,
                                                  unsigned int*  _fineConnectMsk,
                                                  int* _partId_map_real,
                                                  int  levelNum,
-                                                 int  numbers)
+                                                 int  numbers,
+                                                 bool direct_mR = false)
 {
     int pdx = blockIdx.x * blockDim.x + threadIdx.x;
     // NO early return: the fast path below runs full-warp collectives, so every
@@ -916,9 +917,18 @@ __global__ void __buildMultiLevelR_optimized_new(const double3* _R,
             {
                 level++;
                 idx = _goingNext[idx];
-                binned_deposit(g_mRbin + ((size_t)idx * 3 + 0) * BINNED_K, (double)r[0]);
-                binned_deposit(g_mRbin + ((size_t)idx * 3 + 1) * BINNED_K, (double)r[1]);
-                binned_deposit(g_mRbin + ((size_t)idx * 3 + 2) * BINNED_K, (double)r[2]);
+                if(direct_mR)
+                {
+                    atomicAdd(&_multiLR[idx][0], r[0]);
+                    atomicAdd(&_multiLR[idx][1], r[1]);
+                    atomicAdd(&_multiLR[idx][2], r[2]);
+                }
+                else
+                {
+                    binned_deposit(g_mRbin + ((size_t)idx * 3 + 0) * BINNED_K, (double)r[0]);
+                    binned_deposit(g_mRbin + ((size_t)idx * 3 + 1) * BINNED_K, (double)r[1]);
+                    binned_deposit(g_mRbin + ((size_t)idx * 3 + 2) * BINNED_K, (double)r[2]);
+                }
             }
         }
         return;
@@ -963,9 +973,18 @@ __global__ void __buildMultiLevelR_optimized_new(const double3* _R,
                 {
                     level++;
                     idx = _goingNext[idx];
-                    binned_deposit(g_mRbin + ((size_t)idx * 3 + 0) * BINNED_K, (double)sx);
-                    binned_deposit(g_mRbin + ((size_t)idx * 3 + 1) * BINNED_K, (double)sy);
-                    binned_deposit(g_mRbin + ((size_t)idx * 3 + 2) * BINNED_K, (double)sz);
+                    if(direct_mR)
+                    {
+                        atomicAdd(&_multiLR[idx][0], sx);
+                        atomicAdd(&_multiLR[idx][1], sy);
+                        atomicAdd(&_multiLR[idx][2], sz);
+                    }
+                    else
+                    {
+                        binned_deposit(g_mRbin + ((size_t)idx * 3 + 0) * BINNED_K, (double)sx);
+                        binned_deposit(g_mRbin + ((size_t)idx * 3 + 1) * BINNED_K, (double)sy);
+                        binned_deposit(g_mRbin + ((size_t)idx * 3 + 2) * BINNED_K, (double)sz);
+                    }
                 }
             }
         }
@@ -978,30 +997,49 @@ __global__ void __collectFinalZ_new(double3*                  _Z,
                                     const __GEIGEN__::itable* _coarseTable,
                                     int*                      _real_map_partId,
                                     int                       levelnum,
-                                    int                       number)
+                                    int                       number,
+                                    const double3*            _R = nullptr,
+                                    double*                   _rz_partials = nullptr)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if(idx >= number)
-        return;
-
-    Precision_T3 cz;  // = d_multiLevelZ[idx];
-    int          rdx            = _real_map_partId[idx];
-    cz.x                        = d_multiLevelZ[rdx].x;
-    cz.y                        = d_multiLevelZ[rdx].y;
-    cz.z                        = d_multiLevelZ[rdx].z;
-    __GEIGEN__::itable table    = _coarseTable[idx];
-    int*               tablePtr = table.index;
-    for(int i = 1; i < levelnum; i++)
+    int    idx   = blockIdx.x * blockDim.x + threadIdx.x;
+    double dot_i = 0.0;
+    if(idx < number)
     {
-        int now = *(tablePtr + i - 1);
-        cz.x += d_multiLevelZ[now].x;
-        cz.y += d_multiLevelZ[now].y;
-        cz.z += d_multiLevelZ[now].z;
-    }
+        Precision_T3 cz;
+        int          rdx            = _real_map_partId[idx];
+        cz.x                        = d_multiLevelZ[rdx].x;
+        cz.y                        = d_multiLevelZ[rdx].y;
+        cz.z                        = d_multiLevelZ[rdx].z;
+        __GEIGEN__::itable table    = _coarseTable[idx];
+        int*               tablePtr = table.index;
+        for(int i = 1; i < levelnum; i++)
+        {
+            int now = *(tablePtr + i - 1);
+            cz.x += d_multiLevelZ[now].x;
+            cz.y += d_multiLevelZ[now].y;
+            cz.z += d_multiLevelZ[now].z;
+        }
 
-    _Z[idx].x = cz.x;
-    _Z[idx].y = cz.y;
-    _Z[idx].z = cz.z;
+        double zx = (double)cz.x;
+        double zy = (double)cz.y;
+        double zz = (double)cz.z;
+        _Z[idx].x = zx;
+        _Z[idx].y = zy;
+        _Z[idx].z = zz;
+        if(_rz_partials)
+        {
+            double3 rv = _R[idx];
+            dot_i      = rv.x * zx + rv.y * zy + rv.z * zz;
+        }
+    }
+    if(_rz_partials)
+    {
+#pragma unroll
+        for(int off = 16; off > 0; off >>= 1)
+            dot_i += __shfl_down_sync(0xffffffffu, dot_i, off);
+        if((threadIdx.x & 31) == 0 && dot_i != 0.0)
+            atomicAdd(&_rz_partials[blockIdx.x & 255], dot_i);
+    }
 }
 
 // Fused mZ-bin combine + hierarchy gather. The explicit float cast preserves
@@ -1309,6 +1347,84 @@ __global__ void _schwarzLocalXSym6_fused8(
                        static_cast<double>(rdata[1]));
         binned_deposit(mZbin + ((size_t)row * 3 + 2) * BINNED_K,
                        static_cast<double>(rdata[2]));
+    }
+}
+
+// Fast non-binned Schwarz apply: reads float3 mR directly and stores float3 mZ
+// directly (each row in [0, clusterCount) has a unique (blockIdx.x, rowHead) writer,
+// eliminating d_mRbin/d_mZbin memsets and atomics).
+__global__ void _schwarzLocalXSym6_direct8(
+    const __GEIGEN__::MasMatrixSymf* Pred,
+    const Eigen::Vector3f*           mR,
+    Precision_T3*                    mZ,
+    int                              clusterCount,
+    size_t                           clusterCapacity)
+{
+    constexpr int rowsPerBlock = 8;
+    const int     matrixId     = blockIdx.x / 2;
+    const int     rowBase      = (blockIdx.x & 1) * rowsPerBlock;
+    const int     localRow     = rowBase + threadIdx.x / BANKSIZE;
+    const int     localCol     = threadIdx.x % BANKSIZE;
+    const int     row          = matrixId * BANKSIZE + localRow;
+
+    __shared__ float smR[BANKSIZE][3];
+    if(threadIdx.x < BANKSIZE)
+    {
+        const int  node    = matrixId * BANKSIZE + threadIdx.x;
+        const bool inRange = node >= 0 && node < clusterCount
+                             && static_cast<size_t>(node) < clusterCapacity;
+        if(inRange)
+        {
+            smR[threadIdx.x][0] = mR[node][0];
+            smR[threadIdx.x][1] = mR[node][1];
+            smR[threadIdx.x][2] = mR[node][2];
+        }
+        else
+        {
+            smR[threadIdx.x][0] = 0.0f;
+            smR[threadIdx.x][1] = 0.0f;
+            smR[threadIdx.x][2] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    Eigen::Vector3f input;
+    input[0] = smR[localCol][0];
+    input[1] = smR[localCol][1];
+    input[2] = smR[localCol][2];
+    Eigen::Vector3f rdata;
+    if(localCol >= localRow)
+    {
+        int index = BANKSIZE * localRow - localRow * (localRow + 1) / 2 + localCol;
+        rdata     = Pred[matrixId].M[index] * input;
+    }
+    else
+    {
+        int index = BANKSIZE * localCol - localCol * (localCol + 1) / 2 + localRow;
+        rdata     = Pred[matrixId].M[index].transpose() * input;
+    }
+
+    const int          laneInRow = threadIdx.x % BANKSIZE;
+    const bool         rowHead   = laneInRow == 0;
+    const unsigned int interval  = (BANKSIZE - 1) - laneInRow;
+#pragma unroll
+    for(int offset = 1; offset < BANKSIZE; offset <<= 1)
+    {
+        float x = __shfl_down_sync(0xffffffffu, rdata[0], offset);
+        float y = __shfl_down_sync(0xffffffffu, rdata[1], offset);
+        float z = __shfl_down_sync(0xffffffffu, rdata[2], offset);
+        if(interval >= static_cast<unsigned int>(offset))
+        {
+            rdata[0] += x;
+            rdata[1] += y;
+            rdata[2] += z;
+        }
+    }
+
+    if(rowHead && row < clusterCount
+       && static_cast<size_t>(row) < clusterCapacity)
+    {
+        mZ[row] = make_float3(rdata[0], rdata[1], rdata[2]);
     }
 }
 
@@ -2170,7 +2286,7 @@ void MASPreconditioner::BuildCollisionConnection(unsigned int* connectionMsk,
 #include <fstream>
 int MASPreconditioner::ReorderRealtime(int cpNum)
 {
-    CUDA_SAFE_CALL(cudaMemset(d_levelSize, 0, levelnum * sizeof(int2)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(d_levelSize, 0, levelnum * sizeof(int2)));
 
 
     BuildConnectMaskL0();
@@ -2186,7 +2302,7 @@ int MASPreconditioner::ReorderRealtime(int cpNum)
         // clear the FULL cluster-space capacity: padded slots beyond the real
         // cluster count are read by _nextLevelCluster/_prefixSumLx and must be
         // deterministic zeros, not stale/uninitialized memory.
-        CUDA_SAFE_CALL(cudaMemset(d_nextConnectMask, 0, m_clusterCap * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(d_nextConnectMask, 0, m_clusterCap * sizeof(int)));
 
         BuildConnectMaskLx(level);
         //CUDA_SAFE_CALL(cudaDeviceSynchronize());
@@ -2233,13 +2349,20 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
 
     using namespace muda;
     int tripletNum = triplet_number;
+    static const bool s_mas_strict_mat =
+        getenv("STIFF_SPMV_DET") != nullptr
+        || getenv("STIFF_DIAG_BINNED_GRAD") != nullptr
+        || getenv("STIFF_MAS_DUMP") != nullptr
+        || getenv("STIFF_NO_MAS_DIRECT") != nullptr;
+    const bool direct_mat = !s_mas_strict_mat;
     // [4.3] zero the binned coarse-aggregation accumulator + bind the device-symbol pointer.
     // Only COARSE cluster-blocks accumulate (fine blocks are set directly at level 0).
+    if(!direct_mat)
     {
         int startC = totalMapNodes / BANKSIZE;
         int endC   = totalNumberClusters / BANKSIZE;
         if(endC > startC)
-            CUDA_SAFE_CALL(cudaMemset(
+            CUDA_SAFE_CALL(cudaMemsetAsync(
                 d_matbin + (size_t)startC * MAS_NB * 9 * BINNED_K, 0,
                 (size_t)(endC - startC) * MAS_NB * 9 * BINNED_K * sizeof(double)));
         CUDA_SAFE_CALL(gipc_to_symbol_cached(g_matbin, &d_matbin, sizeof(double*)));
@@ -2255,6 +2378,7 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                  _goingNext       = d_goingNext,
                  _invMatrix       = d_inverseMatMas,
                  _real_map_partId = d_real_map_partId,
+                 direct_mat,
                  indices,
                  triplet_values, row_ids, col_ids] __device__(int I) mutable
                 {
@@ -2311,19 +2435,27 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                                     {
                                         for(int j = 0; j < 3; j++)
                                         {
-                                            binned_deposit(
-                                                g_matbin
-                                                    + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
-                                                          * BINNED_K,
-                                                H(i, j));
-                                            if(vertCid == vertRid)
+                                            if(direct_mat)
+                                            {
+                                                double v = (vertCid == vertRid) ? (H(i, j) + H(j, i)) : H(i, j);
+                                                atomicAdd(&_invMatrix[cPid].M[index](i, j), v);
+                                            }
+                                            else
                                             {
                                                 binned_deposit(
                                                     g_matbin
-                                                        + (((size_t)cPid * MAS_NB + index) * 9 + i * 3
-                                                           + j)
+                                                        + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
                                                               * BINNED_K,
-                                                    H(j, i));
+                                                    H(i, j));
+                                                if(vertCid == vertRid)
+                                                {
+                                                    binned_deposit(
+                                                        g_matbin
+                                                            + (((size_t)cPid * MAS_NB + index) * 9 + i * 3
+                                                               + j)
+                                                                  * BINNED_K,
+                                                        H(j, i));
+                                                }
                                             }
                                         }
                                     }
@@ -2338,11 +2470,18 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                                     {
                                         for(int j = 0; j < 3; j++)
                                         {
-                                            binned_deposit(
-                                                g_matbin
-                                                    + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
-                                                          * BINNED_K,
-                                                H(j, i));
+                                            if(direct_mat)
+                                            {
+                                                atomicAdd(&_invMatrix[cPid].M[index](i, j), H(j, i));
+                                            }
+                                            else
+                                            {
+                                                binned_deposit(
+                                                    g_matbin
+                                                        + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
+                                                              * BINNED_K,
+                                                    H(j, i));
+                                            }
                                         }
                                     }
                                 }
@@ -2364,6 +2503,7 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                  _invMatrix       = d_inverseMatMas,
                  _partId_map_real = d_partId_map_real,
                  _fineConnectMsk  = d_fineConnectMask,
+                 direct_mat,
                  _prefix0 = d_prefixOriginal] __device__(int idx) mutable
                 {
                     int HSIZE = (BANKSIZE * BANKSIZE);
@@ -2395,23 +2535,6 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                         mat3 = _invMatrix[Hid].M[index].transpose();
                     }
 
-                    // prefix==1: every fine pair of this bank maps to ONE coarse
-                    // diagonal block. Two aggregation paths:
-                    //
-                    //  * fast (non-strict): warp-tree sum + one deposit per warp.
-                    //    The OLD tree ran its collectives INSIDE the validPair
-                    //    branch with mask=0xffffffff, so padding lanes never
-                    //    executed the collective they were named in -> CUDA UB on
-                    //    partially filled banks (the real historical defect; a
-                    //    32-lane warp covers two ROWS of the SAME bank - it never
-                    //    spans two banks, blockDim 256 == one bank). Corrected:
-                    //    ALL lanes participate unconditionally, padding pairs
-                    //    contribute exact zeros.
-                    //
-                    //  * strict (g_det_reduce): per-pair binned deposits - exact,
-                    //    order-independent, hence layout- and batch-size-invariant
-                    //    (the v0.8.4.2 batch-determinism contract). No plain-double
-                    //    partial sums survive on this path.
                     const bool validPair = (rdx >= 0) && (cdx >= 0);
                     if(prefix == 1 && !g_det_reduce)
                     {
@@ -2447,11 +2570,16 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                                             - bvRid * (bvRid + 1) / 2 + bvRid;
                                 for(int i = 0; i < 3; i++)
                                     for(int j = 0; j < 3; j++)
-                                        binned_deposit(
-                                            g_matbin
-                                                + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
-                                                      * BINNED_K,
-                                            mat3_c(i, j));
+                                    {
+                                        if(direct_mat)
+                                            atomicAdd(&_invMatrix[cPid].M[index](i, j), mat3_c(i, j));
+                                        else
+                                            binned_deposit(
+                                                g_matbin
+                                                    + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
+                                                          * BINNED_K,
+                                                mat3_c(i, j));
+                                    }
                             }
                         }
                     }
@@ -2459,9 +2587,6 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                     {
                         if(prefix == 1)
                         {
-                            // strict: deposit this pair's own block. rdx and cdx
-                            // share the goingNext chain (single cluster), so rdx's
-                            // chain diagonal slot is the correct target.
                             int level  = 0;
                             int nextId = rdx;
                             while(level < levelNum - 1)
@@ -2476,11 +2601,14 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                                 {
                                     for(int j = 0; j < 3; j++)
                                     {
-                                        binned_deposit(
-                                            g_matbin
-                                                + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
-                                                      * BINNED_K,
-                                            mat3(i, j));
+                                        if(direct_mat)
+                                            atomicAdd(&_invMatrix[cPid].M[index](i, j), mat3(i, j));
+                                        else
+                                            binned_deposit(
+                                                g_matbin
+                                                    + (((size_t)cPid * MAS_NB + index) * 9 + i * 3 + j)
+                                                          * BINNED_K,
+                                                mat3(i, j));
                                     }
                                 }
                             }
@@ -2510,12 +2638,15 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                                         {
                                             for(int j = 0; j < 3; j++)
                                             {
-                                                binned_deposit(
-                                                    g_matbin
-                                                        + (((size_t)cPid * MAS_NB + index) * 9 + i * 3
-                                                           + j)
-                                                              * BINNED_K,
-                                                    mat3(i, j));
+                                                if(direct_mat)
+                                                    atomicAdd(&_invMatrix[cPid].M[index](i, j), mat3(i, j));
+                                                else
+                                                    binned_deposit(
+                                                        g_matbin
+                                                            + (((size_t)cPid * MAS_NB + index) * 9 + i * 3
+                                                               + j)
+                                                                  * BINNED_K,
+                                                        mat3(i, j));
                                             }
                                         }
                                     }
@@ -2537,6 +2668,7 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
         return;
     int numBlocks2 = (number2 + blockSize2 - 1) / blockSize2;
 
+    if(!direct_mat)
     {  // [4.3] combine binned coarse aggregation back into d_inverseMatMas (before inversion)
         int startC = totalMapNodes / BANKSIZE;
         int endC   = totalNumberClusters / BANKSIZE;
@@ -2602,7 +2734,7 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
 }
 
 
-void MASPreconditioner::BuildMultiLevelR(const double3* R)
+void MASPreconditioner::BuildMultiLevelR(const double3* R, bool direct_mR)
 {
 
 
@@ -2613,7 +2745,7 @@ void MASPreconditioner::BuildMultiLevelR(const double3* R)
     int blockSize = DEFAULT_BLOCKSIZE;
     int numBlocks = (number + blockSize - 1) / blockSize;
     __buildMultiLevelR_optimized_new<<<numBlocks, blockSize>>>(
-        R, d_multiLevelR, d_goingNext, d_prefixOriginal, d_fineConnectMask, d_partId_map_real, levelnum, number);
+        R, d_multiLevelR, d_goingNext, d_prefixOriginal, d_fineConnectMask, d_partId_map_real, levelnum, number, direct_mR);
 
 #else
     int number = totalNodes;
@@ -2696,15 +2828,15 @@ void MASPreconditioner::setPreconditioner_bcoo(Eigen::Matrix3d* triplet_values,
 {
     if(totalNodes < 1)
         return;
-    CUDA_SAFE_CALL(cudaMemcpy(d_neighborList,
-                              d_neighborListInit,
-                              neighborListSize * sizeof(unsigned int),
-                              cudaMemcpyDeviceToDevice));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborList,
+                                   d_neighborListInit,
+                                   neighborListSize * sizeof(unsigned int),
+                                   cudaMemcpyDeviceToDevice));
     //CUDA_SAFE_CALL(cudaMemcpy(ipc.pcg_data.MP.d_neighborStart, tetMesh.neighborStart.data(), ipc.vertexNum * sizeof(unsigned int), cudaMemcpyHostToDevice));
-    CUDA_SAFE_CALL(cudaMemcpy(d_neighborNum,
-                              d_neighborNumInit,
-                              totalNodes * sizeof(unsigned int),
-                              cudaMemcpyDeviceToDevice));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborNum,
+                                   d_neighborNumInit,
+                                   totalNodes * sizeof(unsigned int),
+                                   cudaMemcpyDeviceToDevice));
 
 
     //CUDA_SAFE_CALL(cudaDeviceSynchronize());
@@ -2720,10 +2852,10 @@ void MASPreconditioner::setPreconditioner_bcoo(Eigen::Matrix3d* triplet_values,
 
 #ifdef SYME
 
-    CUDA_SAFE_CALL(cudaMemset(
+    CUDA_SAFE_CALL(cudaMemsetAsync(
         d_inverseMatMas, 0, totalNumberClusters / BANKSIZE * sizeof(__GEIGEN__::MasMatrixSymT)));
 #else
-    CUDA_SAFE_CALL(cudaMemset(
+    CUDA_SAFE_CALL(cudaMemsetAsync(
         d_MatMas, 0, totalNumberClusters / BANKSIZE * sizeof(__GEIGEN__::MasMatrixT)));
 #endif
     PrepareHessian_bcoo(triplet_values, row_ids, col_ids, indices, offset, triplet_num);
@@ -2774,7 +2906,7 @@ static void _mas_ksum(const char* name, const void* dptr, size_t nbytes)
     printf("[masksum] %-14s %016llx\n", name, (unsigned long long)acc);
 }
 
-void MASPreconditioner::preconditioning(const double3* R, double3* Z)
+void MASPreconditioner::preconditioning(const double3* R, double3* Z, double* rz_partials)
 {
     if(totalNodes < 1)
         return;
@@ -2782,9 +2914,9 @@ void MASPreconditioner::preconditioning(const double3* R, double3* Z)
         _mas_ksum("precondMat", d_precondMatMas,
                   (size_t)(totalNumberClusters / BANKSIZE) * sizeof(__GEIGEN__::MasMatrixSymf)); }
 
-    // Fusion is deliberately opt-in: only the exact value "1" enables it.
+    // Enable fused Schwarz + hierarchy gather by default (STIFF_MAS_FUSE=0 opts out).
     const char* fuseEnv = getenv("STIFF_MAS_FUSE");
-    const bool  fuse = fuseEnv && fuseEnv[0] == '1' && fuseEnv[1] == '\0';
+    const bool  fuse = !fuseEnv || !fuseEnv[0] || fuseEnv[0] != '0';
     const size_t clusterCapacity = static_cast<size_t>(m_clusterCap)
                                    * static_cast<size_t>(levelnum);
     if(totalNumberClusters < 0
@@ -2799,6 +2931,45 @@ void MASPreconditioner::preconditioning(const double3* R, double3* Z)
     const bool  dumpThisCall  = dumpDir && !dumped;
     const bool  validateFuse  = fuse && !fuseValidated
                                && getenv("STIFF_MAS_FUSE_VALIDATE");
+    static const bool s_mas_strict =
+        getenv("STIFF_SPMV_DET") != nullptr
+        || getenv("STIFF_DIAG_BINNED_GRAD") != nullptr
+        || getenv("STIFF_NO_MAS_DIRECT") != nullptr;
+
+    // Fast non-binned direct path: zeroes only coarse float3 mR (12B/cluster instead of
+    // 96B/cluster d_mRbin + 96B/cluster d_mZbin), writes float3 mZ directly without atomics,
+    // and optionally accumulates R . Z warp-reduced partials inside __collectFinalZ_new.
+    if(fuse && !s_mas_strict && !validateFuse && !dumpThisCall)
+    {
+        if(totalNumberClusters > totalMapNodes)
+        {
+            CUDA_SAFE_CALL(cudaMemsetAsync(
+                d_multiLevelR + totalMapNodes,
+                0,
+                (size_t)(totalNumberClusters - totalMapNodes) * sizeof(Eigen::Vector3f),
+                0));
+        }
+        BuildMultiLevelR(R, /*direct_mR=*/true);
+        const int matrixCount = totalNumberClusters / BANKSIZE;
+        if(matrixCount > 0)
+            _schwarzLocalXSym6_direct8<<<matrixCount * 2, 128>>>(
+                d_precondMatMas,
+                d_multiLevelR,
+                d_multiLevelZ,
+                totalNumberClusters,
+                clusterCapacity);
+        const int blocks = (totalNodes + DEFAULT_BLOCKSIZE - 1) / DEFAULT_BLOCKSIZE;
+        __collectFinalZ_new<<<blocks, DEFAULT_BLOCKSIZE>>>(
+            Z,
+            d_multiLevelZ,
+            d_coarseTable,
+            d_real_map_partId,
+            levelnum,
+            totalNodes,
+            rz_partials ? R : nullptr,
+            rz_partials);
+        return;
+    }
 
     // [MAS graph-capture] all Async on the PTDS stream: the sync cudaMemset /
     // cudaMemcpyToSymbol variants broke PCG-graph capture (symbols now bound

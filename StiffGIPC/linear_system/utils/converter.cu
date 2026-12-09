@@ -36,14 +36,15 @@ static bool conv_strict_merge()
 void Converter::convert(GIPCTripletMatrix& global_triplets,
                         const int&                          start,
                         const int&                          length,
-                        const int&                          out_start_id)
+                        const int&                          out_start_id,
+                        int                                 coord_upper_bound)
 {
     gipc::Timer timer("convert3x3");
     if(length < 1)
         return;
     if(!conv_strict_merge())
     {
-        _convert_segmented_fast(global_triplets, start, length, out_start_id);
+        _convert_segmented_fast(global_triplets, start, length, out_start_id, coord_upper_bound);
         return;
     }
     _radix_sort_indices_and_blocks(global_triplets, start, length, out_start_id);
@@ -262,7 +263,8 @@ void Converter::_make_unique_block_warp_reduction(GIPCTripletMatrix& global_trip
 void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                                         const int&         start,
                                         const int&         length,
-                                        const int&         out_start_id)
+                                        const int&         out_start_id,
+                                        int                coord_upper_bound)
 {
     using namespace muda;
     auto row_indices = global_triplets.block_row_indices(start);
@@ -274,42 +276,98 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
     auto idx_in      = global_triplets.block_index();
     auto idx_sorted  = global_triplets.block_sort_index();
     auto heads       = global_triplets.block_temp_buffer();  // head flags, then segment starts
+    auto uid         = idx_in;
 
-    // 1. keys (row, col) and identity permutation (same key layout as the strict path)
-    ParallelFor(256)
-        .kernel_name("conv_fast_keys")
-        .apply(length,
-               [row_indices, col_indices, keys_in, idx_in] __device__(int i) mutable
-               {
-                   keys_in[i] = (uint64_t{(uint32_t)row_indices[i]} << 32) + uint64_t{(uint32_t)col_indices[i]};
-                   idx_in[i]  = i;
-               });
-    DeviceRadixSort().SortPairs(keys_in, keys_sorted, idx_in, idx_sorted, length);
+    const int max_dim = coord_upper_bound;
+    static const bool s_no_key32 = std::getenv("STIFF_NO_CONV_KEY32") != nullptr;
+    if(!s_no_key32 && max_dim > 0 && max_dim <= 65536)
+    {
+        int bits = 1;
+        while((1 << bits) < max_dim)
+            ++bits;
+        const uint32_t mask          = (1u << bits) - 1u;
+        auto*          keys32_in     = reinterpret_cast<uint32_t*>(keys_in);
+        auto*          keys32_sorted = reinterpret_cast<uint32_t*>(keys_sorted);
 
-    // 2. segment heads -> exclusive scan = unique index of every sorted entry (into idx_in, free now)
-    ParallelFor(256)
-        .kernel_name("conv_fast_heads")
-        .apply(length,
-               [heads, keys_sorted, n = length] __device__(int i) mutable
-               { heads[i] = (i + 1 < n) ? (keys_sorted[i] != keys_sorted[i + 1] ? 1 : 0) : 0; });
-    auto uid = idx_in;
-    DeviceScan().ExclusiveSum(heads, uid, length);
-
-    // 3. unique row/col + segment start of every unique block (heads buffer reused: the scan consumed it)
-    ParallelFor(256)
-        .kernel_name("conv_fast_unique")
-        .apply(length,
-               [row_indices, col_indices, keys_sorted, uid, seg_start = heads] __device__(int i) mutable
-               {
-                   const int u = uid[i];
-                   if(i == 0 || u != uid[i - 1])
+        ParallelFor(256)
+            .kernel_name("conv_fast_keys32")
+            .apply(length,
+                   [row_indices, col_indices, keys32_in, idx_in, bits, mask] __device__(int i) mutable
                    {
-                       const uint64_t key = keys_sorted[i];
-                       row_indices[u]     = (int)(key >> 32);
-                       col_indices[u]     = (int)(key & 0xffffffffu);
-                       seg_start[u]       = i;
-                   }
-               });
+                       keys32_in[i] = (static_cast<uint32_t>(row_indices[i]) << bits)
+                                    | (static_cast<uint32_t>(col_indices[i]) & mask);
+                       idx_in[i] = i;
+                   });
+        DeviceRadixSort().SortPairs(keys32_in, keys32_sorted, idx_in, idx_sorted, length, 0, 2 * bits);
+
+        ParallelFor(256)
+            .kernel_name("conv_fast_heads32")
+            .apply(length,
+                   [heads, keys32_sorted, n = length] __device__(int i) mutable
+                   { heads[i] = (i + 1 < n) ? (keys32_sorted[i] != keys32_sorted[i + 1] ? 1 : 0) : 0; });
+        DeviceScan().ExclusiveSum(heads, uid, length);
+
+        ParallelFor(256)
+            .kernel_name("conv_fast_unique32")
+            .apply(length,
+                   [row_indices, col_indices, keys32_sorted, uid, seg_start = heads, bits, mask] __device__(int i) mutable
+                   {
+                       const int u = uid[i];
+                       if(i == 0 || u != uid[i - 1])
+                       {
+                           const uint32_t key = keys32_sorted[i];
+                           row_indices[u]     = static_cast<int>(key >> bits);
+                           col_indices[u]     = static_cast<int>(key & mask);
+                           seg_start[u]       = i;
+                       }
+                   });
+    }
+    else
+    {
+        int end_bit = 64;
+        int shift   = 32;
+        if(max_dim > 65536)
+        {
+            int bits = 17;
+            while(bits < 32 && (1LL << bits) < static_cast<long long>(max_dim))
+                ++bits;
+            shift   = bits;
+            end_bit = std::min(64, 2 * bits);
+        }
+        const uint64_t mask = (shift == 32) ? 0xffffffffull : ((1ull << shift) - 1ull);
+        ParallelFor(256)
+            .kernel_name("conv_fast_keys")
+            .apply(length,
+                   [row_indices, col_indices, keys_in, idx_in, shift, mask] __device__(int i) mutable
+                   {
+                       keys_in[i] = (uint64_t{(uint32_t)row_indices[i]} << shift)
+                                  | (uint64_t{(uint32_t)col_indices[i]} & mask);
+                       idx_in[i]  = i;
+                   });
+        DeviceRadixSort().SortPairs(keys_in, keys_sorted, idx_in, idx_sorted, length, 0, end_bit);
+
+        ParallelFor(256)
+            .kernel_name("conv_fast_heads")
+            .apply(length,
+                   [heads, keys_sorted, n = length] __device__(int i) mutable
+                   { heads[i] = (i + 1 < n) ? (keys_sorted[i] != keys_sorted[i + 1] ? 1 : 0) : 0; });
+        DeviceScan().ExclusiveSum(heads, uid, length);
+
+        ParallelFor(256)
+            .kernel_name("conv_fast_unique")
+            .apply(length,
+                   [row_indices, col_indices, keys_sorted, uid, seg_start = heads, shift, mask] __device__(int i) mutable
+                   {
+                       const int u = uid[i];
+                       if(i == 0 || u != uid[i - 1])
+                       {
+                           const uint64_t key = keys_sorted[i];
+                           row_indices[u]     = (int)(key >> shift);
+                           col_indices[u]     = (int)(key & mask);
+                           seg_start[u]       = i;
+                       }
+                   });
+    }
     CUDA_SAFE_CALL(cudaMemcpy(&(global_triplets.h_unique_key_number),
                               uid + length - 1,
                               sizeof(int),

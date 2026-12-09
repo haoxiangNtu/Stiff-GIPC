@@ -47,7 +47,10 @@ void ABDSystem::cal_q_tilde(ABDSimData& sim_data)
     // solve, so the kinetic Hessian M handles them — no joint-torque Hessian
     // needed). Each torque joint adds F_k = [0; vec(+/-tau/2 [e]_x A_k^-T)] to
     // its parent (-) and child (+), accumulated into body_id_to_abd_joint_wrench.
-    abd.body_id_to_abd_joint_wrench.fill(Vector12::Zero());
+    if(abd.body_id_to_abd_joint_wrench.size() > 0)
+        cudaMemsetAsync(abd.body_id_to_abd_joint_wrench.data(),
+                        0,
+                        abd.body_id_to_abd_joint_wrench.size() * sizeof(Vector12));
     // [multi-env determinism 4.3] wrench is assembled by atomic_add (joint/prismatic) → bin it
     // deterministically: alloc+zero the binned buffer, bind the global; combine back before use.
     if(abd_body_count > 0)
@@ -55,7 +58,7 @@ void ABDSystem::cal_q_tilde(ABDSimData& sim_data)
         size_t wn = (size_t)abd_body_count * 12 * BINNED_K;
         if(wn > m_abd_wrenchbin_cap)
         { if(m_abd_wrenchbin) cudaFree(m_abd_wrenchbin); cudaMalloc((void**)&m_abd_wrenchbin, wn * sizeof(double)); m_abd_wrenchbin_cap = wn; }
-        cudaMemset(m_abd_wrenchbin, 0, wn * sizeof(double));
+        cudaMemsetAsync(m_abd_wrenchbin, 0, wn * sizeof(double));
         gipc_to_symbol_cached(g_abd_wrenchbin, &m_abd_wrenchbin, sizeof(double*));
     }
     if(m_num_revolute_driving > 0)

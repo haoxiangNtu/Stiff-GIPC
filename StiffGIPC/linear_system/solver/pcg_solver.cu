@@ -492,6 +492,63 @@ __global__ void post_iter_swap_and_check(
         *d_break = 1;
 }
 
+// Fuses convergence flag update into update_vector_c_fused (paired with host-side
+// rz_cur <-> rz_next pointer ping-pong across even-K batches), eliminating the
+// per-iteration post_iter_swap_and_check<<<1,1>>> launch while keeping every
+// iterate p/x/r mathematically identical across all K steps of the batch.
+__global__ void update_vector_c_check_fused(
+    double* c, const double* s, const double* d_rz_new, const double* d_rz_old,
+    const double* d_rz0, double tol_rate, int* d_break, int numbers)
+{
+    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if(idx >= numbers) return;
+    double rz_n = *d_rz_new;
+    if(idx == 0 && fabs(rz_n) <= tol_rate * (*d_rz0))
+        *d_break = 1;
+    double rz_old = *d_rz_old;
+    if(!isfinite(rz_old) || rz_old == 0.0) return;
+    double b = rz_n / rz_old;
+    c[idx] = s[idx] + b * c[idx];
+}
+
+// Combine 256 block-hashed scalar dot partials into *out and re-zero partials for the next step.
+__global__ void _scalar_partial_combine(double* out, double* partials)
+{
+    __shared__ double sh[256];
+    double v = partials[threadIdx.x];
+    partials[threadIdx.x] = 0.0;
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for(int s = 128; s > 0; s >>= 1)
+    {
+        if(threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    if(threadIdx.x == 0) *out = sh[0];
+}
+
+// Initial rz0 combine: sums partials -> *d_rz & *d_rz0, resets *d_break = 0, and zeroes partials.
+__global__ void _scalar_partial_combine_init(double* d_rz, double* d_rz0, int* d_break, double* partials)
+{
+    __shared__ double sh[256];
+    double v = partials[threadIdx.x];
+    partials[threadIdx.x] = 0.0;
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for(int s = 128; s > 0; s >>= 1)
+    {
+        if(threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    if(threadIdx.x == 0)
+    {
+        double rz = sh[0];
+        *d_rz    = rz;
+        *d_rz0   = rz;
+        *d_break = 0;
+    }
+}
+
 // alpha = rz / dot_res; if dot_res <= 0 or non-finite, set break flag.
 __global__ void compute_alpha_kernel(const double* d_rz,
                                      const double* d_dot_res,
@@ -711,6 +768,7 @@ PCGSolver::~PCGSolver()
         cudaFree(d_break);
         cudaFree(d_graph_state);
     }
+    if(d_scalar_dot_partials) cudaFree(d_scalar_dot_partials);
     if(cub_temp_ptr) cudaFree(cub_temp_ptr);
     if(m_seg_alloced)
     { cudaFree(d_rz_g); cudaFree(d_rz0_g); cudaFree(d_rzn_g); cudaFree(d_dot_g);
@@ -723,7 +781,9 @@ SizeT PCGSolver::solve(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Fl
 {
     Timer timer{"pcg"};
 
-    x.buffer_view().fill(0);
+    if(x.size() > 0)
+        CUDA_SAFE_CALL(cudaMemsetAsync(
+            x.data(), 0, x.size() * sizeof(Float), cudaStreamPerThread));
     z.resize(b.size());
     p.resize(b.size());
     r.resize(b.size());
@@ -848,29 +908,58 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
     // == the full length unless the system declared an inert tail); the member work
     // vectors keep their full allocation and are used through same-length prefixes.
     const int n     = (int)x.size();
+    if(n < 1)
+        return 0;
     const int n_dot = (int)std::max<SizeT>(n_dot_in, (SizeT)n);
     auto      zv    = z.view().subview(0, n);
     auto      rv    = r.view().subview(0, n);
     auto      pv    = p.view().subview(0, n);
     auto      Apv   = Ap.view().subview(0, n);
 
-    rv.buffer_view().copy_from(b.buffer_view());
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        rv.data(), b.data(), (size_t)n * sizeof(Float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
 
+    static const bool s_no_fused_pcg = getenv("STIFF_NO_FUSED_PCG") != nullptr;
+    const bool fast_pcg = !s_no_fused_pcg
+                       && !getenv("STIFF_SPMV_DET")
+                       && !getenv("STIFF_DIAG_BINNED_GRAD")
+                       && system_ptr() != nullptr
+                       && system_ptr()->m_s4_active == nullptr
+                       && n_dot == n;
+    const bool fuse_ap_dot = fast_pcg;
+    const bool fuse_rz_dot = fast_pcg
+                          && ((SizeT)n == r.size())
+                          && system_ptr()->can_arm_precond_scalar_dot((SizeT)n);
+
+    if((fuse_ap_dot || fuse_rz_dot) && !d_scalar_dot_partials)
     {
-        //Timer timer{"preconditioner"};
-        apply_preconditioner(zv, rv);
+        CUDA_SAFE_CALL(cudaMalloc(&d_scalar_dot_partials, 256 * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(d_scalar_dot_partials, 0, 256 * sizeof(double), cudaStreamPerThread));
     }
 
-    // Step E: cub-based fused dot for initial rz = dot(r, z).
-    Cub_PCG_DotReduction(rv.data(),
-                         zv.data(),
-                         n_dot,
-                         d_rz,
-                         &cub_temp_ptr, &cub_temp_bytes);
-    copy_scalar_kernel<<<1, 1>>>(d_rz0, d_rz);
-    cudaMemsetAsync(d_break, 0, sizeof(int));
+    if(fuse_rz_dot)
+    {
+        CUDA_SAFE_CALL(cudaMemsetAsync(d_scalar_dot_partials, 0, 256 * sizeof(double), cudaStreamPerThread));
+        system_ptr()->arm_precond_scalar_dot(d_scalar_dot_partials, (SizeT)n);
+        apply_preconditioner(zv, rv);
+        _scalar_partial_combine_init<<<1, 256>>>(d_rz, d_rz0, d_break, d_scalar_dot_partials);
+    }
+    else
+    {
+        if(fuse_ap_dot)
+            CUDA_SAFE_CALL(cudaMemsetAsync(d_scalar_dot_partials, 0, 256 * sizeof(double), cudaStreamPerThread));
+        apply_preconditioner(zv, rv);
+        Cub_PCG_DotReduction(rv.data(),
+                             zv.data(),
+                             n_dot,
+                             d_rz,
+                             &cub_temp_ptr, &cub_temp_bytes);
+        copy_scalar_kernel<<<1, 1>>>(d_rz0, d_rz);
+        CUDA_SAFE_CALL(cudaMemsetAsync(d_break, 0, sizeof(int), cudaStreamPerThread));
+    }
 
-    pv.buffer_view().copy_from(zv.buffer_view());   // p = z
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        pv.data(), zv.data(), (size_t)n * sizeof(Float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
 
     // [perf] convergence-check period: each check is a BLOCKING D2H (host loop needs the flag to
     // break) → the dominant host-bound cost (nsys: cudaMemcpy 68% of API). Larger K = fewer syncs at
@@ -878,57 +967,65 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
     const SizeT K = getenv("STIFF_PCG_CHECK_K") ? (SizeT)atoi(getenv("STIFF_PCG_CHECK_K")) : 8;
     const double pcg_tol = getenv("STIFF_PCG_TOL") ? atof(getenv("STIFF_PCG_TOL"))
                                                    : m_config.global_tol_rate;
+    const bool ping_pong = (K > 0) && ((K & 1) == 0) && !s_no_fused_pcg;
+    double*    rz_cur    = d_rz;
+    double*    rz_next   = d_rz_new;
 
-    // [pcg-graph] one FULL iteration of the (shape-constant-within-a-solve) inner loop. The break
-    // check moved to ITERATION BOUNDARIES (same K cadence): the second half-iteration only touches
-    // p/rz/brk — x and r are bit-identical to the old mid-iteration-check loop at every exit point.
+    // [pcg-graph] one FULL iteration of the (shape-constant-within-a-solve) inner loop.
     auto body = [&]()
     {
-        // Ap = A * p
+        if(fuse_ap_dot)
+            system_ptr()->set_seg_dot_accum(d_scalar_dot_partials, -1);
         spmv(pv, Apv);
-        // Step E: cub fused dot(p, Ap) -> d_dot_res (1 launch instead of 2-3).
-        Cub_PCG_DotReduction(pv.data(), Apv.data(), n_dot,
-                             d_dot_res, &cub_temp_ptr, &cub_temp_bytes);
-        // Step E: fused axpy re-deriving alpha = *d_rz / *d_dot_res per-thread.
+        if(fuse_ap_dot)
+            _scalar_partial_combine<<<1, 256>>>(d_dot_res, d_scalar_dot_partials);
+        else
+            Cub_PCG_DotReduction(pv.data(), Apv.data(), n_dot,
+                                 d_dot_res, &cub_temp_ptr, &cub_temp_bytes);
+
         LaunchCudaKernal_default(n, 256, 0, update_vector_dx_r_fused,
                                  x.data(), rv.data(),
                                  (const double*)pv.data(),
                                  (const double*)Apv.data(),
-                                 (const double*)d_rz, (const double*)d_dot_res,
+                                 (const double*)rz_cur, (const double*)d_dot_res,
                                  d_break, n);
+
+        if(fuse_rz_dot)
+            system_ptr()->arm_precond_scalar_dot(d_scalar_dot_partials, (SizeT)n);
         apply_preconditioner(zv, rv);
-        // Step E: cub fused dot(r, z) -> d_rz_new.
-        Cub_PCG_DotReduction(rv.data(), zv.data(), n_dot,
-                             d_rz_new, &cub_temp_ptr, &cub_temp_bytes);
-        // Step E: fused axpy on p re-deriving beta = *d_rz_new / *d_rz per-thread.
-        LaunchCudaKernal_default(n, 256, 0, update_vector_c_fused,
-                                 pv.data(), (const double*)zv.data(),
-                                 (const double*)d_rz_new, (const double*)d_rz, n);
-        // Step E: combined swap (d_rz = d_rz_new) + convergence check.
-        post_iter_swap_and_check<<<1, 1>>>(d_rz, d_rz_new, d_rz0, pcg_tol, d_break);
+        if(fuse_rz_dot)
+            _scalar_partial_combine<<<1, 256>>>(rz_next, d_scalar_dot_partials);
+        else
+            Cub_PCG_DotReduction(rv.data(), zv.data(), n_dot,
+                                 rz_next, &cub_temp_ptr, &cub_temp_bytes);
+
+        if(ping_pong)
+        {
+            LaunchCudaKernal_default(n, 256, 0, update_vector_c_check_fused,
+                                     pv.data(), (const double*)zv.data(),
+                                     (const double*)rz_next, (const double*)rz_cur,
+                                     (const double*)d_rz0, pcg_tol, d_break, n);
+            std::swap(rz_cur, rz_next);
+        }
+        else
+        {
+            LaunchCudaKernal_default(n, 256, 0, update_vector_c_fused,
+                                     pv.data(), (const double*)zv.data(),
+                                     (const double*)rz_next, (const double*)rz_cur, n);
+            post_iter_swap_and_check<<<1, 1>>>(rz_cur, rz_next, d_rz0, pcg_tol, d_break);
+        }
     };
 
-    // [pcg-graph] capture K iterations into a CUDA graph and replay between break checks — removes
-    // ~8 launch gaps per iteration. PTDS build ⇒ cudaStreamPerThread capture records all default-
-    // stream work (kernels are RECORDED, not executed). First K iterations run plain so lazy
-    // allocations (cub temp) precede the capture (cudaMalloc is illegal during capture). Gated to
-    // the fast path (STIFF_FAST_GRAD, i.e. merged/isolated) — strict keeps the plain loop.
-    // STIFF_PCG_GRAPH=0 kills it; any capture failure falls back to the plain loop.
+    // [pcg-graph] capture K iterations into a CUDA graph and replay between break checks.
     static int s_graph_env = -1;
     if(s_graph_env < 0)
     { const char* e = getenv("STIFF_PCG_GRAPH"); s_graph_env = e ? atoi(e) : 1; }
-    bool use_graph = s_graph_env && !getenv("STIFF_SPMV_DET")   // [det-gating] graph for ALL non-strict modes (was: required STIFF_FAST_GRAD)
-                     // STIFF_KSUM intentionally synchronizes inside MAS diagnostics.
+    bool use_graph = s_graph_env && !getenv("STIFF_SPMV_DET")
                      && !getenv("STIFF_KSUM")
                      && !getenv("STIFF_MAS_FUSE_VALIDATE")
                      && !getenv("STIFF_MAS_DUMP")
                      && system_ptr() && system_ptr()->precond_graph_capturable();
 
-    // [persistent PCG graph] Capture one K-iteration batch as a device-launchable
-    // graph.  Its final kernel evaluates d_break and tail-launches the same graph,
-    // eliminating all intermediate D2H convergence checks.  This is deliberately
-    // attempted before the legacy host-replayed graph.  Any capture/instantiate
-    // failure is non-fatal and falls through to that well-tested path.
     static int s_device_loop_env = -1;
     if(s_device_loop_env < 0)
     {
@@ -944,65 +1041,96 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
 
     if(use_device_loop)
     {
-        cudaGraph_t     dg  = nullptr;
-        bool            ready = false;
-        bool            rebuilt = false;
-
-        cudaError_t capture_status = cudaStreamBeginCapture(
-            cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
-        if(capture_status == cudaSuccess)
+        uint64_t cur_sig = system_ptr()->pcg_graph_signature();
         {
-            for(SizeT i = 0; i < K; ++i)
-                body();
-            pcg_graph_tail_relaunch<<<1, 1>>>(
-                d_graph_state,
-                d_break,
-                static_cast<unsigned long long>(max_iter),
-                static_cast<unsigned long long>(K));
-            capture_status = cudaStreamEndCapture(cudaStreamPerThread, &dg);
-            if(capture_status == cudaSuccess && dg)
+            auto mix = [&](uint64_t v) { cur_sig ^= v; cur_sig *= 1099511628211ULL; };
+            uint64_t tol_bits = 0;
+            std::memcpy(&tol_bits, &pcg_tol, sizeof(double));
+            mix((uint64_t)(uintptr_t)x.data());
+            mix((uint64_t)(uintptr_t)rv.data());
+            mix((uint64_t)(uintptr_t)zv.data());
+            mix((uint64_t)(uintptr_t)pv.data());
+            mix((uint64_t)(uintptr_t)Apv.data());
+            mix((uint64_t)(uintptr_t)cub_temp_ptr);
+            mix((uint64_t)cub_temp_bytes);
+            mix((uint64_t)n);
+            mix((uint64_t)n_dot);
+            mix((uint64_t)max_iter);
+            mix((uint64_t)K);
+            mix(tol_bits);
+            mix((uint64_t)fuse_ap_dot);
+            mix((uint64_t)fuse_rz_dot);
+            mix((uint64_t)ping_pong);
+        }
+        static const bool s_no_graph_cache = getenv("STIFF_NO_PCG_GRAPH_CACHE") != nullptr;
+        const bool sig_hit = !s_no_graph_cache
+                          && m_device_loop_exec != nullptr
+                          && m_has_device_loop_sig
+                          && (m_device_loop_sig == cur_sig);
+
+        cudaGraph_t     dg        = nullptr;
+        bool            ready     = sig_hit;
+        bool            rebuilt   = false;
+        cudaError_t     capture_status = cudaSuccess;
+
+        if(!sig_hit)
+        {
+            capture_status = cudaStreamBeginCapture(
+                cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+            if(capture_status == cudaSuccess)
             {
-                if(m_device_loop_exec)
+                for(SizeT i = 0; i < K; ++i)
+                    body();
+                pcg_graph_tail_relaunch<<<1, 1>>>(
+                    d_graph_state,
+                    d_break,
+                    static_cast<unsigned long long>(max_iter),
+                    static_cast<unsigned long long>(K));
+                capture_status = cudaStreamEndCapture(cudaStreamPerThread, &dg);
+                if(capture_status == cudaSuccess && dg)
                 {
-                    cudaGraphExecUpdateResultInfo update_info{};
-                    capture_status = cudaGraphExecUpdate(
-                        m_device_loop_exec, dg, &update_info);
-                    ready = capture_status == cudaSuccess
-                         && update_info.result == cudaGraphExecUpdateSuccess;
-                    if(!ready)
+                    if(m_device_loop_exec)
                     {
-                        // A rejected update is expected when the captured topology changed (it is rebuilt below), but
-                        // cudaGraphExecUpdate also leaves its error as the thread's last error. Clear it, otherwise the
-                        // next runtime-checked call (e.g. a thrust/cub launch in the CCD BVH build) reports it and throws.
-                        cudaGetLastError();
-                        cudaGraphExecDestroy(m_device_loop_exec);
-                        m_device_loop_exec = nullptr;
+                        cudaGraphExecUpdateResultInfo update_info{};
+                        capture_status = cudaGraphExecUpdate(
+                            m_device_loop_exec, dg, &update_info);
+                        ready = capture_status == cudaSuccess
+                             && update_info.result == cudaGraphExecUpdateSuccess;
+                        if(!ready)
+                        {
+                            cudaGetLastError();
+                            cudaGraphExecDestroy(m_device_loop_exec);
+                            m_device_loop_exec = nullptr;
+                            m_has_device_loop_sig = false;
+                        }
+                    }
+                    if(!m_device_loop_exec)
+                    {
+                        capture_status = cudaGraphInstantiateWithFlags(
+                            &m_device_loop_exec,
+                            dg,
+                            cudaGraphInstantiateFlagDeviceLaunch);
+                        ready   = capture_status == cudaSuccess && m_device_loop_exec;
+                        rebuilt = ready;
                     }
                 }
-                if(!m_device_loop_exec)
-                {
-                    capture_status = cudaGraphInstantiateWithFlags(
-                        &m_device_loop_exec,
-                        dg,
-                        cudaGraphInstantiateFlagDeviceLaunch);
-                    ready   = capture_status == cudaSuccess && m_device_loop_exec;
-                    rebuilt = ready;
-                }
             }
-        }
-        else
-        {
-            // A failed BeginCapture does not put the stream into capture mode.
-            cudaGetLastError();
+            else
+            {
+                cudaGetLastError();
+            }
         }
 
         if(ready)
         {
-            // Device-graph updates must be uploaded again before device launch.
-            // Upload is stream ordered, so no host synchronization is introduced.
-            CUDA_SAFE_CALL(cudaGraphUpload(m_device_loop_exec, cudaStreamPerThread));
-            CUDA_SAFE_CALL(cudaGraphDestroy(dg));
-            dg = nullptr;
+            if(!sig_hit)
+            {
+                CUDA_SAFE_CALL(cudaGraphUpload(m_device_loop_exec, cudaStreamPerThread));
+                CUDA_SAFE_CALL(cudaGraphDestroy(dg));
+                dg = nullptr;
+                m_device_loop_sig     = cur_sig;
+                m_has_device_loop_sig = true;
+            }
             pcg_graph_state_init<<<1, 1>>>(d_graph_state, 1ULL);
             split.mark_iterations_start();
             CUDA_SAFE_CALL(cudaGraphLaunch(m_device_loop_exec, cudaStreamPerThread));
@@ -1026,8 +1154,6 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
             if(rebuilt && getenv("STIFF_PCG_GRAPH_DIAG"))
                 printf("[pcg-device-loop] executable rebuilt\n");
 
-            // The device graph stops before a partial final batch.  Preserve the
-            // legacy max-iteration semantics with at most K-1 plain tail steps.
             if(!h_break)
                 for(; k < max_iter; ++k)
                     body();
@@ -1035,6 +1161,7 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
         }
 
         if(dg)  cudaGraphDestroy(dg);
+        m_has_device_loop_sig = false;
         cudaGetLastError();
         static bool oncef = false;
         if(!oncef)
@@ -1242,11 +1369,13 @@ SizeT PCGSolver::seg_pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<
     }
     else
     {
-        // [batch-invariance] x0 = 0 (matches scalar pcg()). The OLD unconditional warm start was
-        // removed because it set r=b (wrong residual: result = x_stale + H^-1 b) AND the stale
-        // merged m_x carried the mates' influence. The gated warm path above fixes both.
-        x.buffer_view().fill(0);
-        r.buffer_view().copy_from(b.buffer_view());
+        if(n > 0)
+        {
+            CUDA_SAFE_CALL(cudaMemsetAsync(
+                x.data(), 0, (size_t)n * sizeof(Float), cudaStreamPerThread));
+            CUDA_SAFE_CALL(cudaMemcpyAsync(
+                r.view().data(), b.data(), (size_t)n * sizeof(Float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        }
         apply_preconditioner(z, r);
         seg_dot(r.buffer_view().data(), z.buffer_view().data(), d2g, ng, n, d_rz_g);
     }

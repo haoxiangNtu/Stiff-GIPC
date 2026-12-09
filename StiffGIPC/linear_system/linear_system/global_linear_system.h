@@ -90,6 +90,10 @@ class GlobalLinearSystem
             p->arm_seg_dot(partials, d2g, ng);
         return true;
     }
+    bool local_preconditioners_cover_all(SizeT total_dofs) const;
+    bool can_arm_precond_scalar_dot(SizeT total_dofs) const;
+    bool arm_precond_scalar_dot(double* partials, SizeT total_dofs);
+    uint64_t pcg_graph_signature() const;
     // [pcg-graph] true iff the global AND all local preconditioners declare their
     // apply() graph-capturable. Gates the PCG CUDA-graph capture (MAS -> false).
     bool precond_graph_capturable() const

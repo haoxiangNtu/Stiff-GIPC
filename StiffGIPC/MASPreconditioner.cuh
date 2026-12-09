@@ -5,6 +5,7 @@
 // created by Kemeng Huang on 2022/12/01
 // Copyright (c) 2024 Kemeng Huang. All rights reserved.
 //
+#pragma once
 
 #include "device_fem_data.cuh"
 #include "eigen_data.h"
@@ -117,12 +118,30 @@ class MASPreconditioner
                              int              offset,
                              int              triplet_number);
 
-    void preconditioning(const double3* R, double3* Z);
-    void BuildMultiLevelR(const double3* R);  // called in preconditioning
+    void preconditioning(const double3* R, double3* Z, double* rz_partials = nullptr);
+    void BuildMultiLevelR(const double3* R, bool direct_mR = false);  // called in preconditioning
     void SchwarzLocalXSym();                  // called in preconditioning
     void SchwarzLocalXSym_block3();                  // called in preconditioning
     void SchwarzLocalXSym_sym();           // called in preconditioning
     void CollectFinalZ(double3* Z);           // called in preconditioning
+
+    uint64_t graph_hash() const
+    {
+        uint64_t h = 1469598103934665603ULL;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        mix((uint64_t)totalNodes);
+        mix((uint64_t)totalMapNodes);
+        mix((uint64_t)totalNumberClusters);
+        mix((uint64_t)m_clusterCap);
+        mix((uint64_t)m_outputClusterCap);
+        mix((uint64_t)levelnum);
+        mix((uint64_t)(uintptr_t)d_precondMatMas);
+        mix((uint64_t)(uintptr_t)d_multiLevelR);
+        mix((uint64_t)(uintptr_t)d_multiLevelZ);
+        mix((uint64_t)(uintptr_t)d_coarseTable);
+        mix((uint64_t)(uintptr_t)d_real_map_partId);
+        return h;
+    }
 
     void FreeMAS();
 };

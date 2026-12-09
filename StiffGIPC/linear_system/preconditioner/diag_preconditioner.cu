@@ -60,10 +60,11 @@ namespace details
                             double* partials, const int* d2g, int ng)
     {
         using namespace muda;
+        const size_t n_blocks = std::min(diag_inv.size(), (size_t)(r.size() / 3));
 
         ParallelFor(256)
             .file_line(__FILE__, __LINE__)
-            .apply(diag_inv.size(),
+            .apply((int)n_blocks,
                    [r = r.viewer().name("r"),
                     z = z.viewer().name("z"),
                     diag_inv = diag_inv.viewer().name("diag_inv"),
@@ -73,9 +74,17 @@ namespace details
                        Eigen::Vector3d zv = D * r.segment<3>(I * 3).as_eigen();
                        z.segment<3>(I * 3).as_eigen() = zv;
                        double c = zv.dot(r.segment<3>(I * 3).as_eigen());
-                       int    g = d2g[I];
-                       if(c != 0.0 && g >= 0 && g < ng)
-                           atomicAdd(&partials[(size_t)g * 256 + (I & 255)], c);
+                       if(ng < 0)
+                       {
+                           if(c != 0.0)
+                               atomicAdd(&partials[I & 255], c);
+                       }
+                       else
+                       {
+                           int g = d2g[I];
+                           if(c != 0.0 && g >= 0 && g < ng)
+                               atomicAdd(&partials[(size_t)g * 256 + (I & 255)], c);
+                       }
                    });
     }
 }  // namespace details

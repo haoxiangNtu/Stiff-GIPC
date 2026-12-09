@@ -54,10 +54,13 @@ bool GlobalLinearSystem::build_linear_system()
 
     m_b.resize(total_rhs_count);
     m_x.resize(total_rhs_count);
+    gipc_global_triplet->reshape(static_cast<int>(total_rhs_count / 3),
+                                 static_cast<int>(total_rhs_count / 3));
     // PCG's initial guess must start finite; ::resize() leaves new elements
     // uninitialized and the IterativeSolver reads x on the very first spmv.
-    CUDA_SAFE_CALL(cudaMemset(m_x.view().data(), 0,
-                              total_rhs_count * sizeof(Float)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(m_x.view().data(), 0,
+                                   total_rhs_count * sizeof(Float),
+                                   cudaStreamPerThread));
 
     // [P0-mem pre-grow → towel-strict root fix] grow the triplet storage before
     // the solve. The original [P0-mem] version used ensure_capacity_discard here
@@ -491,13 +494,87 @@ Json GlobalLinearSystem::as_json() const
     return j;
 }
 
+bool GlobalLinearSystem::local_preconditioners_cover_all(SizeT total_dofs) const
+{
+    if(m_global_preconditioner)
+        return false;
+    SizeT covered = 0;
+    for(const auto& p : m_local_preconditioners)
+    {
+        const SizeT off = static_cast<SizeT>(p->m_subsystem->dof_offset()[0]);
+        const SizeT cnt = p->m_subsystem->right_hand_side_dof();
+        if(off != covered)
+            return false;
+        covered += cnt;
+    }
+    return covered == total_dofs;
+}
+
+bool GlobalLinearSystem::can_arm_precond_scalar_dot(SizeT total_dofs) const
+{
+    if(m_global_preconditioner)
+    {
+        if(!m_global_preconditioner->scalar_dot_capable())
+            return false;
+        for(const auto& p : m_local_preconditioners)
+            if(!p->scalar_dot_capable())
+                return false;
+        return true;
+    }
+    if(!local_preconditioners_cover_all(total_dofs))
+        return false;
+    for(const auto& p : m_local_preconditioners)
+        if(!p->scalar_dot_capable())
+            return false;
+    return true;
+}
+
+bool GlobalLinearSystem::arm_precond_scalar_dot(double* partials, SizeT total_dofs)
+{
+    if(!can_arm_precond_scalar_dot(total_dofs))
+        return false;
+    if(m_global_preconditioner)
+    {
+        m_global_preconditioner->arm_scalar_dot(partials, false);
+        for(auto& p : m_local_preconditioners)
+            p->arm_scalar_dot(partials, true);
+        return true;
+    }
+    for(auto& p : m_local_preconditioners)
+        p->arm_scalar_dot(partials, false);
+    return true;
+}
+
+uint64_t GlobalLinearSystem::pcg_graph_signature() const
+{
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    if(gipc_global_triplet)
+    {
+        const int n_trip = (m_spmv_triplets >= 0) ? m_spmv_triplets
+                                                  : gipc_global_triplet->h_unique_key_number;
+        mix((uint64_t)(uintptr_t)gipc_global_triplet->block_values());
+        mix((uint64_t)(uintptr_t)gipc_global_triplet->block_row_indices());
+        mix((uint64_t)(uintptr_t)gipc_global_triplet->block_col_indices());
+        mix((uint64_t)n_trip);
+    }
+    mix((uint64_t)m_spmv_live_blocks);
+    mix((uint64_t)(uintptr_t)m_s4_active);
+    mix((uint64_t)(uintptr_t)m_s4_dof_to_group);
+    mix((uint64_t)m_s4_ng);
+    mix(m_global_preconditioner ? m_global_preconditioner->graph_hash() : 0ULL);
+    for(const auto& p : m_local_preconditioners)
+        mix(p->graph_hash());
+    return h;
+}
+
 void GlobalLinearSystem::apply_preconditioner(muda::DenseVectorView<Float>  z,
                                               muda::CDenseVectorView<Float> r)
 {
     // first apply global preconditioner
     if(m_global_preconditioner)
         m_global_preconditioner->do_apply(r, z);
-    else  // if no global preconditioner, use identity
+    else if(!local_preconditioners_cover_all(r.size()))  // if no global preconditioner and locals don't partition r, use identity
     {
         // BufferView::copy_from() creates a temporary BufferLaunch and calls
         // wait(), which is illegal during CUDA Graph capture. Keep the identity
@@ -548,7 +625,9 @@ void GlobalLinearSystem::convert_new()
     m_converter.convert(*gipc_global_triplet,
                         0,
                         gipc_global_triplet->global_triplet_offset,
-                        gipc_global_triplet->global_triplet_offset);
+                        gipc_global_triplet->global_triplet_offset,
+                        std::max(gipc_global_triplet->block_rows(),
+                                 gipc_global_triplet->block_cols()));
 //#ifndef SymGH
 //    m_converter.ge2sym(*gipc_global_triplet);
 //#endif

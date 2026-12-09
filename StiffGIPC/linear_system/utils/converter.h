@@ -11,7 +11,8 @@ class Converter
     void convert(GIPCTripletMatrix& global_triplets,
                  const int&         start,
                  const int&         length,
-                 const int&         out_start_id);
+                 const int&         out_start_id,
+                 int                coord_upper_bound = 0);
 
 
     void _radix_sort_indices_and_blocks(GIPCTripletMatrix& global_triplets,
@@ -39,7 +40,8 @@ class Converter
     void _convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                                  const int&         start,
                                  const int&         length,
-                                 const int&         out_start_id);
+                                 const int&         out_start_id,
+                                 int                coord_upper_bound = 0);
 
     ~Converter();
 

@@ -185,12 +185,20 @@ void Spmv::warp_reduce_sym_spmv(Float                         a,
                 }
 
                 // [seg-fused dot] block-hashed strided partials keep the per-env atomics cool
-                // (ng*PSTRIDE slots); the caller's combine kernel sums + re-zeroes them.
+                // (ng*PSTRIDE slots; seg_ng < 0 = global scalar 256-slot partials for scalar PCG);
+                // the caller's combine kernel sums + re-zeroes them.
                 if(seg_dot && dotc != 0.0)
                 {
-                    int g = s4_dof_to_group ? s4_dof_to_group[i] : 0;
-                    if(g >= 0 && g < seg_ng)
-                        atomicAdd(&seg_dot[(size_t)g * 256 + (blockIdx.x & 255)], dotc);
+                    if(seg_ng < 0)
+                    {
+                        atomicAdd(&seg_dot[blockIdx.x & 255], dotc);
+                    }
+                    else
+                    {
+                        int g = s4_dof_to_group ? s4_dof_to_group[i] : 0;
+                        if(g >= 0 && g < seg_ng)
+                            atomicAdd(&seg_dot[(size_t)g * 256 + (blockIdx.x & 255)], dotc);
+                    }
                 }
 
                 if(det)

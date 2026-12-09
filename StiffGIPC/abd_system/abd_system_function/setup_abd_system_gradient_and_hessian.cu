@@ -399,10 +399,14 @@ int ABDSystem::preconvert_abd_contacts_and_reserve(ABDSimData& sim_data,
 {
     if(global_triplets.abd_abd_contact_num)
     {
+        const int abd_vert_bound = static_cast<int>(
+            sim_data.abd_fem_count_info().abd_point_offset
+            + sim_data.abd_fem_count_info().abd_point_num);
         converter3x3.convert(global_triplets,
                              global_triplets.h_abd_abd_contact_start_id,
                              global_triplets.abd_abd_contact_num,
-                             global_triplets.global_collision_triplet_offset);
+                             global_triplets.global_collision_triplet_offset,
+                             abd_vert_bound);
     }
     else
     {
@@ -754,10 +758,14 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     {
         if(global_triplets.abd_abd_contact_num)
         {
+            const int abd_vert_bound = static_cast<int>(
+                sim_data.abd_fem_count_info().abd_point_offset
+                + sim_data.abd_fem_count_info().abd_point_num);
             converter3x3.convert(global_triplets,
                                  global_triplets.h_abd_abd_contact_start_id,
                                  global_triplets.abd_abd_contact_num,
-                                 global_triplets.global_collision_triplet_offset);
+                                 global_triplets.global_collision_triplet_offset,
+                                 abd_vert_bound);
         }
         else
         {
@@ -2293,7 +2301,10 @@ void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
     abd_system_diag_preconditioner.resize(body_hessian_size);
     // Zero-init: a body with no block in the accumulated range would otherwise
     // keep stale memory and a later inverse(P(i)) would propagate NaN.
-    abd_system_diag_preconditioner.fill(Matrix12x12::Zero());
+    if(body_hessian_size > 0)
+        cudaMemsetAsync(abd_system_diag_preconditioner.data(),
+                        0,
+                        (size_t)body_hessian_size * sizeof(Matrix12x12));
     // STIFF_ABD_PRECOND_LEGACY=1 restores the old scatter below (assignment
     // instead of accumulation) for A/B.
     static const bool s_legacy = [] {

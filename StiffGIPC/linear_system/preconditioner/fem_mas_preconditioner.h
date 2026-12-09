@@ -17,8 +17,13 @@ class MAS_Preconditioner : public LocalPreconditioner
     // production apply path is capture-safe (symbol binds are hoisted and
     // zeroing is async).
     bool graph_capturable() const override { return true; }
+    bool scalar_dot_capable() const override;
+    void arm_scalar_dot(double* partials, bool /*subtract_old*/) override
+    { m_scalar_partials = partials; }
+    uint64_t graph_hash() const override;
     double*            masses;
     uint32_t*          cpNum;
+    double*            m_scalar_partials = nullptr;
 
   public:
     MAS_Preconditioner(FEMLinearSubsystem& subsystem, MASPreconditioner& mMAS, double* mMasses, uint32_t* mCpNum);
