@@ -19,6 +19,8 @@
 __device__ double* g_abd_sysbin    = nullptr;
 __device__ double* g_abd_hessbin   = nullptr;
 __device__ double* g_abd_wrenchbin = nullptr;
+__device__ double* g_abd_sys_direct  = nullptr;
+__device__ double* g_abd_hess_direct = nullptr;
 #include <fstream>
 #include <vector>
 // [audit 2026-10-09] ABD preconditioner blocks before inversion + mass seeds (STIFF_AUDIT_ABDPRE)
@@ -28,6 +30,42 @@ int g_audit_abd_nb = 0;
 
 namespace gipc
 {
+static inline bool abd_strict_binned()
+{
+    static const bool v = (std::getenv("STIFF_SPMV_DET") != nullptr)
+                       || (std::getenv("STIFF_DIAG_BINNED_GRAD") != nullptr);
+    return v;
+}
+
+template <class V>
+__device__ __forceinline__ void abd_sys_add12_off(int off, const V& v)
+{
+    if(g_abd_sys_direct)
+    {
+#pragma unroll
+        for(int c = 0; c < 12; ++c)
+            atomicAdd(&g_abd_sys_direct[off + c], v(c));
+        return;
+    }
+    bin_add12_off(g_abd_sysbin, off, v);
+}
+
+template <class M>
+__device__ __forceinline__ void abd_hess_add144(int body, const M& H)
+{
+    if(g_abd_hess_direct)
+    {
+        double* dst = g_abd_hess_direct + (size_t)body * 144;
+#pragma unroll
+        for(int j = 0; j < 12; ++j)
+#pragma unroll
+            for(int i = 0; i < 12; ++i)
+                atomicAdd(&dst[j * 12 + i], H(i, j));
+        return;
+    }
+    bin_add144(g_abd_hessbin, body, H);
+}
+
 // [4.3] combine binned accumulators back into the ABD buffers (+= onto the body-func init).
 __global__ void _abd_sysbin_combine_k(double* g, const double* bin, int n)
 {
@@ -47,20 +85,31 @@ void ABDSystem::_abd_binned_open(ABDSimData& sim_data)
 {
     int N = sim_data.abd_fem_count_info().abd_body_num;
     if(N < 1) return;
+    if(!abd_strict_binned())
+    {
+        double* sys_ptr  = system_gradient.buffer_view().data();
+        double* hess_ptr = reinterpret_cast<double*>(abd_body_hessian.data());
+        gipc_to_symbol_cached(g_abd_sys_direct, &sys_ptr, sizeof(double*));
+        gipc_to_symbol_cached(g_abd_hess_direct, &hess_ptr, sizeof(double*));
+        return;
+    }
+    double* null_ptr = nullptr;
+    gipc_to_symbol_cached(g_abd_sys_direct, &null_ptr, sizeof(double*));
+    gipc_to_symbol_cached(g_abd_hess_direct, &null_ptr, sizeof(double*));
     size_t sg = (size_t)N * 12 * BINNED_K, hb = (size_t)N * 144 * BINNED_K;
     if(sg > m_abd_sysbin_cap)
     { if(m_abd_sysbin) cudaFree(m_abd_sysbin); cudaMalloc((void**)&m_abd_sysbin, sg * sizeof(double)); m_abd_sysbin_cap = sg; }
     if(hb > m_abd_hessbin_cap)
     { if(m_abd_hessbin) cudaFree(m_abd_hessbin); cudaMalloc((void**)&m_abd_hessbin, hb * sizeof(double)); m_abd_hessbin_cap = hb; }
-    cudaMemset(m_abd_sysbin, 0, sg * sizeof(double));
-    cudaMemset(m_abd_hessbin, 0, hb * sizeof(double));
+    cudaMemsetAsync(m_abd_sysbin, 0, sg * sizeof(double));
+    cudaMemsetAsync(m_abd_hessbin, 0, hb * sizeof(double));
     gipc_to_symbol_cached(g_abd_sysbin, &m_abd_sysbin, sizeof(double*));
     gipc_to_symbol_cached(g_abd_hessbin, &m_abd_hessbin, sizeof(double*));
 }
 void ABDSystem::_abd_binned_close(ABDSimData& sim_data)
 {
     int N = sim_data.abd_fem_count_info().abd_body_num;
-    if(N < 1) return;
+    if(N < 1 || !abd_strict_binned()) return;
     { int n = N * 12;
       muda::ParallelFor(256).apply(n,
           [g = system_gradient.viewer(), bin = m_abd_sysbin] __device__(int d) mutable
@@ -72,15 +121,23 @@ void ABDSystem::_abd_binned_close(ABDSimData& sim_data)
 void ABDSystem::couple_bin_open(int n_dofs)
 {
     if(n_dofs < 1) return;
+    if(!abd_strict_binned())
+    {
+        double* sys_ptr = system_gradient.buffer_view().data();
+        gipc_to_symbol_cached(g_abd_sys_direct, &sys_ptr, sizeof(double*));
+        return;
+    }
+    double* null_ptr = nullptr;
+    gipc_to_symbol_cached(g_abd_sys_direct, &null_ptr, sizeof(double*));
     size_t sg = (size_t)n_dofs * BINNED_K;
     if(sg > m_abd_sysbin_cap)
     { if(m_abd_sysbin) cudaFree(m_abd_sysbin); cudaMalloc((void**)&m_abd_sysbin, sg * sizeof(double)); m_abd_sysbin_cap = sg; }
-    cudaMemset(m_abd_sysbin, 0, sg * sizeof(double));
+    cudaMemsetAsync(m_abd_sysbin, 0, sg * sizeof(double));
     gipc_to_symbol_cached(g_abd_sysbin, &m_abd_sysbin, sizeof(double*));
 }
 void ABDSystem::couple_bin_close(int n_dofs)
 {
-    if(n_dofs < 1) return;
+    if(n_dofs < 1 || !abd_strict_binned()) return;
     muda::ParallelFor(256).apply(n_dofs,
         [g = system_gradient.viewer(), bin = m_abd_sysbin] __device__(int d) mutable
         { g(d) += binned_combine(bin + (size_t)d * BINNED_K); });
@@ -282,11 +339,20 @@ __global__ void write_abd_body_hessian(
 
 void ABDSystem::setup_abd_system_gradient_hessian(ABDSimData& sim_data,
                                                   GIPCTripletMatrix& global_triplets,
-                                                  muda::CBufferView<double3> vertex_barrier_gradient)
+                                                  muda::CBufferView<double3> vertex_barrier_gradient,
+                                                  int fem_reserved_triplets,
+                                                  bool preconverted_abd_contacts)
 {
-    setup_abd_non_contact_gradient(sim_data);
-    add_abd_contact_gradient(sim_data, vertex_barrier_gradient);
-    _setup_abd_system_hessian(sim_data, global_triplets);
+    _cal_abd_body_gradient_and_hessian(sim_data);
+    _abd_binned_open(sim_data);
+    _cal_abd_joint_gradient_and_hessian(sim_data);
+    _cal_abd_revolute_driving_gradient_and_hessian(sim_data);
+    _cal_abd_prismatic_gradient_and_hessian(sim_data);
+    _cal_abd_prismatic_driving_gradient_and_hessian(sim_data);
+    _cal_abd_stitch_gradient_and_hessian(sim_data);
+    _cal_abd_system_barrier_gradient(sim_data, vertex_barrier_gradient);
+    _abd_binned_close(sim_data);
+    _setup_abd_system_hessian(sim_data, global_triplets, fem_reserved_triplets, preconverted_abd_contacts);
 }
 
 void ABDSystem::setup_abd_non_contact_gradient(ABDSimData& sim_data)
@@ -311,7 +377,9 @@ void ABDSystem::add_abd_contact_gradient(
 
 void ABDSystem::setup_abd_system_gradient_hessian(ABDSimData& sim_data,
                                                   GIPCTripletMatrix& global_triplets,
-                                                  muda::CBufferView<Vector3> vertex_barrier_gradient)
+                                                  muda::CBufferView<Vector3> vertex_barrier_gradient,
+                                                  int fem_reserved_triplets,
+                                                  bool preconverted_abd_contacts)
 {
     _cal_abd_body_gradient_and_hessian(sim_data);
     _abd_binned_open(sim_data);   // [4.3] zero binned accumulators + bind globals (after per-body init)
@@ -322,27 +390,71 @@ void ABDSystem::setup_abd_system_gradient_hessian(ABDSimData& sim_data,
     _cal_abd_stitch_gradient_and_hessian(sim_data);
     _cal_abd_system_barrier_gradient(sim_data, vertex_barrier_gradient);
     _abd_binned_close(sim_data);  // [4.3] combine binned coupling gradient/Hessian into ABD buffers
-    _setup_abd_system_hessian(sim_data, global_triplets);
+    _setup_abd_system_hessian(sim_data, global_triplets, fem_reserved_triplets, preconverted_abd_contacts);
+}
+
+int ABDSystem::preconvert_abd_contacts_and_reserve(ABDSimData& sim_data,
+                                                   GIPCTripletMatrix& global_triplets,
+                                                   int fem_reserved_triplets)
+{
+    if(global_triplets.abd_abd_contact_num)
+    {
+        converter3x3.convert(global_triplets,
+                             global_triplets.h_abd_abd_contact_start_id,
+                             global_triplets.abd_abd_contact_num,
+                             global_triplets.global_collision_triplet_offset);
+    }
+    else
+    {
+        global_triplets.h_unique_key_number = 0;
+    }
+    global_triplets.abd_abd_contact_num = global_triplets.h_unique_key_number;
+    const int abd_body_count = (int)sim_data.abd_fem_count_info().abd_body_num;
+    const int new_triplet_offset =
+        global_triplets.fem_fem_contact_num + global_triplets.abd_fem_contact_num * 4
+        + (global_triplets.abd_abd_contact_num * 16 + abd_body_count * 10
+           + m_num_joints * 16 + m_num_revolute_driving * 16
+           + m_num_prismatic * 16 + m_num_prismatic_driving * 16
+           + m_stitch_count * 4);
+    const size_t need = 2ull * static_cast<size_t>(new_triplet_offset)
+                      + static_cast<size_t>(std::max(0, fem_reserved_triplets)) + 65536ull;
+    if(global_triplets.triplet_capacity() < need)
+        global_triplets.reserve_triplets(need);
+    return new_triplet_offset;
 }
 
 void ABDSystem::setup_abd_system_gradient_hessian(ABDSimData& sim_data,
                                                   int*        fbtype,
                                                   muda::CBufferView<double3> vertex_barrier_gradient,
-                                                  GIPCTripletMatrix& global_triplets)
+                                                  GIPCTripletMatrix& global_triplets,
+                                                  int fem_reserved_triplets,
+                                                  bool preconverted_abd_contacts)
 {
     fem_boundary_type = fbtype;
-    setup_abd_system_gradient_hessian(sim_data, global_triplets, vertex_barrier_gradient);
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
+    setup_abd_system_gradient_hessian(
+        sim_data, global_triplets, vertex_barrier_gradient, fem_reserved_triplets, preconverted_abd_contacts);
 
-    converter3x3.convert(global_triplets,
-                         global_triplets.h_abd_abd_contact_start_id,
-                         global_triplets.abd_abd_contact_num,
-                         global_triplets.global_collision_triplet_offset);
-    global_triplets.global_collision_triplet_offset =
-        global_triplets.global_collision_triplet_offset
-        - global_triplets.abd_abd_contact_num + global_triplets.h_unique_key_number;
-    global_triplets.global_triplet_offset = global_triplets.global_collision_triplet_offset;
-    global_triplets.abd_abd_contact_num = global_triplets.h_unique_key_number;
+    static const bool s_need_conv2 = [] {
+        const char* leg = std::getenv("STIFF_ABD_PRECOND_LEGACY");
+        const bool is_leg = (leg && leg[0] && leg[0] != '0');
+        return is_leg
+            || (std::getenv("STIFF_SPMV_DET") != nullptr)
+            || (std::getenv("STIFF_DIAG_BINNED_GRAD") != nullptr)
+            || (std::getenv("STIFF_CONV_BINNED") != nullptr)
+            || (std::getenv("STIFF_ABD_FORCE_CONV2") != nullptr);
+    }();
+    if(s_need_conv2 && fem_reserved_triplets == 0)
+    {
+        converter3x3.convert(global_triplets,
+                             global_triplets.h_abd_abd_contact_start_id,
+                             global_triplets.abd_abd_contact_num,
+                             global_triplets.global_collision_triplet_offset);
+        global_triplets.global_collision_triplet_offset =
+            global_triplets.global_collision_triplet_offset
+            - global_triplets.abd_abd_contact_num + global_triplets.h_unique_key_number;
+        global_triplets.global_triplet_offset = global_triplets.global_collision_triplet_offset;
+        global_triplets.abd_abd_contact_num = global_triplets.h_unique_key_number;
+    }
 }
 
 
@@ -584,7 +696,7 @@ void ABDSystem::_cal_abd_system_barrier_gradient(ABDSimData& sim_data,
 
                    Vector12 G = J(i).T() * Vector3{g.x, g.y, g.z};
                    eigen::atomic_add(dst, G);
-                   bin_add12_off(g_abd_sysbin, body_id * 12, G);
+                   abd_sys_add12_off(body_id * 12, G);
                });
 }
 
@@ -621,29 +733,39 @@ void ABDSystem::_cal_abd_system_barrier_gradient(ABDSimData& sim_data,
                    Vector12 G = J(i).T() * g;
 
                    eigen::atomic_add(dst, G);
-                   bin_add12_off(g_abd_sysbin, body_id * 12, G);
+                   abd_sys_add12_off(body_id * 12, G);
                });
 }
 
 void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
-                                          GIPCTripletMatrix& global_triplets)
+                                          GIPCTripletMatrix& global_triplets,
+                                          int fem_reserved_triplets,
+                                          bool preconverted_abd_contacts)
 {
     gipc::Timer timer("_setup_abd_system_hessian");
     using namespace muda;
 
-    if(global_triplets.abd_abd_contact_num)
+    int bcooNum = 0;
+    if(preconverted_abd_contacts)
     {
-        converter3x3.convert(global_triplets,
-                             global_triplets.h_abd_abd_contact_start_id,
-                             global_triplets.abd_abd_contact_num,
-                             global_triplets.global_collision_triplet_offset);
+        bcooNum = global_triplets.abd_abd_contact_num;
     }
     else
     {
-        global_triplets.h_unique_key_number = 0;
+        if(global_triplets.abd_abd_contact_num)
+        {
+            converter3x3.convert(global_triplets,
+                                 global_triplets.h_abd_abd_contact_start_id,
+                                 global_triplets.abd_abd_contact_num,
+                                 global_triplets.global_collision_triplet_offset);
+        }
+        else
+        {
+            global_triplets.h_unique_key_number = 0;
+        }
+        bcooNum = global_triplets.h_unique_key_number;
+        global_triplets.abd_abd_contact_num = bcooNum;
     }
-
-    int bcooNum = global_triplets.h_unique_key_number; 
 
     auto abd_body_count   = sim_data.abd_fem_count_info().abd_body_num;
     auto body_id_is_fixed = sim_data.body_id_to_boundary_type();
@@ -651,7 +773,6 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     auto unique_point_id_to_body_id = sim_data.unique_point_id_to_body_id();
     auto body_hessian_size          = abd_body_count;
 
-    global_triplets.abd_abd_contact_num = bcooNum;
     int joint_triplet_blocks = m_num_joints * 16;
     int revolute_driving_triplet_blocks = m_num_revolute_driving * 16;
     int prismatic_triplet_blocks = m_num_prismatic * 16;
@@ -663,6 +784,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
            + joint_triplet_blocks + revolute_driving_triplet_blocks
            + prismatic_triplet_blocks + prismatic_driving_triplet_blocks
            + stitch_triplet_blocks);
+    const int scratch_offset = new_triplet_offset + std::max(0, fem_reserved_triplets);
 
     int h_abd_fem_contact_start_id = global_triplets.fem_fem_contact_num;
     int h_abd_abd_contact_start_id =
@@ -673,28 +795,18 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
 
     if(getenv("STIFF_TRIPLET_DBG"))
         printf("[triplet-dbg] cap=%zu  ff=%d abdfem=%d abdabd=%d  abd_bodies=%d "
-               "stitch=%d joints=%d  new_off=%d abd_abd_start=%d  first_write=%d\n",
+               "stitch=%d joints=%d  new_off=%d scratch_off=%d abd_abd_start=%d  first_write=%d\n",
                global_triplets.triplet_capacity(),
                global_triplets.fem_fem_contact_num, global_triplets.abd_fem_contact_num,
                global_triplets.abd_abd_contact_num, (int)abd_body_count,
-               m_stitch_count, m_num_joints, new_triplet_offset,
+               m_stitch_count, m_num_joints, new_triplet_offset, scratch_offset,
                h_abd_abd_contact_start_id,
-               h_abd_abd_contact_start_id + new_triplet_offset + write_offset);
+               h_abd_abd_contact_start_id + scratch_offset + write_offset);
 
-    // [abd-assembly capacity] Everything below indexes off new_triplet_offset:
-    // the block groups are written at (h_abd_abd_contact_start_id +
-    // new_triplet_offset + ...), and the memcpy at the end of this function
-    // reads the scratch region [new_triplet_offset, 2*new_triplet_offset) back
-    // down over [fem_fem_contact_num, new_triplet_offset). So the buffer must
-    // hold 2*new_triplet_offset blocks. GIPC.cu's pre-assembly bound only
-    // estimates that from h_cpNum, which under-shoots on contact-dense scenes
-    // (measured: a grasped 6720-face tile wanted 11.3M blocks against a 10.7M
-    // capacity -> illegal write in thread 0 of _setup_abd_system_hessian, and
-    // an invalid-argument memcpy here). Grow to the exact figure instead.
-    // reserve_triplets (not ensure_capacity_discard): the contact triplets in
-    // [0, new_triplet_offset) were written earlier this step and must survive.
+    if(!preconverted_abd_contacts)
     {
-        const size_t need = 2ull * static_cast<size_t>(new_triplet_offset) + 65536ull;
+        const size_t need = static_cast<size_t>(scratch_offset)
+                          + static_cast<size_t>(new_triplet_offset) + 65536ull;
         if(global_triplets.triplet_capacity() < need)
             global_triplets.reserve_triplets(need);
     }
@@ -702,7 +814,6 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
 
     int number    = body_hessian_size;
     int threadNum = 256;
-    //int blockNum  = (number + threadNum - 1) / threadNum;
 
     LaunchCudaKernal_default(
         body_hessian_size,
@@ -710,13 +821,12 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         0,
         write_abd_body_hessian,
         abd_body_hessian.viewer().data(),
-        global_triplets.block_values(h_abd_abd_contact_start_id + new_triplet_offset + write_offset),
+        global_triplets.block_values(h_abd_abd_contact_start_id + scratch_offset + write_offset),
         global_triplets.block_row_indices(h_abd_abd_contact_start_id
-                                          + new_triplet_offset + write_offset),
+                                          + scratch_offset + write_offset),
         global_triplets.block_col_indices(h_abd_abd_contact_start_id
-                                          + new_triplet_offset + write_offset),
+                                          + scratch_offset + write_offset),
         (int)body_hessian_size);
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
     if(bcooNum)
     {
         {
@@ -729,7 +839,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         auto my_cols      = global_triplets.block_col_indices();
         auto body_id      = unique_point_id_to_body_id.viewer().data();
         int  start_input  = global_triplets.h_abd_abd_contact_start_id;
-        int  start_output = new_triplet_offset + h_abd_abd_contact_start_id
+        int  start_output = scratch_offset + h_abd_abd_contact_start_id
                            + write_offset + 10 * body_hessian_size;
 
         LaunchCudaKernal_default(bcooNum,
@@ -746,9 +856,6 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
                                  start_output,
                                  bcooNum);
         }
-
-
-       
     }
 
     if(global_triplets.abd_fem_contact_num)
@@ -764,9 +871,9 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
                    [point_to_body = unique_point_id_to_body_id.cviewer().name("body_id"),
                     btype = femb_type.cviewer().name("boundary_type"),
                     Js = sim_data.device.unique_point_id_to_J.cviewer().name("Js"),
-                    triplet_out = global_triplets.block_values() + new_triplet_offset,
-                    row_out = global_triplets.block_row_indices() + new_triplet_offset,
-                    col_out = global_triplets.block_col_indices() + new_triplet_offset,
+                    triplet_out = global_triplets.block_values() + scratch_offset,
+                    row_out = global_triplets.block_row_indices() + scratch_offset,
+                    col_out = global_triplets.block_col_indices() + scratch_offset,
                     abd_fem_contact = global_triplets.block_values()
                                       + global_triplets.h_abd_fem_contact_start_id,
 
@@ -789,18 +896,9 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
 
                            auto body_id = point_to_body(i_abd);  // global body id
 
-                           auto local_abd_body_id = body_id;  // - abd_body_offset;
                            auto local_abd_point_id = i_abd;  // - abd_point_offset;
-                           //tex: $\mathbf{J}_{3\times 12}$
                            gipc::ABDJacobi J = Js(local_abd_point_id);
                            gipc::Matrix12x3 H = J.to_mat().transpose() * abd_fem_H3x3;
-                           //tex:
-                           //$$
-                           // \mathbf{H} = \begin{bmatrix}
-                           //  \mathbf{H}_{1} \\ \mathbf{H}_{2} \\ \mathbf{H}_{3} \\ \mathbf{H}_{4}
-                           //\end{bmatrix}
-                           //$$
-                           auto offset = 4 * I;
                            if(btype(local_fem_point_id) != 0
                               || is_fixed(body_id) == BodyBoundaryType::Fixed)
                            {
@@ -830,7 +928,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     // Write joint cross-body Hessian triplets
     if(m_num_joints > 0)
     {
-        int joint_output_start = new_triplet_offset + h_abd_abd_contact_start_id
+        int joint_output_start = scratch_offset + h_abd_abd_contact_start_id
                                  + write_offset + 10 * body_hessian_size;
         if(bcooNum > 0)
             joint_output_start += 16 * bcooNum;
@@ -860,7 +958,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     // Write revolute driving cross-body Hessian triplets
     if(m_num_revolute_driving > 0)
     {
-        int drv_output_start = new_triplet_offset + h_abd_abd_contact_start_id
+        int drv_output_start = scratch_offset + h_abd_abd_contact_start_id
                                + write_offset + 10 * body_hessian_size;
         if(bcooNum > 0)
             drv_output_start += 16 * bcooNum;
@@ -891,7 +989,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     // Write prismatic constraint cross-body Hessian triplets
     if(m_num_prismatic > 0)
     {
-        int pris_output_start = new_triplet_offset + h_abd_abd_contact_start_id
+        int pris_output_start = scratch_offset + h_abd_abd_contact_start_id
                                 + write_offset + 10 * body_hessian_size;
         if(bcooNum > 0)
             pris_output_start += 16 * bcooNum;
@@ -923,7 +1021,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     // Write prismatic driving cross-body Hessian triplets
     if(m_num_prismatic_driving > 0)
     {
-        int pris_drv_output_start = new_triplet_offset + h_abd_abd_contact_start_id
+        int pris_drv_output_start = scratch_offset + h_abd_abd_contact_start_id
                                     + write_offset + 10 * body_hessian_size;
         if(bcooNum > 0)
             pris_drv_output_start += 16 * bcooNum;
@@ -958,7 +1056,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     {
         auto fem_point_offset = sim_data.abd_fem_count_info().abd_point_num;
         auto abd_pt_offset    = sim_data.abd_fem_count_info().abd_point_offset;
-        int stitch_output_start = new_triplet_offset + h_abd_abd_contact_start_id
+        int stitch_output_start = scratch_offset + h_abd_abd_contact_start_id
                                   + write_offset + 10 * body_hessian_size;
         if(bcooNum > 0)
             stitch_output_start += 16 * bcooNum;
@@ -1042,25 +1140,25 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     global_triplets.global_collision_triplet_offset = new_triplet_offset;
     global_triplets.global_triplet_offset = global_triplets.global_collision_triplet_offset;
 
-
-    CUDA_SAFE_CALL(cudaMemcpy(
-        global_triplets.block_values() + global_triplets.fem_fem_contact_num,
-        global_triplets.block_values() + new_triplet_offset + global_triplets.fem_fem_contact_num,
-        (new_triplet_offset - global_triplets.fem_fem_contact_num) * sizeof(Eigen::Matrix3d),
-        cudaMemcpyDeviceToDevice));
-    CUDA_SAFE_CALL(cudaMemcpy(
-        global_triplets.block_col_indices() + global_triplets.fem_fem_contact_num,
-        global_triplets.block_col_indices() + new_triplet_offset
-            + global_triplets.fem_fem_contact_num,
-        (new_triplet_offset - global_triplets.fem_fem_contact_num) * sizeof(int),
-        cudaMemcpyDeviceToDevice));
-
-    CUDA_SAFE_CALL(cudaMemcpy(
-        global_triplets.block_row_indices() + global_triplets.fem_fem_contact_num,
-        global_triplets.block_row_indices() + new_triplet_offset
-            + global_triplets.fem_fem_contact_num,
-        (new_triplet_offset - global_triplets.fem_fem_contact_num) * sizeof(int),
-        cudaMemcpyDeviceToDevice));
+    const size_t copy_blocks = static_cast<size_t>(new_triplet_offset - global_triplets.fem_fem_contact_num);
+    if(copy_blocks > 0)
+    {
+        CUDA_SAFE_CALL(cudaMemcpyAsync(
+            global_triplets.block_values() + global_triplets.fem_fem_contact_num,
+            global_triplets.block_values() + scratch_offset + global_triplets.fem_fem_contact_num,
+            copy_blocks * sizeof(Eigen::Matrix3d),
+            cudaMemcpyDeviceToDevice));
+        CUDA_SAFE_CALL(cudaMemcpyAsync(
+            global_triplets.block_col_indices() + global_triplets.fem_fem_contact_num,
+            global_triplets.block_col_indices() + scratch_offset + global_triplets.fem_fem_contact_num,
+            copy_blocks * sizeof(int),
+            cudaMemcpyDeviceToDevice));
+        CUDA_SAFE_CALL(cudaMemcpyAsync(
+            global_triplets.block_row_indices() + global_triplets.fem_fem_contact_num,
+            global_triplets.block_row_indices() + scratch_offset + global_triplets.fem_fem_contact_num,
+            copy_blocks * sizeof(int),
+            cudaMemcpyDeviceToDevice));
+    }
 }
 
 // ============================================================================
@@ -1114,18 +1212,18 @@ void ABDSystem::_cal_abd_joint_gradient_and_hessian(ABDSimData& sim_data)
                    if(!parent_fixed)
                    {
                        eigen::atomic_add(affine_gradient(pid), grad_parent);
-                       bin_add12_off(g_abd_sysbin, pid * 12, grad_parent);
+                       abd_sys_add12_off(pid * 12, grad_parent);
                        // Add self-body Hessian
-                       bin_add144(g_abd_hessbin, pid, H_pp);
+                       abd_hess_add144(pid, H_pp);
                    }
 
                    // Add gradient to child body (skip if fixed)
                    if(!child_fixed)
                    {
                        eigen::atomic_add(affine_gradient(cid), grad_child);
-                       bin_add12_off(g_abd_sysbin, cid * 12, grad_child);
+                       abd_sys_add12_off(cid * 12, grad_child);
                        // Add self-body Hessian
-                       bin_add144(g_abd_hessbin, cid, H_cc);
+                       abd_hess_add144(cid, H_cc);
                    }
 
                    // Store cross-body Hessian for triplet writing
@@ -1625,15 +1723,15 @@ void ABDSystem::_cal_abd_revolute_driving_gradient_and_hessian(ABDSimData& sim_d
                    if(!p_fixed)
                    {
                        eigen::atomic_add(affine_gradient(pid), grad1);
-                       bin_add12_off(g_abd_sysbin, pid * 12, grad1);
-                       bin_add144(g_abd_hessbin, pid, H_11);
+                       abd_sys_add12_off(pid * 12, grad1);
+                       abd_hess_add144(pid, H_11);
                    }
 
                    if(!c_fixed)
                    {
                        eigen::atomic_add(affine_gradient(cid), grad2);
-                       bin_add12_off(g_abd_sysbin, cid * 12, grad2);
-                       bin_add144(g_abd_hessbin, cid, H_22);
+                       abd_sys_add12_off(cid * 12, grad2);
+                       abd_hess_add144(cid, H_22);
                    }
 
                    if(p_fixed || c_fixed)
@@ -1818,15 +1916,15 @@ void ABDSystem::_cal_abd_prismatic_gradient_and_hessian(ABDSimData& sim_data)
                    if(!p_fixed)
                    {
                        eigen::atomic_add(affine_gradient(pid), grad1);
-                       bin_add12_off(g_abd_sysbin, pid * 12, grad1);
-                       bin_add144(g_abd_hessbin, pid, H_pp);
+                       abd_sys_add12_off(pid * 12, grad1);
+                       abd_hess_add144(pid, H_pp);
                    }
 
                    if(!c_fixed)
                    {
                        eigen::atomic_add(affine_gradient(cid), grad2);
-                       bin_add12_off(g_abd_sysbin, cid * 12, grad2);
-                       bin_add144(g_abd_hessbin, cid, H_qq);
+                       abd_sys_add12_off(cid * 12, grad2);
+                       abd_hess_add144(cid, H_qq);
                    }
 
                    if(p_fixed || c_fixed)
@@ -2092,15 +2190,15 @@ void ABDSystem::_cal_abd_prismatic_driving_gradient_and_hessian(ABDSimData& sim_
                    if(!p_fixed)
                    {
                        eigen::atomic_add(affine_gradient(pid), grad1);
-                       bin_add12_off(g_abd_sysbin, pid * 12, grad1);
-                       bin_add144(g_abd_hessbin, pid, H_pp);
+                       abd_sys_add12_off(pid * 12, grad1);
+                       abd_hess_add144(pid, H_pp);
                    }
 
                    if(!c_fixed)
                    {
                        eigen::atomic_add(affine_gradient(cid), grad2);
-                       bin_add12_off(g_abd_sysbin, cid * 12, grad2);
-                       bin_add144(g_abd_hessbin, cid, H_qq);
+                       abd_sys_add12_off(cid * 12, grad2);
+                       abd_hess_add144(cid, H_qq);
                    }
 
                    if(p_fixed || c_fixed)
@@ -2110,6 +2208,80 @@ void ABDSystem::_cal_abd_prismatic_driving_gradient_and_hessian(ABDSimData& sim_
                });
 }
 
+
+__global__ __launch_bounds__(128) void _invert_abd_12x12_warp_k(Matrix12x12* precond, int count)
+{
+    constexpr int WARPS_PER_BLOCK = 4;
+    __shared__ double sAug[WARPS_PER_BLOCK][12][25];
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int body    = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if(body >= count)
+        return;
+
+    double* P = reinterpret_cast<double*>(&precond[body]);
+    for(int idx = lane; idx < 144; idx += 32)
+    {
+        const int c = idx / 12;
+        const int r = idx % 12;
+        sAug[warp_id][r][c]      = P[idx];
+        sAug[warp_id][r][12 + c] = (r == c) ? 1.0 : 0.0;
+    }
+    __syncwarp();
+
+    for(int k = 0; k < 12; ++k)
+    {
+        double my_abs = (lane >= k && lane < 12) ? fabs(sAug[warp_id][lane][k]) : -1.0;
+        int    my_row = lane;
+#pragma unroll
+        for(int off = 16; off > 0; off >>= 1)
+        {
+            double o_abs = __shfl_xor_sync(0xffffffffu, my_abs, off);
+            int    o_row = __shfl_xor_sync(0xffffffffu, my_row, off);
+            if(o_abs > my_abs || (o_abs == my_abs && o_row < my_row))
+            {
+                my_abs = o_abs;
+                my_row = o_row;
+            }
+        }
+        const int piv = my_row;
+        if(piv != k)
+        {
+            if(lane < 24)
+            {
+                double tmp               = sAug[warp_id][k][lane];
+                sAug[warp_id][k][lane]   = sAug[warp_id][piv][lane];
+                sAug[warp_id][piv][lane] = tmp;
+            }
+            __syncwarp();
+        }
+
+        const double piv_val = sAug[warp_id][k][k];
+        const double inv_piv = (fabs(piv_val) > 1e-300) ? (1.0 / piv_val) : 0.0;
+        if(lane < 24)
+            sAug[warp_id][k][lane] *= inv_piv;
+        __syncwarp();
+
+        const int ncols = 23 - k;
+        const int total = 11 * ncols;
+        for(int t = lane; t < total; t += 32)
+        {
+            const int rr = t / ncols;
+            const int r  = (rr < k) ? rr : (rr + 1);
+            const int c  = (k + 1) + (t % ncols);
+            sAug[warp_id][r][c] -= sAug[warp_id][r][k] * sAug[warp_id][k][c];
+        }
+        __syncwarp();
+    }
+
+    for(int idx = lane; idx < 144; idx += 32)
+    {
+        const int c = idx / 12;
+        const int r = idx % 12;
+        P[idx] = sAug[warp_id][r][12 + c];
+    }
+}
 
 void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
 {
@@ -2225,14 +2397,23 @@ void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
             CUDA_SAFE_CALL(cudaMemcpy(g_audit_abd_M.data(), Mtmp.data(),
                                       (size_t)count * 144 * sizeof(double), cudaMemcpyDeviceToHost));
         }
-        ParallelFor(abd_small_block())
-            .kernel_name(__FUNCTION__)
-            .apply(count,
-                   [P = abd_system_diag_preconditioner.viewer().name("P")] __device__(int i) mutable
-                   {
-                       auto H = P(i);
-                       P(i)   = inverse(H);
-                   });
+        static const bool s_inv_serial = (std::getenv("STIFF_ABD_INV_SERIAL") != nullptr);
+        if(s_inv_serial)
+        {
+            ParallelFor(abd_small_block())
+                .kernel_name(__FUNCTION__)
+                .apply(count,
+                       [P = abd_system_diag_preconditioner.viewer().name("P")] __device__(int i) mutable
+                       {
+                           auto H = P(i);
+                           P(i)   = inverse(H);
+                       });
+        }
+        else if(count > 0)
+        {
+            const int grid = (count + 3) / 4;
+            _invert_abd_12x12_warp_k<<<grid, 128>>>(abd_system_diag_preconditioner.data(), count);
+        }
     }
 }
 
@@ -2308,12 +2489,12 @@ void ABDSystem::_cal_abd_stitch_gradient_and_hessian(ABDSimData& sim_data)
                    // ABD gradient: -k * J^T * d
                    Vector12 G = -(k) * (J.T() * d);
                    eigen::atomic_add(abd_gradient(body_id), G);
-                   bin_add12_off(g_abd_sysbin, body_id * 12, G);
+                   abd_sys_add12_off(body_id * 12, G);
 
                    // ABD Hessian: k * J^T * J (12x12)
                    Matrix3x3 kI = k * Matrix3x3::Identity();
                    Matrix12x12 H = gipc::ABDJacobi::JT_H_J(J.T(), kI, J);
-                   bin_add144(g_abd_hessbin, body_id, H);
+                   abd_hess_add144(body_id, H);
                });
 }
 

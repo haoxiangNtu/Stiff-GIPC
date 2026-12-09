@@ -2404,6 +2404,151 @@ __host__ __device__ void pFpx_pt2(const double3&           x0,
     pFpx_pt2(d_hatSqrt, x0.x, x0.y, x0.z, x1.x, x1.y, x1.z, x2.x, x2.y, x2.z, x3.x, x3.y, x3.z, pFpx.m);
 }
 
+__host__ __device__ __forceinline__ void pFpx_ee2_col8(
+    const double3& x0, const double3& x1, const double3& x2, const double3& x3, double d, double out[12])
+{
+    double t12 = -x1.x + x0.x;
+    double t13 = -x1.y + x0.y;
+    double t14 = -x1.z + x0.z;
+    double t15 = -x2.x + x0.x;
+    double t16 = -x2.y + x0.y;
+    double t17 = -x2.z + x0.z;
+    double t18 = -x3.x + x2.x;
+    double t19 = -x3.y + x2.y;
+    double t20 = -x3.z + x2.z;
+    double t33 = t15 * t19;
+    double t34 = t16 * t18;
+    double t35 = t15 * t20;
+    double t36 = t17 * t18;
+    double t37 = t16 * t20;
+    double t38 = t17 * t19;
+    double t45 = t12 * t19 + -(t13 * t18);
+    double t46 = t12 * t20 + -(t14 * t18);
+    double t47 = t13 * t20 + -(t14 * t19);
+    double t76 = 1.0 / ((t45 * t45 + t46 * t46) + t47 * t47);
+    double t78 = (t17 * t45 + t15 * t47) + -(t16 * t46);
+    double t77 = t76 * t76;
+    double t79 = t78 * t78;
+    double t82 = (t13 * t45 * 2.0 + t14 * t46 * 2.0) * t77 * t79;
+    double t83 = (t12 * t46 * 2.0 + t13 * t47 * 2.0) * t77 * t79;
+    double t84 = (t19 * t45 * 2.0 + t20 * t46 * 2.0) * t77 * t79;
+    t19        = (t18 * t46 * 2.0 + t19 * t47 * 2.0) * t77 * t79;
+    double t86 = (t12 * t45 * 2.0 + -(t14 * t47 * 2.0)) * t77 * t79;
+    t20        = (t18 * t45 * 2.0 + -(t20 * t47 * 2.0)) * t77 * t79;
+    t78 *= t76;
+    t77    = 1.0 / d * (1.0 / sqrt(t76 * t79));
+    out[0] = t77 * (t84 - t78 * ((-t37 + t38) + t47) * 2.0) * -0.5;
+    out[1] = t77 * (t20 - t78 * ((-t35 + t36) + t46) * 2.0) / 2.0;
+    out[2] = t77 * (t19 + t78 * ((-t33 + t34) + t45) * 2.0) / 2.0;
+    out[3] = t77 * (t84 + t78 * (t37 - t38) * 2.0) / 2.0;
+    out[4] = t77 * (t20 + t78 * (t35 - t36) * 2.0) * -0.5;
+    out[5] = t77 * (t19 - t78 * (t33 - t34) * 2.0) * -0.5;
+    t18    = t13 * t17 + -(t14 * t16);
+    out[6] = t77 * (t82 - t78 * (t18 + t47) * 2.0) / 2.0;
+    t20    = t12 * t17 + -(t14 * t15);
+    out[7] = t77 * (t86 - t78 * (t20 + t46) * 2.0) * -0.5;
+    t19    = t12 * t16 + -(t13 * t15);
+    out[8] = t77 * (t83 + t78 * (t19 + t45) * 2.0) * -0.5;
+    out[9]  = t77 * (t82 - t78 * t18 * 2.0) * -0.5;
+    out[10] = t77 * (t86 - t78 * t20 * 2.0) / 2.0;
+    out[11] = t77 * (t83 + t78 * t19 * 2.0) / 2.0;
+}
+
+__host__ __device__ __forceinline__ void pFpx_pt2_col8(
+    const double3& x0, const double3& x1, const double3& x2, const double3& x3, double d, double out[12])
+{
+    double t2  = 1.0 / d;
+    double t12 = -x1.x + x0.x;
+    double t13 = -x1.y + x0.y;
+    double t14 = -x1.z + x0.z;
+    double t15 = -x2.x + x1.x;
+    double t16 = -x2.y + x1.y;
+    double t17 = -x2.z + x1.z;
+    double t18 = -x3.x + x1.x;
+    double t19 = -x3.y + x1.y;
+    double t20 = -x3.z + x1.z;
+    double t21 = -x3.x + x2.x;
+    double t22 = -x3.y + x2.y;
+    double t23 = -x3.z + x2.z;
+    double t33 = t15 * t19 + -(t16 * t18);
+    double t34 = t15 * t20 + -(t17 * t18);
+    double t35 = t16 * t20 + -(t17 * t19);
+    double t44 = 1.0 / ((t33 * t33 + t34 * t34) + t35 * t35);
+    double t46 = (t14 * t33 + t12 * t35) + -(t13 * t34);
+    double t47 = t46 * t46;
+    double t49 = 1.0 / sqrt(t44 * t47);
+    out[0]     = t2 * t35 * t44 * t46 * t49;
+    out[1]     = -t2 * t34 * t44 * t46 * t49;
+    out[2]     = t2 * t33 * t44 * t46 * t49;
+    double b_d = t44 * t44 * t47;
+    t44 *= t46;
+    t47    = t2 * t49;
+    out[3] = t47 * (b_d * (t22 * t33 * 2.0 + t23 * t34 * 2.0) + t44 * ((t35 + t13 * t23) - t14 * t22) * 2.0) * -0.5;
+    out[4] = t47 * (b_d * (t21 * t33 * 2.0 - t23 * t35 * 2.0) + t44 * ((t34 + t12 * t23) - t14 * t21) * 2.0) / 2.0;
+    out[5] = t47 * (b_d * (t21 * t34 * 2.0 + t22 * t35 * 2.0) - t44 * ((t33 + t12 * t22) - t13 * t21) * 2.0) / 2.0;
+    out[6] = t47 * (t44 * (t13 * t20 - t14 * t19) * 2.0 + b_d * (t19 * t33 * 2.0 + t20 * t34 * 2.0)) / 2.0;
+    out[7] = t47 * (t44 * (t12 * t20 - t14 * t18) * 2.0 + b_d * (t18 * t33 * 2.0 - t20 * t35 * 2.0)) * -0.5;
+    out[8] = t47 * (t44 * (t12 * t19 - t13 * t18) * 2.0 - b_d * (t18 * t34 * 2.0 + t19 * t35 * 2.0)) / 2.0;
+    out[9]  = t47 * (t44 * (t13 * t17 - t14 * t16) * 2.0 + b_d * (t16 * t33 * 2.0 + t17 * t34 * 2.0)) * -0.5;
+    out[10] = t47 * (t44 * (t12 * t17 - t14 * t15) * 2.0 + b_d * (t15 * t33 * 2.0 - t17 * t35 * 2.0)) / 2.0;
+    out[11] = t47 * (t44 * (t12 * t16 - t13 * t15) * 2.0 - b_d * (t15 * t34 * 2.0 + t16 * t35 * 2.0)) * -0.5;
+}
+
+__host__ __device__ __forceinline__ void pFpx_pe2_col3(
+    const double3& x0, const double3& x1, const double3& x2, double d, double out[9])
+{
+    double t8  = 1.0 / d;
+    double t18 = -x1.x + x0.x;
+    double t19 = -x1.y + x0.y;
+    double t20 = -x1.z + x0.z;
+    double t21 = -x2.x + x0.x;
+    double t22 = -x2.y + x0.y;
+    double t23 = -x2.z + x0.z;
+    double t24 = -x2.x + x1.x;
+    double t25 = -x2.y + x1.y;
+    double t26 = -x2.z + x1.z;
+    double t43 = 1.0 / ((t24 * t24 + t25 * t25) + t26 * t26);
+    double t45 = t18 * t22 + -(t19 * t21);
+    double t46 = t18 * t23 + -(t20 * t21);
+    double t47 = t19 * t23 + -(t20 * t22);
+    double t44 = t43 * t43;
+    double t51 = (t45 * t45 + t46 * t46) + t47 * t47;
+    double t54 = (x1.x * 2.0 + -(x2.x * 2.0)) * t44 * t51;
+    double t55 = (x1.y * 2.0 + -(x2.y * 2.0)) * t44 * t51;
+    double t56 = (x1.z * 2.0 + -(x2.z * 2.0)) * t44 * t51;
+    t44        = 1.0 / sqrt(t43 * t51);
+    t51        = t8 * t43 * t44;
+    out[0]     = t51 * (t25 * t45 * 2.0 + t26 * t46 * 2.0) / 2.0;
+    out[1]     = t51 * (t24 * t45 * 2.0 - t26 * t47 * 2.0) * -0.5;
+    out[2]     = t51 * (t24 * t46 * 2.0 + t25 * t47 * 2.0) * -0.5;
+    t51        = t8 * t44;
+    out[3]     = t51 * (t54 + t43 * (t22 * t45 * 2.0 + t23 * t46 * 2.0)) * -0.5;
+    out[4]     = t51 * (t55 - t43 * (t21 * t45 * 2.0 - t23 * t47 * 2.0)) * -0.5;
+    out[5]     = t51 * (t56 - t43 * (t21 * t46 * 2.0 + t22 * t47 * 2.0)) * -0.5;
+    out[6]     = t51 * (t54 + t43 * (t19 * t45 * 2.0 + t20 * t46 * 2.0)) / 2.0;
+    out[7]     = t51 * (t55 - t43 * (t18 * t45 * 2.0 - t20 * t47 * 2.0)) / 2.0;
+    out[8]     = t51 * (t56 - t43 * (t18 * t46 * 2.0 + t19 * t47 * 2.0)) / 2.0;
+}
+
+__host__ __device__ __forceinline__ void pFpx_pp2_vec6(
+    const double3& x0, const double3& x1, double d, double out[6])
+{
+    double t8  = 1.0 / d;
+    double t25 = -x1.x + x0.x;
+    double t26 = -x1.y + x0.y;
+    double t27 = -x1.z + x0.z;
+    t25        = 1.0 / sqrt((t25 * t25 + t26 * t26) + t27 * t27);
+    t26        = t8 * (x0.x * 2.0 + -(x1.x * 2.0)) * t25 / 2.0;
+    t27        = t8 * (x0.y * 2.0 + -(x1.y * 2.0)) * t25 / 2.0;
+    t25        = t8 * (x0.z * 2.0 + -(x1.z * 2.0)) * t25 / 2.0;
+    out[0]     = t26;
+    out[1]     = t27;
+    out[2]     = t25;
+    out[3]     = -t26;
+    out[4]     = -t27;
+    out[5]     = -t25;
+}
+
 __host__ __device__ void pDmpx_ee_flip(double d,
                                        double x11,
                                        double x12,

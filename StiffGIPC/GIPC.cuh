@@ -544,8 +544,8 @@ class GIPC
     int       _ec_scratch_cap  = 0;
     // [4.3] binned-gradient helpers: zero before / combine after any barrier/friction
     // gradient kernel (they scatter to the binned accumulator, not their _gradient arg).
-    void zeroBinnedGrad();
-    void combineBinnedGrad(double3* out);
+    void zeroBinnedGrad(cudaStream_t stream = 0);
+    void combineBinnedGrad(double3* out, cudaStream_t stream = 0);
     void calFrictionHessian(device_TetraData& TetMesh);
     void calFrictionGradient(double3* _gradient, device_TetraData& TetMesh);
 
@@ -558,7 +558,9 @@ class GIPC
     void  computeGroundGradient(double3* _gradient, double mKap,
                                 bool use_group_kappa = true);
     void computeSoftConstraintGradientAndHessian(double3* _gradient,
-                                                 int global_hessian_fem_offset);
+                                                 int global_hessian_fem_offset,
+                                                 int triplet_offset_override = -1,
+                                                 cudaStream_t stream = 0);
 
     void getTotalForce(double3* _gradient, double3* _gradient2);
 

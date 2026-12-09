@@ -326,14 +326,23 @@ class ABDSystem
     /// <param name="vertex_barrier_gradient"></param>
     void setup_abd_system_gradient_hessian(ABDSimData& sim_data,
                                            GIPCTripletMatrix& global_triplets,
-                                           muda::CBufferView<double3> vertex_barrier_gradient);
+                                           muda::CBufferView<double3> vertex_barrier_gradient,
+                                           int fem_reserved_triplets = 0,
+                                           bool preconverted_abd_contacts = false);
     void setup_abd_system_gradient_hessian(ABDSimData& sim_data,
                                            GIPCTripletMatrix& global_triplets,
-                                           muda::CBufferView<Vector3> vertex_barrier_gradient);
+                                           muda::CBufferView<Vector3> vertex_barrier_gradient,
+                                           int fem_reserved_triplets = 0,
+                                           bool preconverted_abd_contacts = false);
     void setup_abd_system_gradient_hessian(ABDSimData& sim_data,
                                            int*        fbtype,
                                            muda::CBufferView<double3> vertex_barrier_gradient,
-                                           GIPCTripletMatrix& global_triplets);
+                                           GIPCTripletMatrix& global_triplets,
+                                           int fem_reserved_triplets = 0,
+                                           bool preconverted_abd_contacts = false);
+    int preconvert_abd_contacts_and_reserve(ABDSimData& sim_data,
+                                            GIPCTripletMatrix& global_triplets,
+                                            int fem_reserved_triplets);
 
     void setup_abd_non_contact_gradient(ABDSimData& sim_data);
     void add_abd_contact_gradient(ABDSimData& sim_data,
@@ -354,7 +363,9 @@ class ABDSystem
     void _cal_abd_system_barrier_gradient(ABDSimData& sim_data,
                                           muda::CBufferView<Vector3> vertex_barrier_gradient);
     void _setup_abd_system_hessian(ABDSimData& sim_data,
-                                   GIPCTripletMatrix& global_triplets);
+                                   GIPCTripletMatrix& global_triplets,
+                                   int fem_reserved_triplets = 0,
+                                   bool preconverted_abd_contacts = false);
     void _cal_abd_system_preconditioner(ABDSimData& sim_data);
 
     /********************************************************************************/

@@ -189,8 +189,220 @@ __device__ inline void write_zero_triplet12(Eigen::Matrix3d* triplet_value,
                                             const uint4&     gidx,
                                             int              offset)
 {
-    double Z[12][12] = {};
-    write_triplet<12, 12>(triplet_value, row_ids, col_ids, &(gidx.x), Z, offset);
+    const unsigned int* index = &(gidx.x);
+    for(int ii = 0; ii < 4; ii++)
+    {
+#ifdef SymGH
+        int start = ii;
+#else
+        int start = 0;
+#endif
+        for(int jj = start; jj < 4; jj++)
+        {
+#ifdef SymGH
+            int kk = ii * 4 + jj - ii * (ii + 1) / 2;
+#else
+            int kk = ii * 4 + jj;
+#endif
+            int row = index[ii];
+            int col = index[jj];
+#ifdef SymGH
+            if(row > col) { int t = row; row = col; col = t; }
+#endif
+            row_ids[offset + kk] = row;
+            col_ids[offset + kk] = col;
+            triplet_value[offset + kk].setZero();
+        }
+    }
+}
+
+template <int DIM>
+__device__ __forceinline__ void write_rank1_triplet(Eigen::Matrix3d*    triplet_value,
+                                                    int*                row_ids,
+                                                    int*                col_ids,
+                                                    const unsigned int* index,
+                                                    const double*       c,
+                                                    double              lambda0,
+                                                    int                 offset)
+{
+    constexpr int NB = DIM / 3;
+    for(int ii = 0; ii < NB; ii++)
+    {
+#ifdef SymGH
+        int start = ii;
+#else
+        int start = 0;
+#endif
+        for(int jj = start; jj < NB; jj++)
+        {
+#ifdef SymGH
+            int kk = ii * NB + jj - ii * (ii + 1) / 2;
+#else
+            int kk = ii * NB + jj;
+#endif
+            int row = index[ii];
+            int col = index[jj];
+            Eigen::Matrix3d B;
+#ifdef SymGH
+            if(row > col)
+            {
+                row_ids[offset + kk] = col;
+                col_ids[offset + kk] = row;
+#pragma unroll
+                for(int iii = 0; iii < 3; iii++)
+                {
+                    const double ti = c[jj * 3 + iii] * lambda0;
+#pragma unroll
+                    for(int jjj = 0; jjj < 3; jjj++)
+                        B(iii, jjj) = c[ii * 3 + jjj] * ti;
+                }
+            }
+            else
+#endif
+            {
+                row_ids[offset + kk] = row;
+                col_ids[offset + kk] = col;
+#pragma unroll
+                for(int iii = 0; iii < 3; iii++)
+                {
+                    const double ti = c[ii * 3 + iii] * lambda0;
+#pragma unroll
+                    for(int jjj = 0; jjj < 3; jjj++)
+                        B(iii, jjj) = c[jj * 3 + jjj] * ti;
+                }
+            }
+            triplet_value[offset + kk] = B;
+        }
+    }
+}
+
+template <int DIM>
+__device__ __forceinline__ void write_rank2_triplet(Eigen::Matrix3d*    triplet_value,
+                                                    int*                row_ids,
+                                                    int*                col_ids,
+                                                    const unsigned int* index,
+                                                    const double        TM2[DIM][2],
+                                                    const double        T[DIM][2],
+                                                    double              scale,
+                                                    int                 offset)
+{
+    constexpr int NB = DIM / 3;
+    for(int ii = 0; ii < NB; ii++)
+    {
+#ifdef SymGH
+        int start = ii;
+#else
+        int start = 0;
+#endif
+        for(int jj = start; jj < NB; jj++)
+        {
+#ifdef SymGH
+            int kk = ii * NB + jj - ii * (ii + 1) / 2;
+#else
+            int kk = ii * NB + jj;
+#endif
+            int row = index[ii];
+            int col = index[jj];
+            Eigen::Matrix3d B;
+#ifdef SymGH
+            if(row > col)
+            {
+                row_ids[offset + kk] = col;
+                col_ids[offset + kk] = row;
+#pragma unroll
+                for(int iii = 0; iii < 3; iii++)
+                {
+                    const int r = jj * 3 + iii;
+#pragma unroll
+                    for(int jjj = 0; jjj < 3; jjj++)
+                    {
+                        const int cc = ii * 3 + jjj;
+                        B(iii, jjj) = (TM2[r][0] * T[cc][0] + TM2[r][1] * T[cc][1]) * scale;
+                    }
+                }
+            }
+            else
+#endif
+            {
+                row_ids[offset + kk] = row;
+                col_ids[offset + kk] = col;
+#pragma unroll
+                for(int iii = 0; iii < 3; iii++)
+                {
+                    const int r = ii * 3 + iii;
+#pragma unroll
+                    for(int jjj = 0; jjj < 3; jjj++)
+                    {
+                        const int cc = jj * 3 + jjj;
+                        B(iii, jjj) = (TM2[r][0] * T[cc][0] + TM2[r][1] * T[cc][1]) * scale;
+                    }
+                }
+            }
+            triplet_value[offset + kk] = B;
+        }
+    }
+}
+
+__device__ inline void write_proj9_triplet12(Eigen::Matrix3d*            triplet_value,
+                                             int*                        row_ids,
+                                             int*                        col_ids,
+                                             const unsigned int*         index,
+                                             const __GEIGEN__::Matrix12x9d& A,
+                                             const __GEIGEN__::Matrix9x9d&  S,
+                                             int                         offset)
+{
+    for(int ii = 0; ii < 4; ii++)
+    {
+#ifdef SymGH
+        int start = ii;
+#else
+        int start = 0;
+#endif
+        for(int jj = start; jj < 4; jj++)
+        {
+#ifdef SymGH
+            int kk = ii * 4 + jj - ii * (ii + 1) / 2;
+#else
+            int kk = ii * 4 + jj;
+#endif
+            int row = index[ii];
+            int col = index[jj];
+            int bi  = ii;
+            int bj  = jj;
+#ifdef SymGH
+            if(row > col)
+            {
+                int t = row; row = col; col = t;
+                bi = jj;
+                bj = ii;
+            }
+#endif
+            row_ids[offset + kk] = row;
+            col_ids[offset + kk] = col;
+            Eigen::Matrix3d B;
+            for(int iii = 0; iii < 3; iii++)
+            {
+                const int r = bi * 3 + iii;
+                double tempM[9];
+                for(int m = 0; m < 9; m++)
+                {
+                    double acc = 0.0;
+                    for(int k = 0; k < 9; k++)
+                        acc += A.m[r][k] * S.m[m][k];
+                    tempM[m] = acc;
+                }
+                for(int jjj = 0; jjj < 3; jjj++)
+                {
+                    const int c = bj * 3 + jjj;
+                    double acc = 0.0;
+                    for(int k = 0; k < 9; k++)
+                        acc += A.m[c][k] * tempM[k];
+                    B(iii, jjj) = acc;
+                }
+            }
+            triplet_value[offset + kk] = B;
+        }
+    }
 }
 
 
@@ -1627,18 +1839,12 @@ __global__ void _calFrictionHessian(const double3*          _vertexes,
 
         __GEIGEN__::Matrix12x2d TM2 = __GEIGEN__::__M12x2_M2x2_Multiply(T, projH);
 
-        __GEIGEN__::Matrix12x12d HessianBlock =
-            __GEIGEN__::__s_M12x12_Multiply(__M12x2_M12x2T_Multiply(TM2, T),
-                                            mu * lastH[idx]);
         int Hidx   = atomicAdd(_cpNum + 4, 1);
         int offset = global_offset + Hidx * M12_Off;
-        //Hidx += cd_offset4;
-        //H12x12[Hidx]  = HessianBlock;
         uint4 global_index = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-        //D4Index[Hidx] = global_index;
 
-        write_triplet<12, 12>(
-            triplet_values, row_ids, col_ids, &(global_index.x), HessianBlock.m, offset);
+        write_rank2_triplet<12>(
+            triplet_values, row_ids, col_ids, &(global_index.x), TM2.m, T.m, mu * lastH[idx], offset);
     }
     else
     {
@@ -1706,25 +1912,19 @@ __global__ void _calFrictionHessian(const double3*          _vertexes,
 
             __GEIGEN__::Matrix6x2d TM2 = __GEIGEN__::__M6x2_M2x2_Multiply(T, projH);
 
-            __GEIGEN__::Matrix6x6d HessianBlock =
-                __GEIGEN__::__s_M6x6_Multiply(__M6x2_M6x2T_Multiply(TM2, T),
-                                              mu * lastH[idx]);
-
             int Hidx   = atomicAdd(_cpNum + 2, 1);
             int offset = global_offset + f_offset4 * M12_Off
                          + f_offset3 * M9_Off + Hidx * M6_Off;
-            //Hidx += cd_offset2;
-            //H6x6[Hidx]    = HessianBlock;
             uint2 global_index = make_uint2(MMCVIDI.x, MMCVIDI.y);
-            //D2Index[Hidx]      = global_index;
 
-
-            write_triplet<6, 6>(triplet_values,
-                                row_ids,
-                                col_ids,
-                                &(global_index.x),
-                                HessianBlock.m,
-                                offset);
+            write_rank2_triplet<6>(triplet_values,
+                                   row_ids,
+                                   col_ids,
+                                   &(global_index.x),
+                                   TM2.m,
+                                   T.m,
+                                   mu * lastH[idx],
+                                   offset);
         }
         else if(MMCVIDI.w < 0)
         {
@@ -1791,23 +1991,18 @@ __global__ void _calFrictionHessian(const double3*          _vertexes,
 
             __GEIGEN__::Matrix9x2d TM2 = __GEIGEN__::__M9x2_M2x2_Multiply(T, projH);
 
-            __GEIGEN__::Matrix9x9d HessianBlock =
-                __GEIGEN__::__s_M9x9_Multiply(__M9x2_M9x2T_Multiply(TM2, T),
-                                              mu * lastH[idx]);
             int Hidx   = atomicAdd(_cpNum + 3, 1);
             int offset = global_offset + f_offset4 * M12_Off + Hidx * M9_Off;
-            //Hidx += cd_offset3;
-            //H9x9[Hidx]    = HessianBlock;
             uint3 global_index = make_uint3(v0I, MMCVIDI.y, MMCVIDI.z);
-            //D3Index[Hidx]      = global_index;
 
-
-            write_triplet<9, 9>(triplet_values,
-                                row_ids,
-                                col_ids,
-                                &(global_index.x),
-                                HessianBlock.m,
-                                offset);
+            write_rank2_triplet<9>(triplet_values,
+                                   row_ids,
+                                   col_ids,
+                                   &(global_index.x),
+                                   TM2.m,
+                                   T.m,
+                                   mu * lastH[idx],
+                                   offset);
         }
         else
         {
@@ -1877,23 +2072,18 @@ __global__ void _calFrictionHessian(const double3*          _vertexes,
 
             __GEIGEN__::Matrix12x2d TM2 = __GEIGEN__::__M12x2_M2x2_Multiply(T, projH);
 
-            __GEIGEN__::Matrix12x12d HessianBlock =
-                __GEIGEN__::__s_M12x12_Multiply(__M12x2_M12x2T_Multiply(TM2, T),
-                                                mu * lastH[idx]);
             int Hidx   = atomicAdd(_cpNum + 4, 1);
             int offset = global_offset + Hidx * M12_Off;
-            //Hidx += cd_offset4;
-            //H12x12[Hidx]  = HessianBlock;
             uint4 global_index = make_uint4(v0I, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-            //D4Index[Hidx] = global_index;
 
-
-            write_triplet<12, 12>(triplet_values,
-                                  row_ids,
-                                  col_ids,
-                                  &(global_index.x),
-                                  HessianBlock.m,
-                                  offset);
+            write_rank2_triplet<12>(triplet_values,
+                                    row_ids,
+                                    col_ids,
+                                    &(global_index.x),
+                                    TM2.m,
+                                    T.m,
+                                    mu * lastH[idx],
+                                    offset);
         }
     }
 }
@@ -3229,8 +3419,10 @@ __device__ int g_ground_hess_legacy = 0;
 // foldshirt strict by f0k2; default 1 restores 17-digit reproducibility). The latch only RELAXES
 // to 0 for merged/isolated.
 __device__ int g_det_reduce = 1;
+__device__ double* g_gbin_direct = nullptr;
 static void set_det_reduce(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_det_reduce, &v, sizeof(int))); }
 static void set_binned_on(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_binned_on, &v, sizeof(int))); }
+static void set_gbin_direct(double* p){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_gbin_direct, &p, sizeof(double*))); }
 // [xenv crack] target verts for the reliable (low-volume) deposit trace — set via env.
 __device__ int g_bar_trace = 0;
 __device__ int g_tgt0 = -1;
@@ -3243,13 +3435,19 @@ __device__ inline void _gfxAdd(int v, int comp, double val)
 {
     if(g_bar_trace && (v == g_tgt0 || v == g_tgt1))
         printf("DEP %d %d %.17e\n", v, comp, val);
-    double x    = val;
-    size_t base = ((size_t)v * 3 + comp) * BINNED_K;
     if(!g_binned_on)
     {
-        atomicAdd(&g_gbin[base], val);   // fast path: raw plain-atomic into bin 0 (correct, non-det order)
+        if(g_gbin_direct)
+        {
+            atomicAdd(&g_gbin_direct[(size_t)v * 3 + comp], val);
+            return;
+        }
+        size_t base0 = ((size_t)v * 3 + comp) * BINNED_K;
+        atomicAdd(&g_gbin[base0], val);  // fast path: raw plain-atomic into bin 0 (correct, non-det order)
         return;
     }
+    double x    = val;
+    size_t base = ((size_t)v * 3 + comp) * BINNED_K;
 #pragma unroll
     for(int k = 0; k < BINNED_K; ++k)
     {
@@ -3262,6 +3460,7 @@ __device__ inline void _gfxAdd(int v, int comp, double val)
 }
 // [4.3] base-pointer binned deposit (for the ABD FEM-pin coupling into g_abd_sysbin).
 extern __device__ double* g_abd_sysbin;
+extern __device__ double* g_abd_sys_direct;
 __device__ inline void _binDepBase(double* bins, double val)
 {
     double x = val;
@@ -3276,13 +3475,6 @@ __global__ void _gfxToGrad(double3* _grad, const double* gbin, int n)
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if(i >= n) return;
     double gx = 0, gy = 0, gz = 0;
-    // [fast-grad root fix] NO bin-0-only fast read: depositors are MIXED — _gfxAdd
-    // goes raw into bin 0 in fast mode, but header binned_deposit users (femEnergy
-    // elastic gradient: initKappa / getTotalForce / semi paths) ALWAYS 4-bin split.
-    // Reading only bin 0 dropped their bins 1..K-1 (bin 0 alone is the value
-    // rounded to ulp(2^60·1.5)=256!) -> garbage κ suggestion at contact onset ->
-    // line-search death spiral on bbox-dHat scenes (case_26 family). Summing all
-    // K bins is correct for BOTH deposit forms (fast leaves bins 1..K-1 = 0).
 #pragma unroll
     for(int k = BINNED_K - 1; k >= 0; --k)   // finest bin first, fixed order
     {
@@ -3294,19 +3486,373 @@ __global__ void _gfxToGrad(double3* _grad, const double* gbin, int n)
     _grad[i].y += gy;
     _grad[i].z += gz;
 }
-// [4.3] zero / combine the binned accumulator. ANY path that calls a barrier/friction
-// gradient kernel must zero before and combine after (the kernels scatter to g_grad_binned,
-// not to their _gradient arg). Used by computeGradientAndHessian, the kappa path, and the
-// contact-force getters (get_*_contact_force_*).
-void GIPC::zeroBinnedGrad()
+void GIPC::zeroBinnedGrad(cudaStream_t stream)
 {
-    CUDA_SAFE_CALL(cudaMemset(g_grad_binned, 0,
-                              3 * (size_t)vertexNum * BINNED_K * sizeof(double)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(g_grad_binned, 0,
+                                   3 * (size_t)vertexNum * BINNED_K * sizeof(double), stream));
 }
-void GIPC::combineBinnedGrad(double3* out)
+void GIPC::combineBinnedGrad(double3* out, cudaStream_t stream)
 {
     int bs = 256, gs = (vertexNum + bs - 1) / bs;
-    _gfxToGrad<<<gs, bs>>>(out, g_grad_binned, vertexNum);
+    _gfxToGrad<<<gs, bs, 0, stream>>>(out, g_grad_binned, vertexNum);
+}
+
+__device__ __forceinline__ double _barrier_pk1_scale(double I5, double Kappa, double dHat)
+{
+#if (RANK == 1)
+    return 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5;
+#elif (RANK == 2)
+    return 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5;
+#elif (RANK == 3)
+    return -2 * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + 2 * I5 * log(I5) - 3)) / I5;
+#elif (RANK == 4)
+    return (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2)) / I5;
+#elif (RANK == 5)
+    return -2 * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5)) / I5;
+#elif (RANK == 6)
+    return (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3)) / I5;
+#endif
+}
+
+__device__ __forceinline__ double _barrier_pp_pk1(double fnn, double I5, double Kappa, double dHat)
+{
+#if (RANK == 1)
+    return fnn * 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5;
+#elif (RANK == 2)
+    return fnn * 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5;
+#elif (RANK == 3)
+    return fnn * -2 * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + 2 * I5 * log(I5) - 3)) / I5;
+#elif (RANK == 4)
+    return fnn * (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2)) / I5;
+#elif (RANK == 5)
+    return fnn * -2 * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5)) / I5;
+#elif (RANK == 6)
+    return fnn * (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3)) / I5;
+#endif
+}
+
+__device__ __forceinline__ double _barrier_lambda0(
+    double I5, double dis, double gassThreshold, double Kappa, double dHat)
+{
+#if (RANK == 1)
+    double lambda0 =
+        Kappa * (2 * dHat * dHat * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5 - 6 * I5 * I5 * log(I5) + 1)) / I5;
+    if(dis * dis < gassThreshold * dHat)
+    {
+        lambda0 = Kappa
+                  * (2 * dHat * dHat
+                     * (6 * gassThreshold + 2 * gassThreshold * log(gassThreshold)
+                        - 7 * gassThreshold * gassThreshold
+                        - 6 * gassThreshold * gassThreshold * log(gassThreshold) + 1))
+                  / gassThreshold;
+    }
+    return lambda0;
+#elif (RANK == 2)
+    double lambda0 =
+        -(4 * Kappa * dHat * dHat
+          * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5) + 6 * I5 * log(I5)
+             - 2 * I5 * I5 + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
+        / I5;
+    if(dis * dis < gassThreshold * dHat)
+    {
+        lambda0 =
+            -(4 * Kappa * dHat * dHat
+              * (4 * gassThreshold + log(gassThreshold)
+                 - 3 * gassThreshold * gassThreshold * log(gassThreshold) * log(gassThreshold)
+                 + 6 * gassThreshold * log(gassThreshold) - 2 * gassThreshold * gassThreshold
+                 + gassThreshold * log(gassThreshold) * log(gassThreshold)
+                 - 7 * gassThreshold * gassThreshold * log(gassThreshold) - 2))
+            / gassThreshold;
+    }
+    return lambda0;
+#elif (RANK == 3)
+    return (2 * Kappa * dHat * dHat * log(I5)
+            * (24 * I5 + 3 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
+               + 18 * I5 * log(I5) - 12 * I5 * I5
+               + 2 * I5 * log(I5) * log(I5) - 21 * I5 * I5 * log(I5) - 12))
+           / I5;
+#elif (RANK == 4)
+    return -(4 * Kappa * dHat * dHat * log(I5) * log(I5)
+             * (24 * I5 + 2 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
+                + 12 * I5 * log(I5) - 12 * I5 * I5 + I5 * log(I5) * log(I5)
+                - 14 * I5 * I5 * log(I5) - 12))
+           / I5;
+#elif (RANK == 5)
+    return (2 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
+            * (80 * I5 + 5 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
+               + 30 * I5 * log(I5) - 40 * I5 * I5
+               + 2 * I5 * log(I5) * log(I5) - 35 * I5 * I5 * log(I5) - 40))
+           / I5;
+#elif (RANK == 6)
+    return -(4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
+             * (60 * I5 + 3 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
+                + 18 * I5 * log(I5) - 30 * I5 * I5 + I5 * log(I5) * log(I5)
+                - 21 * I5 * I5 * log(I5) - 30))
+           / I5;
+#endif
+}
+
+// Cold out-of-line helper for rare mollified contacts (kind: 0=EE, 1=PP, 2=PE).
+// Isolates Matrix12x9d / Matrix9x9d stack frame completely from the 99.9% un-mollified hot kernel.
+__noinline__ __device__ static void _calBarrierGH_mollified(
+    int              kind,
+    int4             MMCVIDI,
+    const double3*   _vertexes,
+    const double3*   _rest_vertexes,
+    Eigen::Matrix3d* triplet_values,
+    int*             row_ids,
+    int*             col_ids,
+    int              Hidx,
+    double           dHat,
+    double           dHat_sqrt,
+    double           Kappa)
+{
+    double3 v0, v1;
+    if(kind == 0)
+    {
+        v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.x]);
+        v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.z]);
+    }
+    else if(kind == 1)
+    {
+        v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.x]);
+        v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.y]);
+    }
+    else
+    {
+        v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.x]);
+        v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.y]);
+    }
+    double c  = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1));
+    double I1 = c * c;
+    if(I1 == 0)
+    {
+        uint4 gidx = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
+        write_zero_triplet12(triplet_values, row_ids, col_ids, gidx, Hidx * M12_Off);
+        return;
+    }
+    double dis = 0.0;
+    double eps_x = 0.0;
+    __GEIGEN__::Matrix12x9d PFPx;
+    if(kind == 0)
+    {
+        _d_EE(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dis);
+        eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x], _rest_vertexes[MMCVIDI.y],
+                             _rest_vertexes[MMCVIDI.z], _rest_vertexes[MMCVIDI.w]);
+        pFpx_pee(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PFPx);
+    }
+    else if(kind == 1)
+    {
+        _d_PP(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], dis);
+        eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x], _rest_vertexes[MMCVIDI.z],
+                             _rest_vertexes[MMCVIDI.y], _rest_vertexes[MMCVIDI.w]);
+        pFpx_ppp(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PFPx);
+    }
+    else
+    {
+        _d_PE(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], dis);
+        eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x], _rest_vertexes[MMCVIDI.w],
+                             _rest_vertexes[MMCVIDI.y], _rest_vertexes[MMCVIDI.z]);
+        pFpx_ppe(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PFPx);
+    }
+    double I2 = dis / dHat;
+    dis       = sqrt(dis);
+
+    __GEIGEN__::Matrix3x3d F;
+    __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
+    double3 n1 = make_double3(0, 1, 0);
+    double3 n2 = make_double3(0, 0, 1);
+    __GEIGEN__::Matrix3x3d g1, g2;
+    __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
+    __GEIGEN__::__M_Mat_multiply(F, nn, g1);
+    nn = __GEIGEN__::__v_vec_toMat(n2, n2);
+    __GEIGEN__::__M_Mat_multiply(F, nn, g2);
+    __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
+    __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
+
+#if (RANK == 1)
+    double p1 = Kappa * 2 * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = Kappa * 2 * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1) * (I2 + 2 * I2 * log(I2) - 1)) / (I2 * eps_x * eps_x);
+    double lambda10 = Kappa * (4 * dHat * dHat * log(I2) * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x)) / (eps_x * eps_x);
+    double lambda11 = p1;
+    double lambda12 = p1;
+    double lambda20 = -Kappa * (2 * I1 * dHat * dHat * (I1 - 2 * eps_x) * (6 * I2 + 2 * I2 * log(I2) - 7 * I2 * I2 - 6 * I2 * I2 * log(I2) + 1)) / (I2 * eps_x * eps_x);
+    double lambdag1g = Kappa * 4 * c * F.m[2][2] * ((2 * dHat * dHat * (I1 - eps_x) * (I2 - 1) * (I2 + 2 * I2 * log(I2) - 1)) / (I2 * eps_x * eps_x));
+#elif (RANK == 2)
+    double p1 = -Kappa * 2 * (2 * dHat * dHat * log(I2) * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = -Kappa * 2 * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x) * (I2 - 1) * (I2 + I2 * log(I2) - 1)) / (I2 * (eps_x * eps_x));
+    double lambda10 = -Kappa * (4 * dHat * dHat * log(I2) * log(I2) * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x)) / (eps_x * eps_x);
+    double lambda11 = -Kappa * (4 * dHat * dHat * log(I2) * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double lambda12 = lambda11;
+    double lambda20 = Kappa * (4 * I1 * dHat * dHat * (I1 - 2 * eps_x) * (4 * I2 + log(I2) - 3 * I2 * I2 * log(I2) * log(I2) + 6 * I2 * log(I2) - 2 * I2 * I2 + I2 * log(I2) * log(I2) - 7 * I2 * I2 * log(I2) - 2)) / (I2 * (eps_x * eps_x));
+    double lambdag1g = -Kappa * 4 * c * F.m[2][2] * (4 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 + I2 * log(I2) - 1)) / (I2 * (eps_x * eps_x));
+#elif (RANK == 4)
+    double p1 = -Kappa * 2 * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = -Kappa * 2 * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x) * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2)) / (I2 * (eps_x * eps_x));
+    double lambda10 = -Kappa * (4 * dHat * dHat * pow(log(I2), 4) * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x)) / (eps_x * eps_x);
+    double lambda11 = -Kappa * (4 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double lambda12 = lambda11;
+    double lambda20 = Kappa * (4 * I1 * dHat * dHat * log(I2) * log(I2) * (I1 - 2 * eps_x) * (24 * I2 + 2 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2) + 12 * I2 * log(I2) - 12 * I2 * I2 + I2 * log(I2) * log(I2) - 14 * I2 * I2 * log(I2) - 12)) / (I2 * (eps_x * eps_x));
+    double lambdag1g = -Kappa * 4 * c * F.m[2][2] * (4 * dHat * dHat * pow(log(I2), 3) * (I1 - eps_x) * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2)) / (I2 * (eps_x * eps_x));
+#elif (RANK == 6)
+    double p1 = -Kappa * 2 * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = -Kappa * 2 * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x) * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3)) / (I2 * (eps_x * eps_x));
+    double lambda10 = -Kappa * (4 * dHat * dHat * pow(log(I2), 6) * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x)) / (eps_x * eps_x);
+    double lambda11 = -Kappa * (4 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double lambda12 = lambda11;
+    double lambda20 = Kappa * (4 * I1 * dHat * dHat * pow(log(I2), 4) * (I1 - 2 * eps_x) * (60 * I2 + 3 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2) + 18 * I2 * log(I2) - 30 * I2 * I2 + I2 * log(I2) * log(I2) - 21 * I2 * I2 * log(I2) - 30)) / (I2 * (eps_x * eps_x));
+    double lambdag1g = -Kappa * 4 * c * F.m[2][2] * (4 * dHat * dHat * pow(log(I2), 5) * (I1 - eps_x) * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3)) / (I2 * (eps_x * eps_x));
+#endif
+    __GEIGEN__::Vector9 flatten_pk1 =
+        __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
+                           __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
+    __GEIGEN__::Vector12 gradient_vec = __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
+    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
+    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
+    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
+    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
+    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
+    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
+    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
+    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
+    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
+    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
+    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
+    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
+
+    __GEIGEN__::Matrix3x3d Tx, Tz;
+    __GEIGEN__::__set_Mat_val(Tx, 0, 0, 0, 0, 0, 1, 0, -1, 0);
+    __GEIGEN__::__set_Mat_val(Tz, 0, 1, 0, -1, 0, 0, 0, 0, 0);
+    __GEIGEN__::Vector9 q11 = __GEIGEN__::__Mat3x3_to_vec9_double(__GEIGEN__::__M_Mat_multiply(Tx, g1));
+    __GEIGEN__::__normalized_vec9_double(q11);
+    __GEIGEN__::Vector9 q12 = __GEIGEN__::__Mat3x3_to_vec9_double(__GEIGEN__::__M_Mat_multiply(Tz, g1));
+    __GEIGEN__::__normalized_vec9_double(q12);
+
+    __GEIGEN__::Matrix9x9d projectedH;
+    __GEIGEN__::__init_Mat9x9(projectedH, 0);
+    __GEIGEN__::Matrix9x9d M9_temp = __GEIGEN__::__v9_vec9_toMat9x9(q11, q11);
+    M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda11);
+    projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
+    M9_temp    = __GEIGEN__::__v9_vec9_toMat9x9(q12, q12);
+    M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda12);
+    projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
+
+    Eigen::Matrix2d FMat2;
+    FMat2 << lambda10, lambdag1g, lambdag1g, lambda20;
+    makePDGeneral<double, 2>(FMat2);
+    projectedH.m[4][4] += FMat2(0, 0);
+    projectedH.m[4][8] += FMat2(0, 1);
+    projectedH.m[8][4] += FMat2(1, 0);
+    projectedH.m[8][8] += FMat2(1, 1);
+
+    uint4 global_index = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
+    write_proj9_triplet12(triplet_values, row_ids, col_ids, &(global_index.x), PFPx, projectedH, Hidx * M12_Off);
+}
+
+__device__ inline void _ec_emit(int idx, int2* op, double3* of, const int* pbid,
+                                double inv_dt2, int va, int vb, int vc, int vd,
+                                int nv, const double* g);
+
+__noinline__ __device__ static void _calBarrierG_mollified(
+    int            kind,
+    int            idx,
+    int4           MMCVIDI,
+    const double3* _vertexes,
+    const double3* _rest_vertexes,
+    double         dHat,
+    double         dHat_sqrt,
+    double         Kappa,
+    int2*          _ec_out_pair,
+    double3*       _ec_out_force,
+    const int*     _ec_pbid,
+    double         _ec_inv_dt2)
+{
+    double3 v0, v1;
+    if(kind == 0)
+    {
+        v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.x]);
+        v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.z]);
+    }
+    else if(kind == 1)
+    {
+        v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.x]);
+        v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.y]);
+    }
+    else
+    {
+        v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.x]);
+        v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.y]);
+    }
+    double c  = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1));
+    double I1 = c * c;
+    if(I1 == 0)
+        return;
+    double dis = 0.0, eps_x = 0.0;
+    __GEIGEN__::Matrix12x9d PFPx;
+    if(kind == 0)
+    {
+        _d_EE(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dis);
+        eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x], _rest_vertexes[MMCVIDI.y],
+                             _rest_vertexes[MMCVIDI.z], _rest_vertexes[MMCVIDI.w]);
+        pFpx_pee(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PFPx);
+    }
+    else if(kind == 1)
+    {
+        _d_PP(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], dis);
+        eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x], _rest_vertexes[MMCVIDI.z],
+                             _rest_vertexes[MMCVIDI.y], _rest_vertexes[MMCVIDI.w]);
+        pFpx_ppp(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PFPx);
+    }
+    else
+    {
+        _d_PE(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], dis);
+        eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x], _rest_vertexes[MMCVIDI.w],
+                             _rest_vertexes[MMCVIDI.y], _rest_vertexes[MMCVIDI.z]);
+        pFpx_ppe(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PFPx);
+    }
+    double I2 = dis / dHat;
+    dis       = sqrt(dis);
+    __GEIGEN__::Matrix3x3d F;
+    __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
+    double3 n1 = make_double3(0, 1, 0);
+    double3 n2 = make_double3(0, 0, 1);
+    __GEIGEN__::Matrix3x3d g1, g2;
+    __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
+    __GEIGEN__::__M_Mat_multiply(F, nn, g1);
+    nn = __GEIGEN__::__v_vec_toMat(n2, n2);
+    __GEIGEN__::__M_Mat_multiply(F, nn, g2);
+    __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
+    __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
+#if (RANK == 1)
+    double p1 = Kappa * 2 * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = Kappa * 2 * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1) * (I2 + 2 * I2 * log(I2) - 1)) / (I2 * eps_x * eps_x);
+#elif (RANK == 2)
+    double p1 = -Kappa * 2 * (2 * dHat * dHat * log(I2) * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = -Kappa * 2 * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x) * (I2 - 1) * (I2 + I2 * log(I2) - 1)) / (I2 * (eps_x * eps_x));
+#elif (RANK == 4)
+    double p1 = -Kappa * 2 * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = -Kappa * 2 * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x) * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2)) / (I2 * (eps_x * eps_x));
+#elif (RANK == 6)
+    double p1 = -Kappa * 2 * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x) * (I2 - 1) * (I2 - 1)) / (eps_x * eps_x);
+    double p2 = -Kappa * 2 * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x) * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3)) / (I2 * (eps_x * eps_x));
+#endif
+    __GEIGEN__::Vector9 flatten_pk1 =
+        __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
+                           __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
+    __GEIGEN__::Vector12 gradient_vec = __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
+    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
+    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
+    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
+    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
+    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
+    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
+    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
+    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
+    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
+    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
+    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
+    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
+    _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, gradient_vec.v);
 }
 
 __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
@@ -3330,532 +3876,71 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= number)
         return;
-    int4   MMCVIDI   = _collisionPair[idx];
-    if(g_bar_trace) {
-        int dx = MMCVIDI.x>=0?MMCVIDI.x:(-MMCVIDI.x-1);
-        bool hit = (dx==g_tgt0||dx==g_tgt1)
-                 || (MMCVIDI.y>=0 && (MMCVIDI.y==g_tgt0||MMCVIDI.y==g_tgt1))
-                 || (MMCVIDI.z>=0 && (MMCVIDI.z==g_tgt0||MMCVIDI.z==g_tgt1))
-                 || (MMCVIDI.w>=0 && (MMCVIDI.w==g_tgt0||MMCVIDI.w==g_tgt1));
-        if(hit) printf("CT %d %d %d %d\n", MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
+    int4 MMCVIDI = _collisionPair[idx];
+    if(g_bar_trace)
+    {
+        int  dx  = MMCVIDI.x >= 0 ? MMCVIDI.x : (-MMCVIDI.x - 1);
+        bool hit = (dx == g_tgt0 || dx == g_tgt1)
+                || (MMCVIDI.y >= 0 && (MMCVIDI.y == g_tgt0 || MMCVIDI.y == g_tgt1))
+                || (MMCVIDI.z >= 0 && (MMCVIDI.z == g_tgt0 || MMCVIDI.z == g_tgt1))
+                || (MMCVIDI.w >= 0 && (MMCVIDI.w == g_tgt0 || MMCVIDI.w == g_tgt1));
+        if(hit)
+            printf("CT %d %d %d %d\n", MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
     }
-    // [multi-env per-group κ] pair's env via its first (decoded) vertex; intra-env after P1.
-    // nullptr → scalar (baseline, bit-identical). Computed BEFORE MMCVIDI is mutated below.
     double Kappa = Kappa_scalar;
     if(kappa_grp && p2g)
-    { int _gv = (MMCVIDI.x >= 0) ? MMCVIDI.x : (-MMCVIDI.x - 1); int _gg = p2g[_gv]; if(_gg >= 0) Kappa = kappa_grp[_gg]; }  /* [-1 guard] wildcard -> scalar */
-    double dHat_sqrt = sqrt(dHat);
-    //double dHat = dHat_sqrt * dHat_sqrt;
-    //double Kappa = 1;
-    double gassThreshold = 1e-6;
+    {
+        int _gv = (MMCVIDI.x >= 0) ? MMCVIDI.x : (-MMCVIDI.x - 1);
+        int _gg = p2g[_gv];
+        if(_gg >= 0)
+            Kappa = kappa_grp[_gg];
+    }
+    const double dHat_sqrt     = sqrt(dHat);
+    const double gassThreshold = 1e-6;
+
     if(MMCVIDI.x >= 0)
     {
         if(MMCVIDI.w >= 0)
         {
-#ifdef NEWF
             double dis;
-            _d_EE(_vertexes[MMCVIDI.x],
-                  _vertexes[MMCVIDI.y],
-                  _vertexes[MMCVIDI.z],
-                  _vertexes[MMCVIDI.w],
-                  dis);
-            dis                                = sqrt(dis);
-            double                  d_hat_sqrt = sqrt(dHat);
-            __GEIGEN__::Matrix12x9d PFPxT;
-            pFpx_ee2(_vertexes[MMCVIDI.x],
-                     _vertexes[MMCVIDI.y],
-                     _vertexes[MMCVIDI.z],
-                     _vertexes[MMCVIDI.w],
-                     d_hat_sqrt,
-                     PFPxT);
-            double              I5 = pow(dis / d_hat_sqrt, 2);
-            __GEIGEN__::Vector9 tmp;
-            tmp.v[0] = tmp.v[1] = tmp.v[2] = tmp.v[3] = tmp.v[4] = tmp.v[5] =
-                tmp.v[6] = tmp.v[7] = 0;
-            tmp.v[8]                = dis / d_hat_sqrt;
+            _d_EE(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dis);
+            dis = sqrt(dis);
+            double c[12];
+            pFpx_ee2_col8(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y],
+                          _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, c);
+            const double fnn     = dis / dHat_sqrt;
+            const double I5      = fnn * fnn;
+            const double pk1     = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
+            const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-            __GEIGEN__::Vector9 q0;
-            q0.v[0] = q0.v[1] = q0.v[2] = q0.v[3] = q0.v[4] = q0.v[5] =
-                q0.v[6] = q0.v[7] = 0;
-            q0.v[8]               = 1;
-            //q0 = __GEIGEN__::__s_vec9_multiply(q0, 1.0 / sqrt(I5));
+            _gfxAdd(MMCVIDI.x, 0, c[0] * pk1);
+            _gfxAdd(MMCVIDI.x, 1, c[1] * pk1);
+            _gfxAdd(MMCVIDI.x, 2, c[2] * pk1);
+            _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
+            _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
+            _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
+            _gfxAdd(MMCVIDI.z, 0, c[6] * pk1);
+            _gfxAdd(MMCVIDI.z, 1, c[7] * pk1);
+            _gfxAdd(MMCVIDI.z, 2, c[8] * pk1);
+            _gfxAdd(MMCVIDI.w, 0, c[9] * pk1);
+            _gfxAdd(MMCVIDI.w, 1, c[10] * pk1);
+            _gfxAdd(MMCVIDI.w, 2, c[11] * pk1);
 
-            __GEIGEN__::Matrix9x9d H;
-            //__GEIGEN__::__init_Mat9x9(H, 0);
-#else
-
-            double3 v0 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.x]);
-            double3 v1 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.x]);
-            double3 v2 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.x]);
-            __GEIGEN__::Matrix3x3d Ds;
-            __GEIGEN__::__set_Mat_val_column(Ds, v0, v1, v2);
-            double3 normal = __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(
-                v0, __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.z])));
-            double  dis    = __GEIGEN__::__v_vec_dot(v1, normal);
-            if(dis < 0)
-            {
-                normal = make_double3(-normal.x, -normal.y, -normal.z);
-                dis    = -dis;
-            }
-
-            double3 pos2 =
-                __GEIGEN__::__add(_vertexes[MMCVIDI.z],
-                                  __GEIGEN__::__s_vec_multiply(normal, dHat_sqrt - dis));
-            double3 pos3 =
-                __GEIGEN__::__add(_vertexes[MMCVIDI.w],
-                                  __GEIGEN__::__s_vec_multiply(normal, dHat_sqrt - dis));
-
-            double3 u0 = v0;
-            double3 u1 = __GEIGEN__::__minus(pos2, _vertexes[MMCVIDI.x]);
-            double3 u2 = __GEIGEN__::__minus(pos3, _vertexes[MMCVIDI.x]);
-
-            __GEIGEN__::Matrix3x3d Dm, DmInv;
-            __GEIGEN__::__set_Mat_val_column(Dm, u0, u1, u2);
-
-            __GEIGEN__::__Inverse(Dm, DmInv);
-
-            __GEIGEN__::Matrix3x3d F;
-            __GEIGEN__::__M_Mat_multiply(Ds, DmInv, F);
-
-            double3 FxN = __GEIGEN__::__M_v_multiply(F, normal);
-            double  I5  = __GEIGEN__::__squaredNorm(FxN);
-
-            __GEIGEN__::Matrix9x12d PFPx = __computePFDsPX3D_double(DmInv);
-
-            __GEIGEN__::Matrix3x3d fnn;
-
-            __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(normal, normal);
-
-            __GEIGEN__::__M_Mat_multiply(F, nn, fnn);
-
-            __GEIGEN__::Vector9 tmp = __GEIGEN__::__Mat3x3_to_vec9_double(fnn);
-
-#endif
-
-#if (RANK == 1)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-#elif (RANK == 2)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5);
-#elif (RANK == 3)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                       * (3 * I5 + 2 * I5 * log(I5) - 3))
-                    / I5);
-#elif (RANK == 4)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                 * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                    / I5);
-#elif (RANK == 5)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                    / I5);
-#elif (RANK == 6)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                 * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                    / I5);
-#endif
-
-
-#if (RANK == 1)
-            double lambda0 =
-                Kappa
-                * (2 * dHat * dHat
-                   * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5 - 6 * I5 * I5 * log(I5) + 1))
-                / I5;
-            if(dis * dis < gassThreshold * dHat)
-            {
-                double lambda1 =
-                    Kappa
-                    * (2 * dHat * dHat
-                       * (6 * gassThreshold + 2 * gassThreshold * log(gassThreshold)
-                          - 7 * gassThreshold * gassThreshold
-                          - 6 * gassThreshold * gassThreshold * log(gassThreshold) + 1))
-                    / gassThreshold;
-                lambda0 = lambda1;
-            }
-#elif (RANK == 2)
-            double lambda0 =
-                -(4 * Kappa * dHat * dHat
-                  * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5) + 6 * I5 * log(I5)
-                     - 2 * I5 * I5 + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                / I5;
-            if(dis * dis < gassThreshold * dHat)
-            {
-                double lambda1 =
-                    -(4 * Kappa * dHat * dHat
-                      * (4 * gassThreshold + log(gassThreshold)
-                         - 3 * gassThreshold * gassThreshold * log(gassThreshold) * log(gassThreshold)
-                         + 6 * gassThreshold * log(gassThreshold) - 2 * gassThreshold * gassThreshold
-                         + gassThreshold * log(gassThreshold) * log(gassThreshold)
-                         - 7 * gassThreshold * gassThreshold * log(gassThreshold) - 2))
-                    / gassThreshold;
-                lambda0 = lambda1;
-            }
-#elif (RANK == 3)
-            double lambda0 =
-                (2 * Kappa * dHat * dHat * log(I5)
-                 * (24 * I5 + 3 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                    + 18 * I5 * log(I5) - 12 * I5 * I5
-                    + 2 * I5 * log(I5) * log(I5) - 21 * I5 * I5 * log(I5) - 12))
-                / I5;
-#elif (RANK == 4)
-            double lambda0 =
-                -(4 * Kappa * dHat * dHat * log(I5) * log(I5)
-                  * (24 * I5 + 2 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                     + 12 * I5 * log(I5) - 12 * I5 * I5 + I5 * log(I5) * log(I5)
-                     - 14 * I5 * I5 * log(I5) - 12))
-                / I5;
-#elif (RANK == 5)
-            double lambda0 =
-                (2 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                 * (80 * I5 + 5 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                    + 30 * I5 * log(I5) - 40 * I5 * I5
-                    + 2 * I5 * log(I5) * log(I5) - 35 * I5 * I5 * log(I5) - 40))
-                / I5;
-#elif (RANK == 6)
-            double lambda0 =
-                -(4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                  * (60 * I5 + 3 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                     + 18 * I5 * log(I5) - 30 * I5 * I5 + I5 * log(I5) * log(I5)
-                     - 21 * I5 * I5 * log(I5) - 30))
-                / I5;
-#endif
-
-
-#ifdef NEWF
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply((PFPxT), flatten_pk1);
-            H = __GEIGEN__::__S_Mat9x9_multiply(__GEIGEN__::__v9_vec9_toMat9x9(q0, q0), lambda0);
-
-            __GEIGEN__::Matrix12x12d Hessian;  // = __GEIGEN__::__M12x9_M9x12_Multiply(__GEIGEN__::__M12x9_M9x9_Multiply(PFPxT, H), __GEIGEN__::__Transpose12x9(PFPxT));
-            __GEIGEN__::__M12x9_S9x9_MT9x12_Multiply(PFPxT, H, Hessian);
-#else
-
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(__GEIGEN__::__Transpose9x12(PFPx), flatten_pk1);
-            //__GEIGEN__::Matrix3x3d Q0;
-
-            //            __GEIGEN__::Matrix3x3d fnn;
-
-            //           __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(normal, normal);
-
-            //            __GEIGEN__::__M_Mat_multiply(F, nn, fnn);
-
-            __GEIGEN__::Vector9 q0 = __GEIGEN__::__Mat3x3_to_vec9_double(fnn);
-
-            q0 = __GEIGEN__::__s_vec9_multiply(q0, 1.0 / sqrt(I5));
-
-            __GEIGEN__::Matrix9x9d H;
-            __GEIGEN__::__init_Mat9x9(H, 0);
-
-            H = __GEIGEN__::__S_Mat9x9_multiply(__GEIGEN__::__v9_vec9_toMat9x9(q0, q0), lambda0);
-
-            __GEIGEN__::Matrix12x9d PFPxTransPos = __GEIGEN__::__Transpose9x12(PFPx);
-            __GEIGEN__::Matrix12x12d Hessian = __GEIGEN__::__M12x9_M9x12_Multiply(
-                __GEIGEN__::__M12x9_M9x9_Multiply(PFPxTransPos, H), PFPx);
-#endif
-
-            {
-                _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-            }
-            int Hidx = matIndex[idx];  //atomicAdd(_cpNum + 4, 1);
-
-            uint4 global_index =
-                make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-
-            int triplet_id_offset = Hidx * M12_Off;
-            write_triplet<12, 12>(
-                triplet_values, row_ids, col_ids, &(global_index.x), Hessian.m, triplet_id_offset);
+            const int   Hidx         = matIndex[idx];
+            const uint4 global_index = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
+            write_rank1_triplet<12>(triplet_values, row_ids, col_ids, &(global_index.x), c, lambda0, Hidx * M12_Off);
         }
         else
         {
-            //return;
             MMCVIDI.w = -MMCVIDI.w - 1;
-            double3 v0 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.x]);
-            double3 v1 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.z]);
-            double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
-            double I1 = c * c;
-            if(I1 == 0)
-            {   // slots already reserved at emission -> deposit zeros, not garbage
-                uint4 gidx = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-                write_zero_triplet12(triplet_values, row_ids, col_ids, gidx,
-                                     matIndex[idx] * M12_Off);
-                return;
-            }
-            double dis;
-            _d_EE(_vertexes[MMCVIDI.x],
-                  _vertexes[MMCVIDI.y],
-                  _vertexes[MMCVIDI.z],
-                  _vertexes[MMCVIDI.w],
-                  dis);
-            double I2 = dis / dHat;
-            dis       = sqrt(dis);
-
-            __GEIGEN__::Matrix3x3d F;
-            __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
-            double3 n1 = make_double3(0, 1, 0);
-            double3 n2 = make_double3(0, 0, 1);
-
-            double eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x],
-                                        _rest_vertexes[MMCVIDI.y],
-                                        _rest_vertexes[MMCVIDI.z],
-                                        _rest_vertexes[MMCVIDI.w]);
-
-            __GEIGEN__::Matrix3x3d g1, g2;
-
-            __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
-            __GEIGEN__::__M_Mat_multiply(F, nn, g1);
-            nn = __GEIGEN__::__v_vec_toMat(n2, n2);
-            __GEIGEN__::__M_Mat_multiply(F, nn, g2);
-
-            __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
-            __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
-
-            __GEIGEN__::Matrix12x9d PFPx;
-            pFpx_pee(_vertexes[MMCVIDI.x],
-                     _vertexes[MMCVIDI.y],
-                     _vertexes[MMCVIDI.z],
-                     _vertexes[MMCVIDI.w],
-                     dHat_sqrt,
-                     PFPx);
-
-#if (RANK == 1)
-            double p1 = Kappa * 2
-                        * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = Kappa * 2
-                        * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1)
-                           * (I2 + 2 * I2 * log(I2) - 1))
-                        / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-            double p1 = -Kappa * 2
-                        * (2 * dHat * dHat * log(I2) * log(I2) * (I1 - eps_x)
-                           * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = -Kappa * 2
-                        * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x)
-                           * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                        / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-            double p1 = -Kappa * 2
-                        * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x)
-                           * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = -Kappa * 2
-                        * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x)
-                           * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                        / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-            double p1 = -Kappa * 2
-                        * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x)
-                           * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = -Kappa * 2
-                        * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x)
-                           * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                        / (I2 * (eps_x * eps_x));
-#endif
-            __GEIGEN__::Vector9 flatten_pk1 =
-                __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
-                                   __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-
-            {
-                _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-            }
-
-#if (RANK == 1)
-            double lambda10 =
-                Kappa * (4 * dHat * dHat * log(I2) * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                / (eps_x * eps_x);
-            double lambda11 =
-                Kappa * 2
-                * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                / (eps_x * eps_x);
-            double lambda12 =
-                Kappa * 2
-                * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                / (eps_x * eps_x);
-#elif (RANK == 2)
-            double lambda10 = -Kappa
-                              * (4 * dHat * dHat * log(I2) * log(I2) * (I2 - 1)
-                                 * (I2 - 1) * (3 * I1 - eps_x))
-                              / (eps_x * eps_x);
-            double lambda11 = -Kappa
-                              * (4 * dHat * dHat * log(I2) * log(I2)
-                                 * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                              / (eps_x * eps_x);
-            double lambda12 = -Kappa
-                              * (4 * dHat * dHat * log(I2) * log(I2)
-                                 * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                              / (eps_x * eps_x);
-#elif (RANK == 4)
-            double lambda10 = -Kappa
-                              * (4 * dHat * dHat * pow(log(I2), 4) * (I2 - 1)
-                                 * (I2 - 1) * (3 * I1 - eps_x))
-                              / (eps_x * eps_x);
-            double lambda11 = -Kappa
-                              * (4 * dHat * dHat * pow(log(I2), 4)
-                                 * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                              / (eps_x * eps_x);
-            double lambda12 = -Kappa
-                              * (4 * dHat * dHat * pow(log(I2), 4)
-                                 * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                              / (eps_x * eps_x);
-#elif (RANK == 6)
-            double lambda10 = -Kappa
-                              * (4 * dHat * dHat * pow(log(I2), 6) * (I2 - 1)
-                                 * (I2 - 1) * (3 * I1 - eps_x))
-                              / (eps_x * eps_x);
-            double lambda11 = -Kappa
-                              * (4 * dHat * dHat * pow(log(I2), 6)
-                                 * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                              / (eps_x * eps_x);
-            double lambda12 = -Kappa
-                              * (4 * dHat * dHat * pow(log(I2), 6)
-                                 * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                              / (eps_x * eps_x);
-#endif
-            __GEIGEN__::Matrix3x3d Tx, Ty, Tz;
-            __GEIGEN__::__set_Mat_val(Tx, 0, 0, 0, 0, 0, 1, 0, -1, 0);
-            __GEIGEN__::__set_Mat_val(Ty, 0, 0, -1, 0, 0, 0, 1, 0, 0);
-            __GEIGEN__::__set_Mat_val(Tz, 0, 1, 0, -1, 0, 0, 0, 0, 0);
-
-            __GEIGEN__::Vector9 q11 = __GEIGEN__::__Mat3x3_to_vec9_double(
-                __GEIGEN__::__M_Mat_multiply(Tx, g1));
-            __GEIGEN__::__normalized_vec9_double(q11);
-            __GEIGEN__::Vector9 q12 = __GEIGEN__::__Mat3x3_to_vec9_double(
-                __GEIGEN__::__M_Mat_multiply(Tz, g1));
-            __GEIGEN__::__normalized_vec9_double(q12);
-
-            __GEIGEN__::Matrix9x9d projectedH;
-            __GEIGEN__::__init_Mat9x9(projectedH, 0);
-
-            __GEIGEN__::Matrix9x9d M9_temp = __GEIGEN__::__v9_vec9_toMat9x9(q11, q11);
-            M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda11);
-            projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
-
-            M9_temp    = __GEIGEN__::__v9_vec9_toMat9x9(q12, q12);
-            M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda12);
-            projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
-
-#if (RANK == 1)
-            double lambda20 =
-                -Kappa
-                * (2 * I1 * dHat * dHat * (I1 - 2 * eps_x)
-                   * (6 * I2 + 2 * I2 * log(I2) - 7 * I2 * I2 - 6 * I2 * I2 * log(I2) + 1))
-                / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-            double lambda20 =
-                Kappa
-                * (4 * I1 * dHat * dHat * (I1 - 2 * eps_x)
-                   * (4 * I2 + log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                      + 6 * I2 * log(I2) - 2 * I2 * I2 + I2 * log(I2) * log(I2)
-                      - 7 * I2 * I2 * log(I2) - 2))
-                / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-            double lambda20 =
-                Kappa
-                * (4 * I1 * dHat * dHat * log(I2) * log(I2) * (I1 - 2 * eps_x)
-                   * (24 * I2 + 2 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                      + 12 * I2 * log(I2) - 12 * I2 * I2
-                      + I2 * log(I2) * log(I2) - 14 * I2 * I2 * log(I2) - 12))
-                / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-            double lambda20 =
-                Kappa
-                * (4 * I1 * dHat * dHat * pow(log(I2), 4) * (I1 - 2 * eps_x)
-                   * (60 * I2 + 3 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                      + 18 * I2 * log(I2) - 30 * I2 * I2
-                      + I2 * log(I2) * log(I2) - 21 * I2 * I2 * log(I2) - 30))
-                / (I2 * (eps_x * eps_x));
-#endif
-
-#if (RANK == 1)
-            double lambdag1g = Kappa * 4 * c * F.m[2][2]
-                               * ((2 * dHat * dHat * (I1 - eps_x) * (I2 - 1)
-                                   * (I2 + 2 * I2 * log(I2) - 1))
-                                  / (I2 * eps_x * eps_x));
-#elif (RANK == 2)
-            double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                               * (4 * dHat * dHat * log(I2) * (I1 - eps_x)
-                                  * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                               / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-            double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                               * (4 * dHat * dHat * pow(log(I2), 3) * (I1 - eps_x)
-                                  * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                               / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-            double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                               * (4 * dHat * dHat * pow(log(I2), 5) * (I1 - eps_x)
-                                  * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                               / (I2 * (eps_x * eps_x));
-#endif
-            Eigen::Matrix2d FMat2;
-            FMat2 << lambda10, lambdag1g, lambdag1g, lambda20;
-            makePDGeneral<double, 2>(FMat2);
-            projectedH.m[4][4] += FMat2(0, 0);
-            projectedH.m[4][8] += FMat2(0, 1);
-            projectedH.m[8][4] += FMat2(1, 0);
-            projectedH.m[8][8] += FMat2(1, 1);
-
-            //__GEIGEN__::Matrix9x12d PFPxTransPos = __GEIGEN__::__Transpose12x9(PFPx);
-            __GEIGEN__::Matrix12x12d Hessian;  // = __GEIGEN__::__M12x9_M9x12_Multiply(__GEIGEN__::__M12x9_M9x9_Multiply(PFPx, projectedH), PFPxTransPos);
-            __GEIGEN__::__M12x9_S9x9_MT9x12_Multiply(PFPx, projectedH, Hessian);
-            int Hidx = matIndex[idx];  //int Hidx = atomicAdd(_cpNum + 4, 1);
-
-            uint4 global_index =
-                make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-
-            int triplet_id_offset = Hidx * M12_Off;
-            write_triplet<12, 12>(
-                triplet_values, row_ids, col_ids, &(global_index.x), Hessian.m, triplet_id_offset);
+            _calBarrierGH_mollified(0, MMCVIDI, _vertexes, _rest_vertexes,
+                                    triplet_values, row_ids, col_ids, matIndex[idx],
+                                    dHat, dHat_sqrt, Kappa);
         }
     }
     else
     {
-        int v0I = -MMCVIDI.x - 1;
+        const int v0I = -MMCVIDI.x - 1;
         if(MMCVIDI.z < 0)
         {
             if(MMCVIDI.y < 0)
@@ -3864,502 +3949,33 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 MMCVIDI.z = -MMCVIDI.z - 1;
                 MMCVIDI.w = -MMCVIDI.w - 1;
                 MMCVIDI.x = v0I;
-                double3 v0 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.x]);
-                double3 v1 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.y]);
-                double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
-                double I1 = c * c;
-                if(I1 == 0)
-                {   // slots already reserved at emission -> deposit zeros, not garbage
-                    uint4 gidx = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-                    write_zero_triplet12(triplet_values, row_ids, col_ids, gidx,
-                                         matIndex[idx] * M12_Off);
-                    return;
-                }
-                double dis;
-                _d_PP(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], dis);
-                double I2 = dis / dHat;
-                dis       = sqrt(dis);
-
-                __GEIGEN__::Matrix3x3d F;
-                __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
-                double3 n1 = make_double3(0, 1, 0);
-                double3 n2 = make_double3(0, 0, 1);
-
-                double eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x],
-                                            _rest_vertexes[MMCVIDI.z],
-                                            _rest_vertexes[MMCVIDI.y],
-                                            _rest_vertexes[MMCVIDI.w]);
-
-                __GEIGEN__::Matrix3x3d g1, g2;
-
-                __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g1);
-                nn = __GEIGEN__::__v_vec_toMat(n2, n2);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g2);
-
-                __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
-                __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
-
-                __GEIGEN__::Matrix12x9d PFPx;
-                pFpx_ppp(_vertexes[MMCVIDI.x],
-                         _vertexes[MMCVIDI.y],
-                         _vertexes[MMCVIDI.z],
-                         _vertexes[MMCVIDI.w],
-                         dHat_sqrt,
-                         PFPx);
-
-#if (RANK == 1)
-                double p1 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-                double p2 = Kappa * 2
-                            * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1)
-                               * (I2 + 2 * I2 * log(I2) - 1))
-                            / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * log(I2) * log(I2)
-                               * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                            / (I2 * (eps_x * eps_x));
-#endif
-                __GEIGEN__::Vector9 flatten_pk1 =
-                    __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
-                                       __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
-                __GEIGEN__::Vector12 gradient_vec =
-                    __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-
-                {
-                    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-                }
-
-#if (RANK == 1)
-                double lambda10 =
-                    Kappa * (4 * dHat * dHat * log(I2) * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                    / (eps_x * eps_x);
-                double lambda11 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-                double lambda12 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-#elif (RANK == 2)
-                double lambda10 = -Kappa
-                                  * (4 * dHat * dHat * log(I2) * log(I2)
-                                     * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                                  / (eps_x * eps_x);
-                double lambda11 = -Kappa
-                                  * (4 * dHat * dHat * log(I2) * log(I2)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-                double lambda12 = -Kappa
-                                  * (4 * dHat * dHat * log(I2) * log(I2)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-#elif (RANK == 4)
-                double lambda10 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 4)
-                                     * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                                  / (eps_x * eps_x);
-                double lambda11 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 4)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-                double lambda12 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 4)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-#elif (RANK == 6)
-                double lambda10 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 6)
-                                     * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                                  / (eps_x * eps_x);
-                double lambda11 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 6)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-                double lambda12 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 6)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-#endif
-                __GEIGEN__::Matrix3x3d Tx, Ty, Tz;
-                __GEIGEN__::__set_Mat_val(Tx, 0, 0, 0, 0, 0, 1, 0, -1, 0);
-                __GEIGEN__::__set_Mat_val(Ty, 0, 0, -1, 0, 0, 0, 1, 0, 0);
-                __GEIGEN__::__set_Mat_val(Tz, 0, 1, 0, -1, 0, 0, 0, 0, 0);
-
-                __GEIGEN__::Vector9 q11 = __GEIGEN__::__Mat3x3_to_vec9_double(
-                    __GEIGEN__::__M_Mat_multiply(Tx, g1));
-                __GEIGEN__::__normalized_vec9_double(q11);
-                __GEIGEN__::Vector9 q12 = __GEIGEN__::__Mat3x3_to_vec9_double(
-                    __GEIGEN__::__M_Mat_multiply(Tz, g1));
-                __GEIGEN__::__normalized_vec9_double(q12);
-
-                __GEIGEN__::Matrix9x9d projectedH;
-                __GEIGEN__::__init_Mat9x9(projectedH, 0);
-
-                __GEIGEN__::Matrix9x9d M9_temp = __GEIGEN__::__v9_vec9_toMat9x9(q11, q11);
-                M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda11);
-                projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
-
-                M9_temp    = __GEIGEN__::__v9_vec9_toMat9x9(q12, q12);
-                M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda12);
-                projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
-
-#if (RANK == 1)
-                double lambda20 = -Kappa
-                                  * (2 * I1 * dHat * dHat * (I1 - 2 * eps_x)
-                                     * (6 * I2 + 2 * I2 * log(I2) - 7 * I2 * I2
-                                        - 6 * I2 * I2 * log(I2) + 1))
-                                  / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-                double lambda20 =
-                    Kappa
-                    * (4 * I1 * dHat * dHat * (I1 - 2 * eps_x)
-                       * (4 * I2 + log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                          + 6 * I2 * log(I2) - 2 * I2 * I2
-                          + I2 * log(I2) * log(I2) - 7 * I2 * I2 * log(I2) - 2))
-                    / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double lambda20 =
-                    Kappa
-                    * (4 * I1 * dHat * dHat * log(I2) * log(I2) * (I1 - 2 * eps_x)
-                       * (24 * I2 + 2 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                          + 12 * I2 * log(I2) - 12 * I2 * I2
-                          + I2 * log(I2) * log(I2) - 14 * I2 * I2 * log(I2) - 12))
-                    / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double lambda20 =
-                    Kappa
-                    * (4 * I1 * dHat * dHat * pow(log(I2), 4) * (I1 - 2 * eps_x)
-                       * (60 * I2 + 3 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                          + 18 * I2 * log(I2) - 30 * I2 * I2
-                          + I2 * log(I2) * log(I2) - 21 * I2 * I2 * log(I2) - 30))
-                    / (I2 * (eps_x * eps_x));
-#endif
-
-#if (RANK == 1)
-                double lambdag1g = Kappa * 4 * c * F.m[2][2]
-                                   * ((2 * dHat * dHat * (I1 - eps_x) * (I2 - 1)
-                                       * (I2 + 2 * I2 * log(I2) - 1))
-                                      / (I2 * eps_x * eps_x));
-#elif (RANK == 2)
-                double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                                   * (4 * dHat * dHat * log(I2) * (I1 - eps_x)
-                                      * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                                   / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                                   * (4 * dHat * dHat * pow(log(I2), 3) * (I1 - eps_x)
-                                      * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                                   / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                                   * (4 * dHat * dHat * pow(log(I2), 5) * (I1 - eps_x)
-                                      * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                                   / (I2 * (eps_x * eps_x));
-#endif
-                Eigen::Matrix2d FMat2;
-                FMat2 << lambda10, lambdag1g, lambdag1g, lambda20;
-                makePDGeneral<double, 2>(FMat2);
-                projectedH.m[4][4] += FMat2(0, 0);
-                projectedH.m[4][8] += FMat2(0, 1);
-                projectedH.m[8][4] += FMat2(1, 0);
-                projectedH.m[8][8] += FMat2(1, 1);
-
-                //__GEIGEN__::Matrix9x12d PFPxTransPos = __GEIGEN__::__Transpose12x9(PFPx);
-                __GEIGEN__::Matrix12x12d Hessian;  // = __GEIGEN__::__M12x9_M9x12_Multiply(__GEIGEN__::__M12x9_M9x9_Multiply(PFPx, projectedH), PFPxTransPos);
-                __GEIGEN__::__M12x9_S9x9_MT9x12_Multiply(PFPx, projectedH, Hessian);
-                int Hidx = matIndex[idx];  //int Hidx = atomicAdd(_cpNum + 4, 1);
-
-                uint4 global_index =
-                    make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-
-                int triplet_id_offset = Hidx * M12_Off;
-                write_triplet<12, 12>(
-                    triplet_values, row_ids, col_ids, &(global_index.x), Hessian.m, triplet_id_offset);
+                _calBarrierGH_mollified(1, MMCVIDI, _vertexes, _rest_vertexes,
+                                        triplet_values, row_ids, col_ids, matIndex[idx],
+                                        dHat, dHat_sqrt, Kappa);
             }
             else
             {
-#ifdef NEWF
                 double dis;
                 _d_PP(_vertexes[v0I], _vertexes[MMCVIDI.y], dis);
-                dis                            = sqrt(dis);
-                double              d_hat_sqrt = sqrt(dHat);
-                __GEIGEN__::Vector6 PFPxT;
-                pFpx_pp2(_vertexes[v0I], _vertexes[MMCVIDI.y], d_hat_sqrt, PFPxT);
-                double I5  = pow(dis / d_hat_sqrt, 2);
-                double fnn = dis / d_hat_sqrt;
+                dis = sqrt(dis);
+                double c[6];
+                pFpx_pp2_vec6(_vertexes[v0I], _vertexes[MMCVIDI.y], dHat_sqrt, c);
+                const double fnn     = dis / dHat_sqrt;
+                const double I5      = fnn * fnn;
+                const double pk1     = _barrier_pp_pk1(fnn, I5, Kappa, dHat);
+                const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-#if (RANK == 1)
-                double flatten_pk1 =
-                    fnn * 2 * Kappa
-                    * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5;
-#elif (RANK == 2)
-                double flatten_pk1 = fnn * 2
-                                     * (2 * Kappa * dHat * dHat * log(I5)
-                                        * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                                     / I5;
-#elif (RANK == 3)
-                double flatten_pk1 = fnn * -2
-                                     * (Kappa * dHat * dHat * log(I5) * log(I5)
-                                        * (I5 - 1) * (3 * I5 + 2 * I5 * log(I5) - 3))
-                                     / I5;
-#elif (RANK == 4)
-                double flatten_pk1 =
-                    fnn
-                    * (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                    / I5;
-#elif (RANK == 5)
-                double flatten_pk1 =
-                    fnn * -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                    / I5;
-#elif (RANK == 6)
-                double flatten_pk1 =
-                    fnn
-                    * (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                    / I5;
-#endif
+                _gfxAdd(v0I, 0, c[0] * pk1);
+                _gfxAdd(v0I, 1, c[1] * pk1);
+                _gfxAdd(v0I, 2, c[2] * pk1);
+                _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
+                _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
+                _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
 
-                __GEIGEN__::Vector6 gradient_vec =
-                    __GEIGEN__::__s_vec6_multiply(PFPxT, flatten_pk1);
-
-#else
-                double3 v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[v0I]);
-                double3 Ds  = v0;
-                double  dis = __GEIGEN__::__norm(v0);
-                //if (dis > dHat_sqrt) return;
-                double3 vec_normal =
-                    __GEIGEN__::__normalized(make_double3(-v0.x, -v0.y, -v0.z));
-                double3 target = make_double3(0, 1, 0);
-                double3 vec    = __GEIGEN__::__v_vec_cross(vec_normal, target);
-                double  cos    = __GEIGEN__::__v_vec_dot(vec_normal, target);
-                __GEIGEN__::Matrix3x3d rotation;
-                __GEIGEN__::__set_Mat_val(rotation, 1, 0, 0, 0, 1, 0, 0, 0, 1);
-                __GEIGEN__::Vector6 PDmPx;
-                if(cos + 1 == 0)
-                {
-                    rotation.m[0][0] = -1;
-                    rotation.m[1][1] = -1;
-                }
-                else
-                {
-                    __GEIGEN__::Matrix3x3d cross_vec;
-                    __GEIGEN__::__set_Mat_val(
-                        cross_vec, 0, -vec.z, vec.y, vec.z, 0, -vec.x, -vec.y, vec.x, 0);
-
-                    rotation = __GEIGEN__::__Mat_add(
-                        rotation,
-                        __GEIGEN__::__Mat_add(cross_vec,
-                                              __GEIGEN__::__S_Mat_multiply(
-                                                  __GEIGEN__::__M_Mat_multiply(cross_vec, cross_vec),
-                                                  1.0 / (1 + cos))));
-                }
-
-                double3 pos0 = __GEIGEN__::__add(
-                    _vertexes[v0I],
-                    __GEIGEN__::__s_vec_multiply(vec_normal, dHat_sqrt - dis));
-                double3 rotate_uv0 = __GEIGEN__::__M_v_multiply(rotation, pos0);
-                double3 rotate_uv1 =
-                    __GEIGEN__::__M_v_multiply(rotation, _vertexes[MMCVIDI.y]);
-
-                double uv0 = rotate_uv0.y;
-                double uv1 = rotate_uv1.y;
-
-                double u0    = uv1 - uv0;
-                double Dm    = u0;  //PFPx
-                double DmInv = 1 / u0;
-
-                double3 F  = __GEIGEN__::__s_vec_multiply(Ds, DmInv);
-                double  I5 = __GEIGEN__::__squaredNorm(F);
-
-                double3 tmp = F;
-
-#if (RANK == 1)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-#elif (RANK == 2)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                        / I5);
-
-#elif (RANK == 3)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                           * (3 * I5 + 2 * I5 * log(I5) - 3))
-                        / I5);
-#elif (RANK == 4)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                        / I5);
-#elif (RANK == 5)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                           * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                        / I5);
-#elif (RANK == 6)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                        / I5);
-#endif
-                __GEIGEN__::Matrix3x6d PFPx = __computePFDsPX3D_3x6_double(DmInv);
-
-                __GEIGEN__::Vector6 gradient_vec =
-                    __GEIGEN__::__M6x3_v3_multiply(__GEIGEN__::__Transpose3x6(PFPx), flatten_pk1);
-#endif
-
-
-                {
-                    _gfxAdd(v0I, 0, gradient_vec.v[0]);
-                    _gfxAdd(v0I, 1, gradient_vec.v[1]);
-                    _gfxAdd(v0I, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                }
-
-#if (RANK == 1)
-                double lambda0 = Kappa
-                                 * (2 * dHat * dHat
-                                    * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5
-                                       - 6 * I5 * I5 * log(I5) + 1))
-                                 / I5;
-                if(dis * dis < gassThreshold * dHat)
-                {
-                    double lambda1 =
-                        Kappa
-                        * (2 * dHat * dHat
-                           * (6 * gassThreshold + 2 * gassThreshold * log(gassThreshold)
-                              - 7 * gassThreshold * gassThreshold
-                              - 6 * gassThreshold * gassThreshold * log(gassThreshold) + 1))
-                        / gassThreshold;
-                    lambda0 = lambda1;
-                }
-#elif (RANK == 2)
-                double lambda0 =
-                    -(4 * Kappa * dHat * dHat
-                      * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 6 * I5 * log(I5) - 2 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                    / I5;
-                if(dis * dis < gassThreshold * dHat)
-                {
-                    double lambda1 =
-                        -(4 * Kappa * dHat * dHat
-                          * (4 * gassThreshold + log(gassThreshold)
-                             - 3 * gassThreshold * gassThreshold
-                                   * log(gassThreshold) * log(gassThreshold)
-                             + 6 * gassThreshold * log(gassThreshold) - 2 * gassThreshold * gassThreshold
-                             + gassThreshold * log(gassThreshold) * log(gassThreshold)
-                             - 7 * gassThreshold * gassThreshold * log(gassThreshold) - 2))
-                        / gassThreshold;
-                    lambda0 = lambda1;
-                }
-#elif (RANK == 3)
-                double lambda0 =
-                    (2 * Kappa * dHat * dHat * log(I5)
-                     * (24 * I5 + 3 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                        + 18 * I5 * log(I5) - 12 * I5 * I5
-                        + 2 * I5 * log(I5) * log(I5) - 21 * I5 * I5 * log(I5) - 12))
-                    / I5;
-#elif (RANK == 4)
-                double lambda0 =
-                    -(4 * Kappa * dHat * dHat * log(I5) * log(I5)
-                      * (24 * I5 + 2 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 12 * I5 * log(I5) - 12 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 14 * I5 * I5 * log(I5) - 12))
-                    / I5;
-#elif (RANK == 5)
-                double lambda0 =
-                    (2 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (80 * I5 + 5 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                        + 30 * I5 * log(I5) - 40 * I5 * I5
-                        + 2 * I5 * log(I5) * log(I5) - 35 * I5 * I5 * log(I5) - 40))
-                    / I5;
-#elif (RANK == 6)
-                double lambda0 =
-                    -(4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                      * (60 * I5 + 3 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 18 * I5 * log(I5) - 30 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 21 * I5 * I5 * log(I5) - 30))
-                    / I5;
-#endif
-
-
-#ifdef NEWF
-                double                 H       = lambda0;
-                __GEIGEN__::Matrix6x6d Hessian = __GEIGEN__::__s_M6x6_Multiply(
-                    __GEIGEN__::__v6_vec6_toMat6x6(PFPxT, PFPxT), H);
-#else
-                double3 q0 = __GEIGEN__::__s_vec_multiply(F, 1 / sqrt(I5));
-
-                __GEIGEN__::Matrix3x3d H =
-                    __GEIGEN__::__S_Mat_multiply(__GEIGEN__::__v_vec_toMat(q0, q0),
-                                                 lambda0);  //lambda0 * q0 * q0.transpose();
-
-                __GEIGEN__::Matrix6x3d PFPxTransPos = __GEIGEN__::__Transpose3x6(PFPx);
-                __GEIGEN__::Matrix6x6d Hessian = __GEIGEN__::__M6x3_M3x6_Multiply(
-                    __GEIGEN__::__M6x3_M3x3_Multiply(PFPxTransPos, H), PFPx);
-#endif
-                int Hidx = matIndex[idx];  //int Hidx = atomicAdd(_cpNum + 2, 1);
-
-                //H6x6[Hidx]    = Hessian;
-                uint2 global_index = make_uint2(v0I, MMCVIDI.y);
-                //D2Index[Hidx]      = global_index;
-
-                int triplet_id_offset = Hidx * M6_Off + offset3 * M9_Off + offset4 * M12_Off;
-                write_triplet<6, 6>(
-                    triplet_values, row_ids, col_ids, &(global_index.x), Hessian.m, triplet_id_offset);
+                const int   Hidx         = matIndex[idx];
+                const uint2 global_index = make_uint2(v0I, MMCVIDI.y);
+                const int   triplet_off  = Hidx * M6_Off + offset3 * M9_Off + offset4 * M12_Off;
+                write_rank1_triplet<6>(triplet_values, row_ids, col_ids, &(global_index.x), c, lambda0, triplet_off);
             }
         }
         else if(MMCVIDI.w < 0)
@@ -4369,815 +3985,70 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 MMCVIDI.y = -MMCVIDI.y - 1;
                 MMCVIDI.x = v0I;
                 MMCVIDI.w = -MMCVIDI.w - 1;
-                double3 v0 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.x]);
-                double3 v1 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.y]);
-                double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
-                double I1 = c * c;
-                if(I1 == 0)
-                {   // slots already reserved at emission -> deposit zeros, not garbage
-                    uint4 gidx = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-                    write_zero_triplet12(triplet_values, row_ids, col_ids, gidx,
-                                         matIndex[idx] * M12_Off);
-                    return;
-                }
-                double dis;
-                _d_PE(_vertexes[MMCVIDI.x],
-                      _vertexes[MMCVIDI.y],
-                      _vertexes[MMCVIDI.z],
-                      dis);
-                double I2 = dis / dHat;
-                dis       = sqrt(dis);
-
-                __GEIGEN__::Matrix3x3d F;
-                __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
-                double3 n1 = make_double3(0, 1, 0);
-                double3 n2 = make_double3(0, 0, 1);
-
-                double eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x],
-                                            _rest_vertexes[MMCVIDI.w],
-                                            _rest_vertexes[MMCVIDI.y],
-                                            _rest_vertexes[MMCVIDI.z]);
-
-                __GEIGEN__::Matrix3x3d g1, g2;
-
-                __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g1);
-                nn = __GEIGEN__::__v_vec_toMat(n2, n2);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g2);
-
-                __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
-                __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
-
-                __GEIGEN__::Matrix12x9d PFPx;
-                pFpx_ppe(_vertexes[MMCVIDI.x],
-                         _vertexes[MMCVIDI.y],
-                         _vertexes[MMCVIDI.z],
-                         _vertexes[MMCVIDI.w],
-                         dHat_sqrt,
-                         PFPx);
-
-#if (RANK == 1)
-                double p1 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-                double p2 = Kappa * 2
-                            * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1)
-                               * (I2 + 2 * I2 * log(I2) - 1))
-                            / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * log(I2) * log(I2)
-                               * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                            / (I2 * (eps_x * eps_x));
-#endif
-                __GEIGEN__::Vector9 flatten_pk1 =
-                    __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
-                                       __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
-                __GEIGEN__::Vector12 gradient_vec =
-                    __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-
-                {
-                    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-                }
-
-#if (RANK == 1)
-                double lambda10 =
-                    Kappa * (4 * dHat * dHat * log(I2) * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                    / (eps_x * eps_x);
-                double lambda11 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-                double lambda12 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-#elif (RANK == 2)
-                double lambda10 = -Kappa
-                                  * (4 * dHat * dHat * log(I2) * log(I2)
-                                     * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                                  / (eps_x * eps_x);
-                double lambda11 = -Kappa
-                                  * (4 * dHat * dHat * log(I2) * log(I2)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-                double lambda12 = -Kappa
-                                  * (4 * dHat * dHat * log(I2) * log(I2)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-#elif (RANK == 4)
-                double lambda10 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 4)
-                                     * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                                  / (eps_x * eps_x);
-                double lambda11 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 4)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-                double lambda12 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 4)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-#elif (RANK == 6)
-                double lambda10 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 6)
-                                     * (I2 - 1) * (I2 - 1) * (3 * I1 - eps_x))
-                                  / (eps_x * eps_x);
-                double lambda11 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 6)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-                double lambda12 = -Kappa
-                                  * (4 * dHat * dHat * pow(log(I2), 6)
-                                     * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                                  / (eps_x * eps_x);
-#endif
-                __GEIGEN__::Matrix3x3d Tx, Ty, Tz;
-                __GEIGEN__::__set_Mat_val(Tx, 0, 0, 0, 0, 0, 1, 0, -1, 0);
-                __GEIGEN__::__set_Mat_val(Ty, 0, 0, -1, 0, 0, 0, 1, 0, 0);
-                __GEIGEN__::__set_Mat_val(Tz, 0, 1, 0, -1, 0, 0, 0, 0, 0);
-
-                __GEIGEN__::Vector9 q11 = __GEIGEN__::__Mat3x3_to_vec9_double(
-                    __GEIGEN__::__M_Mat_multiply(Tx, g1));
-                __GEIGEN__::__normalized_vec9_double(q11);
-                __GEIGEN__::Vector9 q12 = __GEIGEN__::__Mat3x3_to_vec9_double(
-                    __GEIGEN__::__M_Mat_multiply(Tz, g1));
-                __GEIGEN__::__normalized_vec9_double(q12);
-
-                __GEIGEN__::Matrix9x9d projectedH;
-                __GEIGEN__::__init_Mat9x9(projectedH, 0);
-
-                __GEIGEN__::Matrix9x9d M9_temp = __GEIGEN__::__v9_vec9_toMat9x9(q11, q11);
-                M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda11);
-                projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
-
-                M9_temp    = __GEIGEN__::__v9_vec9_toMat9x9(q12, q12);
-                M9_temp    = __GEIGEN__::__S_Mat9x9_multiply(M9_temp, lambda12);
-                projectedH = __GEIGEN__::__Mat9x9_add(projectedH, M9_temp);
-
-#if (RANK == 1)
-                double lambda20 = -Kappa
-                                  * (2 * I1 * dHat * dHat * (I1 - 2 * eps_x)
-                                     * (6 * I2 + 2 * I2 * log(I2) - 7 * I2 * I2
-                                        - 6 * I2 * I2 * log(I2) + 1))
-                                  / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-                double lambda20 =
-                    Kappa
-                    * (4 * I1 * dHat * dHat * (I1 - 2 * eps_x)
-                       * (4 * I2 + log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                          + 6 * I2 * log(I2) - 2 * I2 * I2
-                          + I2 * log(I2) * log(I2) - 7 * I2 * I2 * log(I2) - 2))
-                    / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double lambda20 =
-                    Kappa
-                    * (4 * I1 * dHat * dHat * log(I2) * log(I2) * (I1 - 2 * eps_x)
-                       * (24 * I2 + 2 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                          + 12 * I2 * log(I2) - 12 * I2 * I2
-                          + I2 * log(I2) * log(I2) - 14 * I2 * I2 * log(I2) - 12))
-                    / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double lambda20 =
-                    Kappa
-                    * (4 * I1 * dHat * dHat * pow(log(I2), 4) * (I1 - 2 * eps_x)
-                       * (60 * I2 + 3 * log(I2) - 3 * I2 * I2 * log(I2) * log(I2)
-                          + 18 * I2 * log(I2) - 30 * I2 * I2
-                          + I2 * log(I2) * log(I2) - 21 * I2 * I2 * log(I2) - 30))
-                    / (I2 * (eps_x * eps_x));
-#endif
-
-#if (RANK == 1)
-                double lambdag1g = Kappa * 4 * c * F.m[2][2]
-                                   * ((2 * dHat * dHat * (I1 - eps_x) * (I2 - 1)
-                                       * (I2 + 2 * I2 * log(I2) - 1))
-                                      / (I2 * eps_x * eps_x));
-#elif (RANK == 2)
-                double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                                   * (4 * dHat * dHat * log(I2) * (I1 - eps_x)
-                                      * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                                   / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                                   * (4 * dHat * dHat * pow(log(I2), 3) * (I1 - eps_x)
-                                      * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                                   / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double lambdag1g = -Kappa * 4 * c * F.m[2][2]
-                                   * (4 * dHat * dHat * pow(log(I2), 5) * (I1 - eps_x)
-                                      * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                                   / (I2 * (eps_x * eps_x));
-#endif
-                Eigen::Matrix2d FMat2;
-                FMat2 << lambda10, lambdag1g, lambdag1g, lambda20;
-                makePDGeneral<double, 2>(FMat2);
-                projectedH.m[4][4] += FMat2(0, 0);
-                projectedH.m[4][8] += FMat2(0, 1);
-                projectedH.m[8][4] += FMat2(1, 0);
-                projectedH.m[8][8] += FMat2(1, 1);
-
-                //__GEIGEN__::Matrix9x12d PFPxTransPos = __GEIGEN__::__Transpose12x9(PFPx);
-                __GEIGEN__::Matrix12x12d Hessian;  // = __GEIGEN__::__M12x9_M9x12_Multiply(__GEIGEN__::__M12x9_M9x9_Multiply(PFPx, projectedH), PFPxTransPos);
-                __GEIGEN__::__M12x9_S9x9_MT9x12_Multiply(PFPx, projectedH, Hessian);
-                int Hidx = matIndex[idx];  //int Hidx = atomicAdd(_cpNum + 4, 1);
-
-                uint4 global_index =
-                    make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-
-                int triplet_id_offset = Hidx * M12_Off;
-                write_triplet<12, 12>(
-                    triplet_values, row_ids, col_ids, &(global_index.x), Hessian.m, triplet_id_offset);
+                _calBarrierGH_mollified(2, MMCVIDI, _vertexes, _rest_vertexes,
+                                        triplet_values, row_ids, col_ids, matIndex[idx],
+                                        dHat, dHat_sqrt, Kappa);
             }
             else
             {
-#ifdef NEWF
                 double dis;
                 _d_PE(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], dis);
-                dis                               = sqrt(dis);
-                double                 d_hat_sqrt = sqrt(dHat);
-                __GEIGEN__::Matrix9x4d PFPxT;
-                pFpx_pe2(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], d_hat_sqrt, PFPxT);
-                double              I5 = pow(dis / d_hat_sqrt, 2);
-                __GEIGEN__::Vector4 fnn;
-                fnn.v[0] = fnn.v[1] = fnn.v[2] = 0;  // = fnn.v[3] = fnn.v[4] = 1;
-                fnn.v[3] = dis / d_hat_sqrt;
-                //__GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(fnn, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-                __GEIGEN__::Vector4 q0;
-                q0.v[0] = q0.v[1] = q0.v[2] = 0;
-                q0.v[3]                     = 1;
-                __GEIGEN__::Matrix4x4d H;
-                //__GEIGEN__::__init_Mat4x4_val(H, 0);
-#if (RANK == 1)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-#elif (RANK == 2)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                        / I5);
-#elif (RANK == 3)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                           * (3 * I5 + 2 * I5 * log(I5) - 3))
-                        / I5);
-#elif (RANK == 4)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                        / I5);
-#elif (RANK == 5)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                           * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                        / I5);
-#elif (RANK == 6)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                        / I5);
-#endif
+                dis = sqrt(dis);
+                double c[9];
+                pFpx_pe2_col3(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], dHat_sqrt, c);
+                const double fnn     = dis / dHat_sqrt;
+                const double I5      = fnn * fnn;
+                const double pk1     = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
+                const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-                __GEIGEN__::Vector9 gradient_vec =
-                    __GEIGEN__::__M9x4_v4_multiply(PFPxT, flatten_pk1);
-#else
+                _gfxAdd(v0I, 0, c[0] * pk1);
+                _gfxAdd(v0I, 1, c[1] * pk1);
+                _gfxAdd(v0I, 2, c[2] * pk1);
+                _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
+                _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
+                _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
+                _gfxAdd(MMCVIDI.z, 0, c[6] * pk1);
+                _gfxAdd(MMCVIDI.z, 1, c[7] * pk1);
+                _gfxAdd(MMCVIDI.z, 2, c[8] * pk1);
 
-                double3 v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[v0I]);
-                double3 v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[v0I]);
-
-
-                __GEIGEN__::Matrix3x2d Ds;
-                __GEIGEN__::__set_Mat3x2_val_column(Ds, v0, v1);
-
-                double3 triangle_normal =
-                    __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(v0, v1));
-                double3 target = make_double3(0, 1, 0);
-
-                double3 vec = __GEIGEN__::__v_vec_cross(triangle_normal, target);
-                double cos = __GEIGEN__::__v_vec_dot(triangle_normal, target);
-
-                double3 edge_normal = __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z]),
-                    triangle_normal));
-                double dis = __GEIGEN__::__v_vec_dot(
-                    __GEIGEN__::__minus(_vertexes[v0I], _vertexes[MMCVIDI.y]), edge_normal);
-
-                __GEIGEN__::Matrix3x3d rotation;
-                __GEIGEN__::__set_Mat_val(rotation, 1, 0, 0, 0, 1, 0, 0, 0, 1);
-
-                __GEIGEN__::Matrix9x4d PDmPx;
-
-                if(cos + 1 == 0)
-                {
-                    rotation.m[0][0] = -1;
-                    rotation.m[1][1] = -1;
-                }
-                else
-                {
-                    __GEIGEN__::Matrix3x3d cross_vec;
-                    __GEIGEN__::__set_Mat_val(
-                        cross_vec, 0, -vec.z, vec.y, vec.z, 0, -vec.x, -vec.y, vec.x, 0);
-
-                    rotation = __GEIGEN__::__Mat_add(
-                        rotation,
-                        __GEIGEN__::__Mat_add(cross_vec,
-                                              __GEIGEN__::__S_Mat_multiply(
-                                                  __GEIGEN__::__M_Mat_multiply(cross_vec, cross_vec),
-                                                  1.0 / (1 + cos))));
-                }
-
-                double3 pos0 = __GEIGEN__::__add(
-                    _vertexes[v0I],
-                    __GEIGEN__::__s_vec_multiply(edge_normal, dHat_sqrt - dis));
-
-                double3 rotate_uv0 = __GEIGEN__::__M_v_multiply(rotation, pos0);
-                double3 rotate_uv1 =
-                    __GEIGEN__::__M_v_multiply(rotation, _vertexes[MMCVIDI.y]);
-                double3 rotate_uv2 =
-                    __GEIGEN__::__M_v_multiply(rotation, _vertexes[MMCVIDI.z]);
-                double3 rotate_normal = __GEIGEN__::__M_v_multiply(rotation, edge_normal);
-
-                double2 uv0    = make_double2(rotate_uv0.x, rotate_uv0.z);
-                double2 uv1    = make_double2(rotate_uv1.x, rotate_uv1.z);
-                double2 uv2    = make_double2(rotate_uv2.x, rotate_uv2.z);
-                double2 normal = make_double2(rotate_normal.x, rotate_normal.z);
-
-                double2 u0 = __GEIGEN__::__minus_v2(uv1, uv0);
-                double2 u1 = __GEIGEN__::__minus_v2(uv2, uv0);
-
-                __GEIGEN__::Matrix2x2d Dm;
-
-                __GEIGEN__::__set_Mat2x2_val_column(Dm, u0, u1);
-
-                __GEIGEN__::Matrix2x2d DmInv;
-                __GEIGEN__::__Inverse2x2(Dm, DmInv);
-
-                __GEIGEN__::Matrix3x2d F = __GEIGEN__::__M3x2_M2x2_Multiply(Ds, DmInv);
-
-                double3 FxN = __GEIGEN__::__M3x2_v2_multiply(F, normal);
-                double  I5  = __GEIGEN__::__squaredNorm(FxN);
-
-                __GEIGEN__::Matrix3x2d fnn;
-
-                __GEIGEN__::Matrix2x2d nn = __GEIGEN__::__v2_vec2_toMat2x2(normal, normal);
-
-                fnn = __GEIGEN__::__M3x2_M2x2_Multiply(F, nn);
-
-                __GEIGEN__::Vector6 tmp = __GEIGEN__::__Mat3x2_to_vec6_double(fnn);
-
-#if (RANK == 1)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-#elif (RANK == 2)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                        / I5);
-#elif (RANK == 3)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                           * (3 * I5 + 2 * I5 * log(I5) - 3))
-                        / I5);
-#elif (RANK == 4)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                        / I5);
-#elif (RANK == 5)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                           * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                        / I5);
-#elif (RANK == 6)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                        / I5);
-#endif
-
-                __GEIGEN__::Matrix6x9d PFPx = __computePFDsPX3D_6x9_double(DmInv);
-
-                __GEIGEN__::Vector9 gradient_vec =
-                    __GEIGEN__::__M9x6_v6_multiply(__GEIGEN__::__Transpose6x9(PFPx), flatten_pk1);
-#endif
-
-                {
-                    _gfxAdd(v0I, 0, gradient_vec.v[0]);
-                    _gfxAdd(v0I, 1, gradient_vec.v[1]);
-                    _gfxAdd(v0I, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                }
-
-#if (RANK == 1)
-                double lambda0 = Kappa
-                                 * (2 * dHat * dHat
-                                    * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5
-                                       - 6 * I5 * I5 * log(I5) + 1))
-                                 / I5;
-                if(dis * dis < gassThreshold * dHat)
-                {
-                    double lambda1 =
-                        Kappa
-                        * (2 * dHat * dHat
-                           * (6 * gassThreshold + 2 * gassThreshold * log(gassThreshold)
-                              - 7 * gassThreshold * gassThreshold
-                              - 6 * gassThreshold * gassThreshold * log(gassThreshold) + 1))
-                        / gassThreshold;
-                    lambda0 = lambda1;
-                }
-#elif (RANK == 2)
-                double lambda0 =
-                    -(4 * Kappa * dHat * dHat
-                      * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 6 * I5 * log(I5) - 2 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                    / I5;
-                if(dis * dis < gassThreshold * dHat)
-                {
-                    double lambda1 =
-                        -(4 * Kappa * dHat * dHat
-                          * (4 * gassThreshold + log(gassThreshold)
-                             - 3 * gassThreshold * gassThreshold
-                                   * log(gassThreshold) * log(gassThreshold)
-                             + 6 * gassThreshold * log(gassThreshold) - 2 * gassThreshold * gassThreshold
-                             + gassThreshold * log(gassThreshold) * log(gassThreshold)
-                             - 7 * gassThreshold * gassThreshold * log(gassThreshold) - 2))
-                        / gassThreshold;
-                    lambda0 = lambda1;
-                }
-#elif (RANK == 3)
-                double lambda0 =
-                    (2 * Kappa * dHat * dHat * log(I5)
-                     * (24 * I5 + 3 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                        + 18 * I5 * log(I5) - 12 * I5 * I5
-                        + 2 * I5 * log(I5) * log(I5) - 21 * I5 * I5 * log(I5) - 12))
-                    / I5;
-#elif (RANK == 4)
-                double lambda0 =
-                    -(4 * Kappa * dHat * dHat * log(I5) * log(I5)
-                      * (24 * I5 + 2 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 12 * I5 * log(I5) - 12 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 14 * I5 * I5 * log(I5) - 12))
-                    / I5;
-#elif (RANK == 5)
-                double lambda0 =
-                    (2 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (80 * I5 + 5 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                        + 30 * I5 * log(I5) - 40 * I5 * I5
-                        + 2 * I5 * log(I5) * log(I5) - 35 * I5 * I5 * log(I5) - 40))
-                    / I5;
-#elif (RANK == 6)
-                double lambda0 =
-                    -(4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                      * (60 * I5 + 3 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 18 * I5 * log(I5) - 30 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 21 * I5 * I5 * log(I5) - 30))
-                    / I5;
-#endif
-
-
-#ifdef NEWF
-                H = __GEIGEN__::__S_Mat4x4_multiply(
-                    __GEIGEN__::__v4_vec4_toMat4x4(q0, q0), lambda0);
-
-                __GEIGEN__::Matrix9x9d Hessian;  // = __GEIGEN__::__M9x4_M4x9_Multiply(__GEIGEN__::__M9x4_M4x4_Multiply(PFPxT, H), __GEIGEN__::__Transpose9x4(PFPxT));
-                __GEIGEN__::__M9x4_S4x4_MT4x9_Multiply(PFPxT, H, Hessian);
-#else
-
-                __GEIGEN__::Vector6 q0 = __GEIGEN__::__Mat3x2_to_vec6_double(fnn);
-
-                q0 = __GEIGEN__::__s_vec6_multiply(q0, 1.0 / sqrt(I5));
-
-                __GEIGEN__::Matrix6x6d H;
-                __GEIGEN__::__init_Mat6x6(H, 0);
-
-                H = __GEIGEN__::__S_Mat6x6_multiply(
-                    __GEIGEN__::__v6_vec6_toMat6x6(q0, q0), lambda0);
-
-                __GEIGEN__::Matrix9x6d PFPxTransPos = __GEIGEN__::__Transpose6x9(PFPx);
-                __GEIGEN__::Matrix9x9d Hessian = __GEIGEN__::__M9x6_M6x9_Multiply(
-                    __GEIGEN__::__M9x6_M6x6_Multiply(PFPxTransPos, H), PFPx);
-#endif
-                int Hidx = matIndex[idx];  //int Hidx = atomicAdd(_cpNum + 3, 1);
-
-                //H9x9[Hidx]    = Hessian;
-
-                uint3 global_index = make_uint3(v0I, MMCVIDI.y, MMCVIDI.z);
-
-                //D3Index[Hidx] = global_index;
-
-                int triplet_id_offset = Hidx * M9_Off + offset4 * M12_Off;
-                write_triplet<9, 9>(
-                    triplet_values, row_ids, col_ids, &(global_index.x), Hessian.m, triplet_id_offset);
+                const int   Hidx         = matIndex[idx];
+                const uint3 global_index = make_uint3(v0I, MMCVIDI.y, MMCVIDI.z);
+                const int   triplet_off  = Hidx * M9_Off + offset4 * M12_Off;
+                write_rank1_triplet<9>(triplet_values, row_ids, col_ids, &(global_index.x), c, lambda0, triplet_off);
             }
         }
         else
         {
-#ifdef NEWF
             double dis;
-            _d_PT(_vertexes[v0I],
-                  _vertexes[MMCVIDI.y],
-                  _vertexes[MMCVIDI.z],
-                  _vertexes[MMCVIDI.w],
-                  dis);
-            dis                                = sqrt(dis);
-            double                  d_hat_sqrt = sqrt(dHat);
-            __GEIGEN__::Matrix12x9d PFPxT;
-            pFpx_pt2(_vertexes[v0I],
-                     _vertexes[MMCVIDI.y],
-                     _vertexes[MMCVIDI.z],
-                     _vertexes[MMCVIDI.w],
-                     d_hat_sqrt,
-                     PFPxT);
-            double              I5 = pow(dis / d_hat_sqrt, 2);
-            __GEIGEN__::Vector9 tmp;
-            tmp.v[0] = tmp.v[1] = tmp.v[2] = tmp.v[3] = tmp.v[4] = tmp.v[5] =
-                tmp.v[6] = tmp.v[7] = 0;
-            tmp.v[8]                = dis / d_hat_sqrt;
+            _d_PT(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dis);
+            dis = sqrt(dis);
+            double c[12];
+            pFpx_pt2_col8(_vertexes[v0I], _vertexes[MMCVIDI.y],
+                          _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, c);
+            const double fnn     = dis / dHat_sqrt;
+            const double I5      = fnn * fnn;
+            const double pk1     = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
+            const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-            __GEIGEN__::Vector9 q0;
-            q0.v[0] = q0.v[1] = q0.v[2] = q0.v[3] = q0.v[4] = q0.v[5] =
-                q0.v[6] = q0.v[7] = 0;
-            q0.v[8]               = 1;
+            _gfxAdd(v0I, 0, c[0] * pk1);
+            _gfxAdd(v0I, 1, c[1] * pk1);
+            _gfxAdd(v0I, 2, c[2] * pk1);
+            _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
+            _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
+            _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
+            _gfxAdd(MMCVIDI.z, 0, c[6] * pk1);
+            _gfxAdd(MMCVIDI.z, 1, c[7] * pk1);
+            _gfxAdd(MMCVIDI.z, 2, c[8] * pk1);
+            _gfxAdd(MMCVIDI.w, 0, c[9] * pk1);
+            _gfxAdd(MMCVIDI.w, 1, c[10] * pk1);
+            _gfxAdd(MMCVIDI.w, 2, c[11] * pk1);
 
-            __GEIGEN__::Matrix9x9d H;
-            //__GEIGEN__::__init_Mat9x9(H, 0);
-#else
-            double3 v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[v0I]);
-            double3 v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[v0I]);
-            double3 v2 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[v0I]);
-
-            __GEIGEN__::Matrix3x3d Ds;
-            __GEIGEN__::__set_Mat_val_column(Ds, v0, v1, v2);
-
-            double3 normal = __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.y]),
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.y])));
-            double  dis    = __GEIGEN__::__v_vec_dot(v0, normal);
-            //if (abs(dis) > dHat_sqrt) return;
-            __GEIGEN__::Matrix12x9d PDmPx;
-            //bool is_flip = false;
-
-            if(dis > 0)
-            {
-                //is_flip = true;
-                normal = make_double3(-normal.x, -normal.y, -normal.z);
-                //pDmpx_pt_flip(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PDmPx);
-                //printf("dHat_sqrt = %f,   dis = %f\n", dHat_sqrt, dis);
-            }
-            else
-            {
-                dis = -dis;
-                //pDmpx_pt(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PDmPx);
-                //printf("dHat_sqrt = %f,   dis = %f\n", dHat_sqrt, dis);
-            }
-
-            double3 pos0 = __GEIGEN__::__add(
-                _vertexes[v0I], __GEIGEN__::__s_vec_multiply(normal, dHat_sqrt - dis));
-
-
-            double3 u0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], pos0);
-            double3 u1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], pos0);
-            double3 u2 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], pos0);
-
-            __GEIGEN__::Matrix3x3d Dm, DmInv;
-            __GEIGEN__::__set_Mat_val_column(Dm, u0, u1, u2);
-
-            __GEIGEN__::__Inverse(Dm, DmInv);
-
-            __GEIGEN__::Matrix3x3d F;  //, Ftest;
-            __GEIGEN__::__M_Mat_multiply(Ds, DmInv, F);
-            //__GEIGEN__::__M_Mat_multiply(Dm, DmInv, Ftest);
-
-            double3 FxN = __GEIGEN__::__M_v_multiply(F, normal);
-            double  I5  = __GEIGEN__::__squaredNorm(FxN);
-
-            //printf("I5 = %f,   dist/dHat_sqrt = %f\n", I5, (dis / dHat_sqrt)* (dis / dHat_sqrt));
-
-
-            __GEIGEN__::Matrix9x12d PFPx = __computePFDsPX3D_double(DmInv);
-
-            __GEIGEN__::Matrix3x3d fnn;
-
-            __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(normal, normal);
-
-            __GEIGEN__::__M_Mat_multiply(F, nn, fnn);
-
-            __GEIGEN__::Vector9 tmp = __GEIGEN__::__Mat3x3_to_vec9_double(fnn);
-#endif
-#if (RANK == 1)
-            double lambda0 =
-                Kappa
-                * (2 * dHat * dHat
-                   * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5 - 6 * I5 * I5 * log(I5) + 1))
-                / I5;
-            if(dis * dis < gassThreshold * dHat)
-            {
-                double lambda1 =
-                    Kappa
-                    * (2 * dHat * dHat
-                       * (6 * gassThreshold + 2 * gassThreshold * log(gassThreshold)
-                          - 7 * gassThreshold * gassThreshold
-                          - 6 * gassThreshold * gassThreshold * log(gassThreshold) + 1))
-                    / gassThreshold;
-                lambda0 = lambda1;
-            }
-#elif (RANK == 2)
-            double lambda0 =
-                -(4 * Kappa * dHat * dHat
-                  * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5) + 6 * I5 * log(I5)
-                     - 2 * I5 * I5 + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                / I5;
-            if(dis * dis < gassThreshold * dHat)
-            {
-                double lambda1 =
-                    -(4 * Kappa * dHat * dHat
-                      * (4 * gassThreshold + log(gassThreshold)
-                         - 3 * gassThreshold * gassThreshold * log(gassThreshold) * log(gassThreshold)
-                         + 6 * gassThreshold * log(gassThreshold) - 2 * gassThreshold * gassThreshold
-                         + gassThreshold * log(gassThreshold) * log(gassThreshold)
-                         - 7 * gassThreshold * gassThreshold * log(gassThreshold) - 2))
-                    / gassThreshold;
-                lambda0 = lambda1;
-            }
-#elif (RANK == 3)
-            double lambda0 =
-                (2 * Kappa * dHat * dHat * log(I5)
-                 * (24 * I5 + 3 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                    + 18 * I5 * log(I5) - 12 * I5 * I5
-                    + 2 * I5 * log(I5) * log(I5) - 21 * I5 * I5 * log(I5) - 12))
-                / I5;
-#elif (RANK == 4)
-            double lambda0 =
-                -(4 * Kappa * dHat * dHat * log(I5) * log(I5)
-                  * (24 * I5 + 2 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                     + 12 * I5 * log(I5) - 12 * I5 * I5 + I5 * log(I5) * log(I5)
-                     - 14 * I5 * I5 * log(I5) - 12))
-                / I5;
-#elif (RANK == 5)
-            double lambda0 =
-                (2 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                 * (80 * I5 + 5 * log(I5) - 6 * I5 * I5 * log(I5) * log(I5)
-                    + 30 * I5 * log(I5) - 40 * I5 * I5
-                    + 2 * I5 * log(I5) * log(I5) - 35 * I5 * I5 * log(I5) - 40))
-                / I5;
-#elif (RANK == 6)
-            double lambda0 =
-                -(4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                  * (60 * I5 + 3 * log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                     + 18 * I5 * log(I5) - 30 * I5 * I5 + I5 * log(I5) * log(I5)
-                     - 21 * I5 * I5 * log(I5) - 30))
-                / I5;
-#endif
-
-#if (RANK == 1)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-#elif (RANK == 2)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5);
-#elif (RANK == 3)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                       * (3 * I5 + 2 * I5 * log(I5) - 3))
-                    / I5);
-#elif (RANK == 4)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                 * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                    / I5);
-#elif (RANK == 5)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                    / I5);
-#elif (RANK == 6)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                 * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                    / I5);
-#endif
-
-#ifdef NEWF
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(PFPxT, flatten_pk1);
-#else
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(__GEIGEN__::__Transpose9x12(PFPx), flatten_pk1);
-#endif
-
-            _gfxAdd(v0I, 0, gradient_vec.v[0]);
-            _gfxAdd(v0I, 1, gradient_vec.v[1]);
-            _gfxAdd(v0I, 2, gradient_vec.v[2]);
-            _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-            _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-            _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-            _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-            _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-            _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-            _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-            _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-            _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-
-#ifdef NEWF
-
-            H = __GEIGEN__::__S_Mat9x9_multiply(__GEIGEN__::__v9_vec9_toMat9x9(q0, q0), lambda0);
-
-            __GEIGEN__::Matrix12x12d Hessian;  // = __GEIGEN__::__M12x9_M9x12_Multiply(__GEIGEN__::__M12x9_M9x9_Multiply(PFPxT, H), __GEIGEN__::__Transpose12x9(PFPxT));
-            __GEIGEN__::__M12x9_S9x9_MT9x12_Multiply(PFPxT, H, Hessian);
-#else
-
-            //__GEIGEN__::Matrix3x3d Q0;
-
-            //__GEIGEN__::Matrix3x3d fnn;
-
-            //__GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(normal, normal);
-
-            //__GEIGEN__::__M_Mat_multiply(F, nn, fnn);
-
-            __GEIGEN__::Vector9 q0 = __GEIGEN__::__Mat3x3_to_vec9_double(fnn);
-
-            q0 = __GEIGEN__::__s_vec9_multiply(q0, 1.0 / sqrt(I5));
-
-            __GEIGEN__::Matrix9x9d H = __GEIGEN__::__S_Mat9x9_multiply(
-                __GEIGEN__::__v9_vec9_toMat9x9(q0, q0), lambda0);
-
-            __GEIGEN__::Matrix12x9d PFPxTransPos = __GEIGEN__::__Transpose9x12(PFPx);
-            __GEIGEN__::Matrix12x12d Hessian = __GEIGEN__::__M12x9_M9x12_Multiply(
-                __GEIGEN__::__M12x9_M9x9_Multiply(PFPxTransPos, H), PFPx);
-#endif
-
-            int Hidx = matIndex[idx];  //int Hidx = atomicAdd(_cpNum + 4, 1);
-
-            //H12x12[Hidx]  = Hessian;
-            uint4 global_index = make_uint4(v0I, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
-            //D4Index[Hidx]         = global_index;
-            int triplet_id_offset = Hidx * M12_Off;
-            write_triplet<12, 12>(
-                triplet_values, row_ids, col_ids, &(global_index.x), Hessian.m, triplet_id_offset);
+            const int   Hidx         = matIndex[idx];
+            const uint4 global_index = make_uint4(v0I, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
+            write_rank1_triplet<12>(triplet_values, row_ids, col_ids, &(global_index.x), c, lambda0, Hidx * M12_Off);
         }
     }
 }
-
 
 __global__ void _calSelfCloseVal(const double3* _vertexes,
                                  const int4*    _collisionPair,
@@ -5565,287 +4436,59 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= number)
         return;
-    int4   MMCVIDI   = _collisionPair[idx];
-    // [multi-env per-group κ] nullptr → scalar (baseline). Before MMCVIDI mutation.
-    double Kappa = Kappa_scalar;
+    int4   MMCVIDI = _collisionPair[idx];
+    double Kappa   = Kappa_scalar;
     if(kappa_grp && p2g)
-    { int _gv = (MMCVIDI.x >= 0) ? MMCVIDI.x : (-MMCVIDI.x - 1); int _gg = p2g[_gv]; if(_gg >= 0) Kappa = kappa_grp[_gg]; }  /* [-1 guard] wildcard -> scalar */
-    double dHat_sqrt = sqrt(dHat);
-    //double dHat = dHat_sqrt * dHat_sqrt;
-    //double Kappa = 1;
+    {
+        int _gv = (MMCVIDI.x >= 0) ? MMCVIDI.x : (-MMCVIDI.x - 1);
+        int _gg = p2g[_gv];
+        if(_gg >= 0)
+            Kappa = kappa_grp[_gg];
+    }
+    const double dHat_sqrt = sqrt(dHat);
+
     if(MMCVIDI.x >= 0)
     {
         if(MMCVIDI.w >= 0)
         {
-#ifdef NEWF
             double dis;
-            _d_EE(_vertexes[MMCVIDI.x],
-                  _vertexes[MMCVIDI.y],
-                  _vertexes[MMCVIDI.z],
-                  _vertexes[MMCVIDI.w],
-                  dis);
-            dis                                = sqrt(dis);
-            double                  d_hat_sqrt = sqrt(dHat);
-            __GEIGEN__::Matrix12x9d PFPxT;
-            pFpx_ee2(_vertexes[MMCVIDI.x],
-                     _vertexes[MMCVIDI.y],
-                     _vertexes[MMCVIDI.z],
-                     _vertexes[MMCVIDI.w],
-                     d_hat_sqrt,
-                     PFPxT);
-            double              I5 = pow(dis / d_hat_sqrt, 2);
-            __GEIGEN__::Vector9 tmp;
-            tmp.v[0] = tmp.v[1] = tmp.v[2] = tmp.v[3] = tmp.v[4] = tmp.v[5] =
-                tmp.v[6] = tmp.v[7] = 0;
-            tmp.v[8]                = dis / d_hat_sqrt;
-#else
+            _d_EE(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dis);
+            dis = sqrt(dis);
+            double g[12];
+            pFpx_ee2_col8(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y],
+                          _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, g);
+            const double fnn = dis / dHat_sqrt;
+            const double I5  = fnn * fnn;
+            const double pk1 = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
+#pragma unroll
+            for(int k = 0; k < 12; ++k)
+                g[k] *= pk1;
 
-            double3 v0 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.x]);
-            double3 v1 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.x]);
-            double3 v2 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.x]);
-            __GEIGEN__::Matrix3x3d Ds;
-            __GEIGEN__::__set_Mat_val_column(Ds, v0, v1, v2);
-            double3 normal = __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(
-                v0, __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.z])));
-            double  dis    = __GEIGEN__::__v_vec_dot(v1, normal);
-            if(dis < 0)
-            {
-                normal = make_double3(-normal.x, -normal.y, -normal.z);
-                dis    = -dis;
-            }
-
-            double3 pos2 =
-                __GEIGEN__::__add(_vertexes[MMCVIDI.z],
-                                  __GEIGEN__::__s_vec_multiply(normal, dHat_sqrt - dis));
-            double3 pos3 =
-                __GEIGEN__::__add(_vertexes[MMCVIDI.w],
-                                  __GEIGEN__::__s_vec_multiply(normal, dHat_sqrt - dis));
-
-            double3 u0 = v0;
-            double3 u1 = __GEIGEN__::__minus(pos2, _vertexes[MMCVIDI.x]);
-            double3 u2 = __GEIGEN__::__minus(pos3, _vertexes[MMCVIDI.x]);
-
-            __GEIGEN__::Matrix3x3d Dm, DmInv;
-            __GEIGEN__::__set_Mat_val_column(Dm, u0, u1, u2);
-
-            __GEIGEN__::__Inverse(Dm, DmInv);
-
-            __GEIGEN__::Matrix3x3d F;
-            __GEIGEN__::__M_Mat_multiply(Ds, DmInv, F);
-
-            double3 FxN = __GEIGEN__::__M_v_multiply(F, normal);
-            double  I5  = __GEIGEN__::__squaredNorm(FxN);
-
-            __GEIGEN__::Matrix9x12d PFPx = __computePFDsPX3D_double(DmInv);
-
-            __GEIGEN__::Matrix3x3d fnn;
-
-            __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(normal, normal);
-
-            __GEIGEN__::__M_Mat_multiply(F, nn, fnn);
-
-            __GEIGEN__::Vector9 tmp = __GEIGEN__::__Mat3x3_to_vec9_double(fnn);
-
-#endif
-
-#if (RANK == 1)
-            double judge =
-                (2 * dHat * dHat
-                 * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5 - 6 * I5 * I5 * log(I5) + 1))
-                / I5;
-            double judge2 = 2 * (dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1))
-                            / I5 * dis / d_hat_sqrt;
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-            //if (dis*dis<1e-2*dHat)
-            //flatten_pk1 = __GEIGEN__::__s_vec9_multiply(tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5 / (I5) /*/ (I5) / (I5)*/);
-#elif (RANK == 2)
-            //__GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(tmp, 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5);
-
-            double judge = -(4 * dHat * dHat
-                             * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                                + 6 * I5 * log(I5) - 2 * I5 * I5
-                                + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                           / I5;
-            double judge2 =
-                2 * (2 * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                / I5 * dis / dHat_sqrt;
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5);
-            //if (dis*dis<1e-2*dHat)
-            //flatten_pk1 = __GEIGEN__::__s_vec9_multiply(tmp, 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5/I5);
-
-#elif (RANK == 3)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                       * (3 * I5 + 2 * I5 * log(I5) - 3))
-                    / I5);
-#elif (RANK == 4)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                 * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                    / I5);
-#elif (RANK == 5)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                    / I5);
-#elif (RANK == 6)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                 * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                    / I5);
-#endif
-
-#ifdef NEWF
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply((PFPxT), flatten_pk1);
-#else
-
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(__GEIGEN__::__Transpose9x12(PFPx), flatten_pk1);
-#endif
-
-            {
-                _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-                _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, gradient_vec.v);
-            }
+            _gfxAdd(MMCVIDI.x, 0, g[0]);
+            _gfxAdd(MMCVIDI.x, 1, g[1]);
+            _gfxAdd(MMCVIDI.x, 2, g[2]);
+            _gfxAdd(MMCVIDI.y, 0, g[3]);
+            _gfxAdd(MMCVIDI.y, 1, g[4]);
+            _gfxAdd(MMCVIDI.y, 2, g[5]);
+            _gfxAdd(MMCVIDI.z, 0, g[6]);
+            _gfxAdd(MMCVIDI.z, 1, g[7]);
+            _gfxAdd(MMCVIDI.z, 2, g[8]);
+            _gfxAdd(MMCVIDI.w, 0, g[9]);
+            _gfxAdd(MMCVIDI.w, 1, g[10]);
+            _gfxAdd(MMCVIDI.w, 2, g[11]);
+            _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
+                     MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, g);
         }
         else
         {
-            //return;
             MMCVIDI.w = -MMCVIDI.w - 1;
-            double3 v0 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.x]);
-            double3 v1 =
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.z]);
-            double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
-            double I1 = c * c;
-            if(I1 == 0)
-                return;
-            double dis;
-            _d_EE(_vertexes[MMCVIDI.x],
-                  _vertexes[MMCVIDI.y],
-                  _vertexes[MMCVIDI.z],
-                  _vertexes[MMCVIDI.w],
-                  dis);
-            double I2 = dis / dHat;
-            dis       = sqrt(dis);
-
-            __GEIGEN__::Matrix3x3d F;
-            __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
-            double3 n1 = make_double3(0, 1, 0);
-            double3 n2 = make_double3(0, 0, 1);
-
-            double eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x],
-                                        _rest_vertexes[MMCVIDI.y],
-                                        _rest_vertexes[MMCVIDI.z],
-                                        _rest_vertexes[MMCVIDI.w]);
-
-            __GEIGEN__::Matrix3x3d g1, g2;
-
-            __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
-            __GEIGEN__::__M_Mat_multiply(F, nn, g1);
-            nn = __GEIGEN__::__v_vec_toMat(n2, n2);
-            __GEIGEN__::__M_Mat_multiply(F, nn, g2);
-
-            __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
-            __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
-
-            __GEIGEN__::Matrix12x9d PFPx;
-            pFpx_pee(_vertexes[MMCVIDI.x],
-                     _vertexes[MMCVIDI.y],
-                     _vertexes[MMCVIDI.z],
-                     _vertexes[MMCVIDI.w],
-                     dHat_sqrt,
-                     PFPx);
-
-
-#if (RANK == 1)
-            double p1 = Kappa * 2
-                        * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = Kappa * 2
-                        * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1)
-                           * (I2 + 2 * I2 * log(I2) - 1))
-                        / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-            double p1 = -Kappa * 2
-                        * (2 * dHat * dHat * log(I2) * log(I2) * (I1 - eps_x)
-                           * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = -Kappa * 2
-                        * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x)
-                           * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                        / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-            double p1 = -Kappa * 2
-                        * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x)
-                           * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = -Kappa * 2
-                        * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x)
-                           * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                        / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-            double p1 = -Kappa * 2
-                        * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x)
-                           * (I2 - 1) * (I2 - 1))
-                        / (eps_x * eps_x);
-            double p2 = -Kappa * 2
-                        * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x)
-                           * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                        / (I2 * (eps_x * eps_x));
-#endif
-
-
-            __GEIGEN__::Vector9 flatten_pk1 =
-                __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
-                                   __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-
-            {
-                _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-                _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, gradient_vec.v);
-            }
+            _calBarrierG_mollified(0, idx, MMCVIDI, _vertexes, _rest_vertexes,
+                                   dHat, dHat_sqrt, Kappa, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2);
         }
     }
     else
     {
-        int v0I = -MMCVIDI.x - 1;
+        const int v0I = -MMCVIDI.x - 1;
         if(MMCVIDI.z < 0)
         {
             if(MMCVIDI.y < 0)
@@ -5854,281 +4497,31 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
                 MMCVIDI.z = -MMCVIDI.z - 1;
                 MMCVIDI.w = -MMCVIDI.w - 1;
                 MMCVIDI.x = v0I;
-                double3 v0 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.x]);
-                double3 v1 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.y]);
-                double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
-                double I1 = c * c;
-                if(I1 == 0)
-                    return;
-                double dis;
-                _d_PP(_vertexes[MMCVIDI.x], _vertexes[MMCVIDI.y], dis);
-                double I2 = dis / dHat;
-                dis       = sqrt(dis);
-
-                __GEIGEN__::Matrix3x3d F;
-                __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
-                double3 n1 = make_double3(0, 1, 0);
-                double3 n2 = make_double3(0, 0, 1);
-
-                double eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x],
-                                            _rest_vertexes[MMCVIDI.z],
-                                            _rest_vertexes[MMCVIDI.y],
-                                            _rest_vertexes[MMCVIDI.w]);
-
-                __GEIGEN__::Matrix3x3d g1, g2;
-
-                __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g1);
-                nn = __GEIGEN__::__v_vec_toMat(n2, n2);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g2);
-
-                __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
-                __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
-
-                __GEIGEN__::Matrix12x9d PFPx;
-                pFpx_ppp(_vertexes[MMCVIDI.x],
-                         _vertexes[MMCVIDI.y],
-                         _vertexes[MMCVIDI.z],
-                         _vertexes[MMCVIDI.w],
-                         dHat_sqrt,
-                         PFPx);
-#if (RANK == 1)
-                double p1 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-                double p2 = Kappa * 2
-                            * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1)
-                               * (I2 + 2 * I2 * log(I2) - 1))
-                            / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * log(I2) * log(I2)
-                               * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                            / (I2 * (eps_x * eps_x));
-#endif
-                __GEIGEN__::Vector9 flatten_pk1 =
-                    __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
-                                       __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
-                __GEIGEN__::Vector12 gradient_vec =
-                    __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-
-                {
-                    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-                    _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, gradient_vec.v);
-                }
+                _calBarrierG_mollified(1, idx, MMCVIDI, _vertexes, _rest_vertexes,
+                                       dHat, dHat_sqrt, Kappa, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2);
             }
             else
             {
-#ifdef NEWF
                 double dis;
                 _d_PP(_vertexes[v0I], _vertexes[MMCVIDI.y], dis);
-                dis                            = sqrt(dis);
-                double              d_hat_sqrt = sqrt(dHat);
-                __GEIGEN__::Vector6 PFPxT;
-                pFpx_pp2(_vertexes[v0I], _vertexes[MMCVIDI.y], d_hat_sqrt, PFPxT);
-                double I5  = pow(dis / d_hat_sqrt, 2);
-                double fnn = dis / d_hat_sqrt;
+                dis = sqrt(dis);
+                double g[6];
+                pFpx_pp2_vec6(_vertexes[v0I], _vertexes[MMCVIDI.y], dHat_sqrt, g);
+                const double fnn = dis / dHat_sqrt;
+                const double I5  = fnn * fnn;
+                const double pk1 = _barrier_pp_pk1(fnn, I5, Kappa, dHat);
+#pragma unroll
+                for(int k = 0; k < 6; ++k)
+                    g[k] *= pk1;
 
-#if (RANK == 1)
-
-
-                double judge = (2 * dHat * dHat
-                                * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5
-                                   - 6 * I5 * I5 * log(I5) + 1))
-                               / I5;
-                double judge2 =
-                    2 * (dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1))
-                    / I5 * dis / d_hat_sqrt;
-                double flatten_pk1 =
-                    fnn * 2 * Kappa
-                    * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5;
-                //if (dis*dis<1e-2*dHat)
-                //flatten_pk1 = fnn * 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5 / (I5) /*/ (I5) / (I5)*/;
-#elif (RANK == 2)
-                //double flatten_pk1 = fnn * 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5;
-
-                double judge =
-                    -(4 * dHat * dHat
-                      * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 6 * I5 * log(I5) - 2 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                    / I5;
-                double judge2 =
-                    2 * (2 * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                    / I5 * dis / dHat_sqrt;
-                double flatten_pk1 = fnn * 2
-                                     * (2 * Kappa * dHat * dHat * log(I5)
-                                        * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                                     / I5;
-                //if (dis*dis<1e-2*dHat)
-                //flatten_pk1 = fnn * 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5/I5;
-
-#elif (RANK == 3)
-                double flatten_pk1 = fnn * -2
-                                     * (Kappa * dHat * dHat * log(I5) * log(I5)
-                                        * (I5 - 1) * (3 * I5 + 2 * I5 * log(I5) - 3))
-                                     / I5;
-#elif (RANK == 4)
-                double flatten_pk1 =
-                    fnn
-                    * (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                    / I5;
-#elif (RANK == 5)
-                double flatten_pk1 =
-                    fnn * -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                    / I5;
-#elif (RANK == 6)
-                double flatten_pk1 =
-                    fnn
-                    * (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                    / I5;
-#endif
-
-                __GEIGEN__::Vector6 gradient_vec =
-                    __GEIGEN__::__s_vec6_multiply(PFPxT, flatten_pk1);
-
-#else
-                double3 v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[v0I]);
-                double3 Ds  = v0;
-                double  dis = __GEIGEN__::__norm(v0);
-                //if (dis > dHat_sqrt) return;
-                double3 vec_normal =
-                    __GEIGEN__::__normalized(make_double3(-v0.x, -v0.y, -v0.z));
-                double3 target = make_double3(0, 1, 0);
-                double3 vec    = __GEIGEN__::__v_vec_cross(vec_normal, target);
-                double  cos    = __GEIGEN__::__v_vec_dot(vec_normal, target);
-                __GEIGEN__::Matrix3x3d rotation;
-                __GEIGEN__::__set_Mat_val(rotation, 1, 0, 0, 0, 1, 0, 0, 0, 1);
-                __GEIGEN__::Vector6 PDmPx;
-                if(cos + 1 == 0)
-                {
-                    rotation.m[0][0] = -1;
-                    rotation.m[1][1] = -1;
-                }
-                else
-                {
-                    __GEIGEN__::Matrix3x3d cross_vec;
-                    __GEIGEN__::__set_Mat_val(
-                        cross_vec, 0, -vec.z, vec.y, vec.z, 0, -vec.x, -vec.y, vec.x, 0);
-
-                    rotation = __GEIGEN__::__Mat_add(
-                        rotation,
-                        __GEIGEN__::__Mat_add(cross_vec,
-                                              __GEIGEN__::__S_Mat_multiply(
-                                                  __GEIGEN__::__M_Mat_multiply(cross_vec, cross_vec),
-                                                  1.0 / (1 + cos))));
-                }
-
-                double3 pos0 = __GEIGEN__::__add(
-                    _vertexes[v0I],
-                    __GEIGEN__::__s_vec_multiply(vec_normal, dHat_sqrt - dis));
-                double3 rotate_uv0 = __GEIGEN__::__M_v_multiply(rotation, pos0);
-                double3 rotate_uv1 =
-                    __GEIGEN__::__M_v_multiply(rotation, _vertexes[MMCVIDI.y]);
-
-                double uv0 = rotate_uv0.y;
-                double uv1 = rotate_uv1.y;
-
-                double u0    = uv1 - uv0;
-                double Dm    = u0;  //PFPx
-                double DmInv = 1 / u0;
-
-                double3 F  = __GEIGEN__::__s_vec_multiply(Ds, DmInv);
-                double  I5 = __GEIGEN__::__squaredNorm(F);
-
-                double3 tmp = F;
-
-#if (RANK == 1)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-#elif (RANK == 2)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                        / I5);
-#elif (RANK == 3)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                           * (3 * I5 + 2 * I5 * log(I5) - 3))
-                        / I5);
-#elif (RANK == 4)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                        / I5);
-#elif (RANK == 5)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                           * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                        / I5);
-#elif (RANK == 6)
-                double3 flatten_pk1 = __GEIGEN__::__s_vec_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                        / I5);
-#endif
-                __GEIGEN__::Matrix3x6d PFPx = __computePFDsPX3D_3x6_double(DmInv);
-
-                __GEIGEN__::Vector6 gradient_vec =
-                    __GEIGEN__::__M6x3_v3_multiply(__GEIGEN__::__Transpose3x6(PFPx), flatten_pk1);
-#endif
-
-
-                {
-                    _gfxAdd(v0I, 0, gradient_vec.v[0]);
-                    _gfxAdd(v0I, 1, gradient_vec.v[1]);
-                    _gfxAdd(v0I, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                    _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, v0I, MMCVIDI.y, 0, 0, 2, gradient_vec.v);
-                }
+                _gfxAdd(v0I, 0, g[0]);
+                _gfxAdd(v0I, 1, g[1]);
+                _gfxAdd(v0I, 2, g[2]);
+                _gfxAdd(MMCVIDI.y, 0, g[3]);
+                _gfxAdd(MMCVIDI.y, 1, g[4]);
+                _gfxAdd(MMCVIDI.y, 2, g[5]);
+                _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
+                         v0I, MMCVIDI.y, 0, 0, 2, g);
             }
         }
         else if(MMCVIDI.w < 0)
@@ -6138,496 +4531,65 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
                 MMCVIDI.y = -MMCVIDI.y - 1;
                 MMCVIDI.x = v0I;
                 MMCVIDI.w = -MMCVIDI.w - 1;
-                double3 v0 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.x]);
-                double3 v1 =
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.y]);
-                double c = __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(v0, v1)) /*/ __GEIGEN__::__norm(v0)*/;
-                double I1 = c * c;
-                if(I1 == 0)
-                    return;
-                double dis;
-                _d_PE(_vertexes[MMCVIDI.x],
-                      _vertexes[MMCVIDI.y],
-                      _vertexes[MMCVIDI.z],
-                      dis);
-                double I2 = dis / dHat;
-                dis       = sqrt(dis);
-
-                __GEIGEN__::Matrix3x3d F;
-                __GEIGEN__::__set_Mat_val(F, 1, 0, 0, 0, c, 0, 0, 0, dis / dHat_sqrt);
-                double3 n1 = make_double3(0, 1, 0);
-                double3 n2 = make_double3(0, 0, 1);
-
-                double eps_x = _compute_epx(_rest_vertexes[MMCVIDI.x],
-                                            _rest_vertexes[MMCVIDI.w],
-                                            _rest_vertexes[MMCVIDI.y],
-                                            _rest_vertexes[MMCVIDI.z]);
-
-                __GEIGEN__::Matrix3x3d g1, g2;
-
-                __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(n1, n1);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g1);
-                nn = __GEIGEN__::__v_vec_toMat(n2, n2);
-                __GEIGEN__::__M_Mat_multiply(F, nn, g2);
-
-                __GEIGEN__::Vector9 flatten_g1 = __GEIGEN__::__Mat3x3_to_vec9_double(g1);
-                __GEIGEN__::Vector9 flatten_g2 = __GEIGEN__::__Mat3x3_to_vec9_double(g2);
-
-                __GEIGEN__::Matrix12x9d PFPx;
-                pFpx_ppe(_vertexes[MMCVIDI.x],
-                         _vertexes[MMCVIDI.y],
-                         _vertexes[MMCVIDI.z],
-                         _vertexes[MMCVIDI.w],
-                         dHat_sqrt,
-                         PFPx);
-
-#if (RANK == 1)
-                double p1 =
-                    Kappa * 2
-                    * (2 * dHat * dHat * log(I2) * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                    / (eps_x * eps_x);
-                double p2 = Kappa * 2
-                            * (I1 * dHat * dHat * (I1 - 2 * eps_x) * (I2 - 1)
-                               * (I2 + 2 * I2 * log(I2) - 1))
-                            / (I2 * eps_x * eps_x);
-#elif (RANK == 2)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * log(I2) * log(I2)
-                               * (I1 - eps_x) * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * log(I2) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (I2 + I2 * log(I2) - 1))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 4)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 4) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 3) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (2 * I2 + I2 * log(I2) - 2))
-                            / (I2 * (eps_x * eps_x));
-#elif (RANK == 6)
-                double p1 = -Kappa * 2
-                            * (2 * dHat * dHat * pow(log(I2), 6) * (I1 - eps_x)
-                               * (I2 - 1) * (I2 - 1))
-                            / (eps_x * eps_x);
-                double p2 = -Kappa * 2
-                            * (2 * I1 * dHat * dHat * pow(log(I2), 5) * (I1 - 2 * eps_x)
-                               * (I2 - 1) * (3 * I2 + I2 * log(I2) - 3))
-                            / (I2 * (eps_x * eps_x));
-#endif
-                __GEIGEN__::Vector9 flatten_pk1 =
-                    __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
-                                       __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
-                __GEIGEN__::Vector12 gradient_vec =
-                    __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-
-                {
-                    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-                    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-                    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-                    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-                    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-                    _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, gradient_vec.v);
-                }
+                _calBarrierG_mollified(2, idx, MMCVIDI, _vertexes, _rest_vertexes,
+                                       dHat, dHat_sqrt, Kappa, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2);
             }
             else
             {
-#ifdef NEWF
                 double dis;
                 _d_PE(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], dis);
-                dis                               = sqrt(dis);
-                double                 d_hat_sqrt = sqrt(dHat);
-                __GEIGEN__::Matrix9x4d PFPxT;
-                pFpx_pe2(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], d_hat_sqrt, PFPxT);
-                double              I5 = pow(dis / d_hat_sqrt, 2);
-                __GEIGEN__::Vector4 fnn;
-                fnn.v[0] = fnn.v[1] = fnn.v[2] = 0;  // = fnn.v[3] = fnn.v[4] = 1;
-                fnn.v[3] = dis / d_hat_sqrt;
-                //__GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(fnn, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
+                dis = sqrt(dis);
+                double g[9];
+                pFpx_pe2_col3(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], dHat_sqrt, g);
+                const double fnn = dis / dHat_sqrt;
+                const double I5  = fnn * fnn;
+                const double pk1 = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
+#pragma unroll
+                for(int k = 0; k < 9; ++k)
+                    g[k] *= pk1;
 
-#if (RANK == 1)
-
-
-                double judge = (2 * dHat * dHat
-                                * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5
-                                   - 6 * I5 * I5 * log(I5) + 1))
-                               / I5;
-                double judge2 =
-                    2 * (dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1))
-                    / I5 * dis / d_hat_sqrt;
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-                //if (dis*dis<1e-2*dHat)
-                //flatten_pk1 = __GEIGEN__::__s_vec4_multiply(fnn, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5 / (I5) /*/ (I5) / (I5)*/);
-
-#elif (RANK == 2)
-                //__GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(fnn, 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5);
-
-                double judge =
-                    -(4 * dHat * dHat
-                      * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                         + 6 * I5 * log(I5) - 2 * I5 * I5
-                         + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                    / I5;
-                double judge2 =
-                    2 * (2 * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                    / I5 * dis / dHat_sqrt;
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                        / I5);
-                //if (dis*dis<1e-2*dHat)
-                //flatten_pk1 = __GEIGEN__::__s_vec4_multiply(fnn, 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5/I5);
-#elif (RANK == 3)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                           * (3 * I5 + 2 * I5 * log(I5) - 3))
-                        / I5);
-#elif (RANK == 4)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                        / I5);
-#elif (RANK == 5)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                           * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                        / I5);
-#elif (RANK == 6)
-                __GEIGEN__::Vector4 flatten_pk1 = __GEIGEN__::__s_vec4_multiply(
-                    fnn,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                        / I5);
-#endif
-
-                __GEIGEN__::Vector9 gradient_vec =
-                    __GEIGEN__::__M9x4_v4_multiply(PFPxT, flatten_pk1);
-#else
-
-                double3 v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[v0I]);
-                double3 v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[v0I]);
-
-
-                __GEIGEN__::Matrix3x2d Ds;
-                __GEIGEN__::__set_Mat3x2_val_column(Ds, v0, v1);
-
-                double3 triangle_normal =
-                    __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(v0, v1));
-                double3 target = make_double3(0, 1, 0);
-
-                double3 vec = __GEIGEN__::__v_vec_cross(triangle_normal, target);
-                double cos = __GEIGEN__::__v_vec_dot(triangle_normal, target);
-
-                double3 edge_normal = __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(
-                    __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z]),
-                    triangle_normal));
-                double dis = __GEIGEN__::__v_vec_dot(
-                    __GEIGEN__::__minus(_vertexes[v0I], _vertexes[MMCVIDI.y]), edge_normal);
-
-                __GEIGEN__::Matrix3x3d rotation;
-                __GEIGEN__::__set_Mat_val(rotation, 1, 0, 0, 0, 1, 0, 0, 0, 1);
-
-                __GEIGEN__::Matrix9x4d PDmPx;
-
-                if(cos + 1 == 0)
-                {
-                    rotation.m[0][0] = -1;
-                    rotation.m[1][1] = -1;
-                }
-                else
-                {
-                    __GEIGEN__::Matrix3x3d cross_vec;
-                    __GEIGEN__::__set_Mat_val(
-                        cross_vec, 0, -vec.z, vec.y, vec.z, 0, -vec.x, -vec.y, vec.x, 0);
-
-                    rotation = __GEIGEN__::__Mat_add(
-                        rotation,
-                        __GEIGEN__::__Mat_add(cross_vec,
-                                              __GEIGEN__::__S_Mat_multiply(
-                                                  __GEIGEN__::__M_Mat_multiply(cross_vec, cross_vec),
-                                                  1.0 / (1 + cos))));
-                }
-
-                double3 pos0 = __GEIGEN__::__add(
-                    _vertexes[v0I],
-                    __GEIGEN__::__s_vec_multiply(edge_normal, dHat_sqrt - dis));
-
-                double3 rotate_uv0 = __GEIGEN__::__M_v_multiply(rotation, pos0);
-                double3 rotate_uv1 =
-                    __GEIGEN__::__M_v_multiply(rotation, _vertexes[MMCVIDI.y]);
-                double3 rotate_uv2 =
-                    __GEIGEN__::__M_v_multiply(rotation, _vertexes[MMCVIDI.z]);
-                double3 rotate_normal = __GEIGEN__::__M_v_multiply(rotation, edge_normal);
-
-                double2 uv0    = make_double2(rotate_uv0.x, rotate_uv0.z);
-                double2 uv1    = make_double2(rotate_uv1.x, rotate_uv1.z);
-                double2 uv2    = make_double2(rotate_uv2.x, rotate_uv2.z);
-                double2 normal = make_double2(rotate_normal.x, rotate_normal.z);
-
-                double2 u0 = __GEIGEN__::__minus_v2(uv1, uv0);
-                double2 u1 = __GEIGEN__::__minus_v2(uv2, uv0);
-
-                __GEIGEN__::Matrix2x2d Dm;
-
-                __GEIGEN__::__set_Mat2x2_val_column(Dm, u0, u1);
-
-                __GEIGEN__::Matrix2x2d DmInv;
-                __GEIGEN__::__Inverse2x2(Dm, DmInv);
-
-                __GEIGEN__::Matrix3x2d F = __GEIGEN__::__M3x2_M2x2_Multiply(Ds, DmInv);
-
-                double3 FxN = __GEIGEN__::__M3x2_v2_multiply(F, normal);
-                double  I5  = __GEIGEN__::__squaredNorm(FxN);
-
-                __GEIGEN__::Matrix3x2d fnn;
-
-                __GEIGEN__::Matrix2x2d nn = __GEIGEN__::__v2_vec2_toMat2x2(normal, normal);
-
-                fnn = __GEIGEN__::__M3x2_M2x2_Multiply(F, nn);
-
-                __GEIGEN__::Vector6 tmp = __GEIGEN__::__Mat3x2_to_vec6_double(fnn);
-
-
-#if (RANK == 1)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-#elif (RANK == 2)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                        / I5);
-#elif (RANK == 3)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                           * (3 * I5 + 2 * I5 * log(I5) - 3))
-                        / I5);
-#elif (RANK == 4)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                        / I5);
-#elif (RANK == 5)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    -2
-                        * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                           * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                        / I5);
-#elif (RANK == 6)
-                __GEIGEN__::Vector6 flatten_pk1 = __GEIGEN__::__s_vec6_multiply(
-                    tmp,
-                    (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                     * log(I5) * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                        / I5);
-#endif
-
-                __GEIGEN__::Matrix6x9d PFPx = __computePFDsPX3D_6x9_double(DmInv);
-
-                __GEIGEN__::Vector9 gradient_vec =
-                    __GEIGEN__::__M9x6_v6_multiply(__GEIGEN__::__Transpose6x9(PFPx), flatten_pk1);
-#endif
-
-                {
-                    _gfxAdd(v0I, 0, gradient_vec.v[0]);
-                    _gfxAdd(v0I, 1, gradient_vec.v[1]);
-                    _gfxAdd(v0I, 2, gradient_vec.v[2]);
-                    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-                    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-                    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-                    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-                    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-                    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-                    _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, v0I, MMCVIDI.y, MMCVIDI.z, 0, 3, gradient_vec.v);
-                }
+                _gfxAdd(v0I, 0, g[0]);
+                _gfxAdd(v0I, 1, g[1]);
+                _gfxAdd(v0I, 2, g[2]);
+                _gfxAdd(MMCVIDI.y, 0, g[3]);
+                _gfxAdd(MMCVIDI.y, 1, g[4]);
+                _gfxAdd(MMCVIDI.y, 2, g[5]);
+                _gfxAdd(MMCVIDI.z, 0, g[6]);
+                _gfxAdd(MMCVIDI.z, 1, g[7]);
+                _gfxAdd(MMCVIDI.z, 2, g[8]);
+                _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
+                         v0I, MMCVIDI.y, MMCVIDI.z, 0, 3, g);
             }
         }
         else
         {
-#ifdef NEWF
             double dis;
-            _d_PT(_vertexes[v0I],
-                  _vertexes[MMCVIDI.y],
-                  _vertexes[MMCVIDI.z],
-                  _vertexes[MMCVIDI.w],
-                  dis);
-            dis                                = sqrt(dis);
-            double                  d_hat_sqrt = sqrt(dHat);
-            __GEIGEN__::Matrix12x9d PFPxT;
-            pFpx_pt2(_vertexes[v0I],
-                     _vertexes[MMCVIDI.y],
-                     _vertexes[MMCVIDI.z],
-                     _vertexes[MMCVIDI.w],
-                     d_hat_sqrt,
-                     PFPxT);
-            double              I5 = pow(dis / d_hat_sqrt, 2);
-            __GEIGEN__::Vector9 tmp;
-            tmp.v[0] = tmp.v[1] = tmp.v[2] = tmp.v[3] = tmp.v[4] = tmp.v[5] =
-                tmp.v[6] = tmp.v[7] = 0;
-            tmp.v[8]                = dis / d_hat_sqrt;
-#else
-            double3 v0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], _vertexes[v0I]);
-            double3 v1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[v0I]);
-            double3 v2 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[v0I]);
+            _d_PT(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dis);
+            dis = sqrt(dis);
+            double g[12];
+            pFpx_pt2_col8(_vertexes[v0I], _vertexes[MMCVIDI.y],
+                          _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, g);
+            const double fnn = dis / dHat_sqrt;
+            const double I5  = fnn * fnn;
+            const double pk1 = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
+#pragma unroll
+            for(int k = 0; k < 12; ++k)
+                g[k] *= pk1;
 
-            __GEIGEN__::Matrix3x3d Ds;
-            __GEIGEN__::__set_Mat_val_column(Ds, v0, v1, v2);
-
-            double3 normal = __GEIGEN__::__normalized(__GEIGEN__::__v_vec_cross(
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.z], _vertexes[MMCVIDI.y]),
-                __GEIGEN__::__minus(_vertexes[MMCVIDI.w], _vertexes[MMCVIDI.y])));
-            double  dis    = __GEIGEN__::__v_vec_dot(v0, normal);
-            //if (abs(dis) > dHat_sqrt) return;
-            __GEIGEN__::Matrix12x9d PDmPx;
-            //bool is_flip = false;
-
-            if(dis > 0)
-            {
-                //is_flip = true;
-                normal = make_double3(-normal.x, -normal.y, -normal.z);
-                //pDmpx_pt_flip(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PDmPx);
-                //printf("dHat_sqrt = %f,   dis = %f\n", dHat_sqrt, dis);
-            }
-            else
-            {
-                dis = -dis;
-                //pDmpx_pt(_vertexes[v0I], _vertexes[MMCVIDI.y], _vertexes[MMCVIDI.z], _vertexes[MMCVIDI.w], dHat_sqrt, PDmPx);
-                //printf("dHat_sqrt = %f,   dis = %f\n", dHat_sqrt, dis);
-            }
-
-            double3 pos0 = __GEIGEN__::__add(
-                _vertexes[v0I], __GEIGEN__::__s_vec_multiply(normal, dHat_sqrt - dis));
-
-
-            double3 u0 = __GEIGEN__::__minus(_vertexes[MMCVIDI.y], pos0);
-            double3 u1 = __GEIGEN__::__minus(_vertexes[MMCVIDI.z], pos0);
-            double3 u2 = __GEIGEN__::__minus(_vertexes[MMCVIDI.w], pos0);
-
-            __GEIGEN__::Matrix3x3d Dm, DmInv;
-            __GEIGEN__::__set_Mat_val_column(Dm, u0, u1, u2);
-
-            __GEIGEN__::__Inverse(Dm, DmInv);
-
-            __GEIGEN__::Matrix3x3d F;  //, Ftest;
-            __GEIGEN__::__M_Mat_multiply(Ds, DmInv, F);
-            //__GEIGEN__::__M_Mat_multiply(Dm, DmInv, Ftest);
-
-            double3 FxN = __GEIGEN__::__M_v_multiply(F, normal);
-            double  I5  = __GEIGEN__::__squaredNorm(FxN);
-
-            //printf("I5 = %f,   dist/dHat_sqrt = %f\n", I5, (dis / dHat_sqrt)* (dis / dHat_sqrt));
-
-
-            __GEIGEN__::Matrix9x12d PFPx = __computePFDsPX3D_double(DmInv);
-
-            __GEIGEN__::Matrix3x3d fnn;
-
-            __GEIGEN__::Matrix3x3d nn = __GEIGEN__::__v_vec_toMat(normal, normal);
-
-            __GEIGEN__::__M_Mat_multiply(F, nn, fnn);
-
-            __GEIGEN__::Vector9 tmp = __GEIGEN__::__Mat3x3_to_vec9_double(fnn);
-#endif
-
-
-#if (RANK == 1)
-
-
-            double judge =
-                (2 * dHat * dHat
-                 * (6 * I5 + 2 * I5 * log(I5) - 7 * I5 * I5 - 6 * I5 * I5 * log(I5) + 1))
-                / I5;
-            double judge2 = 2 * (dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1))
-                            / I5 * dis / d_hat_sqrt;
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5);
-            //if (dis*dis<1e-2*dHat)
-            //flatten_pk1 = __GEIGEN__::__s_vec9_multiply(tmp, 2 * Kappa * -(dHat * dHat * (I5 - 1) * (I5 + 2 * I5 * log(I5) - 1)) / I5 / (I5) /*/ (I5) / (I5)*/);
-
-#elif (RANK == 2)
-            //__GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(tmp, 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5);
-
-            double judge = -(4 * dHat * dHat
-                             * (4 * I5 + log(I5) - 3 * I5 * I5 * log(I5) * log(I5)
-                                + 6 * I5 * log(I5) - 2 * I5 * I5
-                                + I5 * log(I5) * log(I5) - 7 * I5 * I5 * log(I5) - 2))
-                           / I5;
-            double judge2 =
-                2 * (2 * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1))
-                / I5 * dis / dHat_sqrt;
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5);
-            //if (dis*dis<1e-2*dHat)
-            //flatten_pk1 = __GEIGEN__::__s_vec9_multiply(tmp, 2 * (2 * Kappa * dHat * dHat * log(I5) * (I5 - 1) * (I5 + I5 * log(I5) - 1)) / I5/I5);
-#elif (RANK == 3)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * (I5 - 1)
-                       * (3 * I5 + 2 * I5 * log(I5) - 3))
-                    / I5);
-#elif (RANK == 4)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                 * (I5 - 1) * (2 * I5 + I5 * log(I5) - 2))
-                    / I5);
-#elif (RANK == 5)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                -2
-                    * (Kappa * dHat * dHat * log(I5) * log(I5) * log(I5)
-                       * log(I5) * (I5 - 1) * (5 * I5 + 2 * I5 * log(I5) - 5))
-                    / I5);
-#elif (RANK == 6)
-            __GEIGEN__::Vector9 flatten_pk1 = __GEIGEN__::__s_vec9_multiply(
-                tmp,
-                (4 * Kappa * dHat * dHat * log(I5) * log(I5) * log(I5) * log(I5)
-                 * log(I5) * (I5 - 1) * (3 * I5 + I5 * log(I5) - 3))
-                    / I5);
-#endif
-
-#ifdef NEWF
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(PFPxT, flatten_pk1);
-#else
-            __GEIGEN__::Vector12 gradient_vec =
-                __GEIGEN__::__M12x9_v9_multiply(__GEIGEN__::__Transpose9x12(PFPx), flatten_pk1);
-#endif
-
-            _gfxAdd(v0I, 0, gradient_vec.v[0]);
-            _gfxAdd(v0I, 1, gradient_vec.v[1]);
-            _gfxAdd(v0I, 2, gradient_vec.v[2]);
-            _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-            _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-            _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-            _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-            _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-            _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-            _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-            _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-            _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
-            _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, gradient_vec.v);
+            _gfxAdd(v0I, 0, g[0]);
+            _gfxAdd(v0I, 1, g[1]);
+            _gfxAdd(v0I, 2, g[2]);
+            _gfxAdd(MMCVIDI.y, 0, g[3]);
+            _gfxAdd(MMCVIDI.y, 1, g[4]);
+            _gfxAdd(MMCVIDI.y, 2, g[5]);
+            _gfxAdd(MMCVIDI.z, 0, g[6]);
+            _gfxAdd(MMCVIDI.z, 1, g[7]);
+            _gfxAdd(MMCVIDI.z, 2, g[8]);
+            _gfxAdd(MMCVIDI.w, 0, g[9]);
+            _gfxAdd(MMCVIDI.w, 1, g[10]);
+            _gfxAdd(MMCVIDI.w, 2, g[11]);
+            _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
+                     v0I, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, g);
         }
     }
 }
@@ -10053,7 +8015,10 @@ void GIPC::GroundCollisionDetect()
         _point_body_id, _ground_skip_body, _ground_body_count, _gdCollapse);
 }
 
-void GIPC::computeSoftConstraintGradientAndHessian(double3* _gradient, int global_hessian_fem_offset)
+void GIPC::computeSoftConstraintGradientAndHessian(double3*     _gradient,
+                                                   int          global_hessian_fem_offset,
+                                                   int          triplet_offset_override,
+                                                   cudaStream_t stream)
 {
     int numbers = softNum;
     if(numbers < 1)
@@ -10061,9 +8026,10 @@ void GIPC::computeSoftConstraintGradientAndHessian(double3* _gradient, int globa
         return;
     }
     const unsigned int threadNum = default_threads;
-    int                blockNum  = (numbers + threadNum - 1) / threadNum;  //
-    // offset
-    _computeSoftConstraintGradientAndHessian<<<blockNum, threadNum>>>(
+    int                blockNum  = (numbers + threadNum - 1) / threadNum;
+    const int          trip_off  = (triplet_offset_override >= 0) ? triplet_offset_override
+                                                                  : gipc_global_triplet.global_triplet_offset;
+    _computeSoftConstraintGradientAndHessian<<<blockNum, threadNum, 0, stream>>>(
         _vertexes,
         targetVert,
         targetInd,
@@ -10074,7 +8040,7 @@ void GIPC::computeSoftConstraintGradientAndHessian(double3* _gradient, int globa
         gipc_global_triplet.block_col_indices(),
         softMotionRate,
         animation_fullRate,
-        gipc_global_triplet.global_triplet_offset,
+        trip_off,
         global_hessian_fem_offset,
         m_d_stitch_paired_vertex,
         m_d_stitch_rest_offset,
@@ -12760,7 +10726,8 @@ void calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInverses,
                                     int*                    col_ids,
                                     double                  IPC_dt,
                                     int global_hessian_fem_offset,
-                                    const int*              tet_to_abd_body /* nullable, indexed in GLOBAL tet space */)
+                                    const int*              tet_to_abd_body /* nullable, indexed in GLOBAL tet space */,
+                                    cudaStream_t            stream = 0)
 {
     int numbers = tetrahedraNum_FEM;
     if(numbers < 1)
@@ -12769,7 +10736,7 @@ void calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInverses,
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
     // [nv-port 7] structured dF/dx kernel by default; STIFF_FEM_DENSE=1 = the original dense products
     static const bool s_fem_dense = getenv("STIFF_FEM_DENSE") != nullptr;
-    (s_fem_dense ? _calculate_fem_gradient_hessian : _calculate_fem_gradient_hessian_sparse)<<<blockNum, threadNum>>>(
+    (s_fem_dense ? _calculate_fem_gradient_hessian : _calculate_fem_gradient_hessian_sparse)<<<blockNum, threadNum, 0, stream>>>(
         DmInverses + tetrahedraNum_ABD,
         vertexes,
         tetrahedras + tetrahedraNum_ABD,
@@ -12802,14 +10769,15 @@ void calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* triDmInvers
                                              int*             row_ids,
                                              int*             col_ids,
                                              double           IPC_dt,
-                                             int global_hessian_fem_offset)
+                                             int global_hessian_fem_offset,
+                                             cudaStream_t     stream = 0)
 {
     int numbers = triangleNum;
     if(numbers < 1)
         return;
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
-    _calculate_triangle_fem_gradient_hessian<<<blockNum, threadNum>>>(triDmInverses,
+    _calculate_triangle_fem_gradient_hessian<<<blockNum, threadNum, 0, stream>>>(triDmInverses,
                                                                       vertexes,
                                                                       triangles,
                                                                       area,
@@ -12882,14 +10850,15 @@ void calculate_bending_gradient_hessian(const double3*   vertexes,
                                         int*             col_ids,
                                         double           IPC_dt,
                                         int global_hessian_fem_offset,
-                                        const double*    theta_p)
+                                        const double*    theta_p,
+                                        cudaStream_t     stream = 0)
 {
     int numbers = edgeNum;
     if(numbers < 1)
         return;
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
-    _calculate_bending_gradient_hessian<<<blockNum, threadNum>>>(vertexes,
+    _calculate_bending_gradient_hessian<<<blockNum, threadNum, 0, stream>>>(vertexes,
                                                                  rest_vertexes,
                                                                  edges,
                                                                  edges_adj_vertex,
@@ -12920,14 +10889,15 @@ void calculate_quad_bending_gradient_hessian(const double3* vertexes,
                                              int*             row_ids,
                                              int*             col_ids,
                                              double           IPC_dt,
-                                             int global_hessian_fem_offset)
+                                             int global_hessian_fem_offset,
+                                             cudaStream_t     stream = 0)
 {
     int numbers = edgeNum;
     if(numbers < 1)
         return;
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
-    _calculate_quad_bending_gradient_hessian<<<blockNum, threadNum>>>(vertexes,
+    _calculate_quad_bending_gradient_hessian<<<blockNum, threadNum, 0, stream>>>(vertexes,
                                                                       rest_vertexes,
                                                                       edges,
                                                                       edges_adj_vertex,
@@ -13281,7 +11251,7 @@ void updateNeighborInfo(unsigned int*   _neighborList,
 void calcTetMChash(uint64_t*         _MChash,
                    const double3*    _vertexes,
                    uint4*            tets,
-                   const const AABB* _MaxBv,
+                   const AABB*       _MaxBv,
                    const uint32_t*   sortMapVertIndex,
                    int               number)
 {
@@ -13906,12 +11876,19 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         printf("[pergroup-kappa] enabled, NG=%d\n", NG);
     }
 
-    CUDA_SAFE_CALL(cudaMemset(TetMesh.fb, 0, vertexNum * sizeof(double3)));
-    // [multi-env determinism 4.3] zero the binned contact/friction gradient accumulator
-    // (bins start at 0; deposits add exactly). Combined back into contact_grads after ground.
-    CUDA_SAFE_CALL(cudaMemset(g_grad_binned, 0,
-                              3 * (size_t)vertexNum * BINNED_K * sizeof(double)));
-    CUDA_SAFE_CALL(cudaMemset(TetMesh.shape_grads, 0, vertexNum * sizeof(double3)));
+    static const bool s_det_grad =
+        (getenv("STIFF_SPMV_DET") != nullptr) || (getenv("STIFF_DIAG_BINNED_GRAD") != nullptr);
+    CUDA_SAFE_CALL(cudaMemsetAsync(TetMesh.fb, 0, vertexNum * sizeof(double3)));
+    if(s_det_grad)
+    {
+        set_gbin_direct(nullptr);
+        CUDA_SAFE_CALL(cudaMemsetAsync(g_grad_binned, 0,
+                                       3 * (size_t)vertexNum * BINNED_K * sizeof(double)));
+    }
+    else
+    {
+        set_gbin_direct(reinterpret_cast<double*>(TetMesh.fb));
+    }
 
     // [multi-env determinism 4.3] zero the reserved-but-unwritten triplet slots (block values +
     // row/col). The contact reservations are provable UPPER BOUNDS (M12/M9/M6 slots per pair,
@@ -13941,15 +11918,15 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         size_t n = s_full ? cap : std::min(cap, static_cast<size_t>(std::max(0LL, contact_end)));
         if(n > 0)
         {
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_values(), 0, n * 9 * sizeof(double)));
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_row_indices(), 0, n * sizeof(int)));
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_col_indices(), 0, n * sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(gipc_global_triplet.block_values(), 0, n * 9 * sizeof(double)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(gipc_global_triplet.block_row_indices(), 0, n * sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(gipc_global_triplet.block_col_indices(), 0, n * sizeof(int)));
         }
         if(s_poison && cap > n)
         {
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_values() + n, 0xFF, (cap - n) * 9 * sizeof(double)));
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_row_indices() + n, 0xFF, (cap - n) * sizeof(int)));
-            CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.block_col_indices() + n, 0xFF, (cap - n) * sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(gipc_global_triplet.block_values() + n, 0xFF, (cap - n) * 9 * sizeof(double)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(gipc_global_triplet.block_row_indices() + n, 0xFF, (cap - n) * sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(gipc_global_triplet.block_col_indices() + n, 0xFF, (cap - n) * sizeof(int)));
         }
     }
 
@@ -14062,7 +12039,7 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
 
     {
         gipc::Timer timer{"cal_barrier_gradient_hessian"};
-        CUDA_SAFE_CALL(cudaMemset(_cpNum, 0, 5 * sizeof(uint32_t)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(_cpNum, 0, 5 * sizeof(uint32_t)));
         //calBarrierHessian();
         //calBarrierGradient(contact_grads, Kappa);
 
@@ -14131,10 +12108,15 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
     if(getenv("STIFF_KSUM")) printf("[ksum] cpNumLast=%u gpNumLast=%u\n", h_cpNum_last[0], h_gpNum_last);
 
     computeGroundGradientAndHessian(contact_grads);
-    // [multi-env determinism 4.3] combine the binned contact+friction gradient into
-    // contact_grads (holds the ground gradient). Order-independent ⇒ bit-identical.
-    { int bs = 256, gs = (vertexNum + bs - 1) / bs;
-      _gfxToGrad<<<gs, bs>>>(contact_grads, g_grad_binned, vertexNum); }
+    if(s_det_grad)
+    {
+        int bs = 256, gs = (vertexNum + bs - 1) / bs;
+        _gfxToGrad<<<gs, bs>>>(contact_grads, g_grad_binned, vertexNum);
+    }
+    else
+    {
+        set_gbin_direct(nullptr);
+    }
     if(getenv("STIFF_XENV") && m_d_p2g) {
         printf("[xenv]   (counts: cpNum=%u cpNumLast=%u gpNum=%u gpNumLast=%u)\n",
                h_cpNum[0], h_cpNum_last[0], (unsigned)h_gpNum, (unsigned)h_gpNum_last);
@@ -14189,75 +12171,240 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
     //CUDA_SAFE_CALL(cudaDeviceSynchronize());
 
 
+    int abd_dofs = abd_fem_count_info.abd_body_num * 4;
+    int fem_global_hessian_index_offset = -abd_fem_count_info.abd_point_num + abd_dofs;
+    const int fem_nonliq_triplets =
+        abd_fem_count_info.fem_tet_num * 10 + tri_edge_num * 10 + triangleNum * 6 + softNum;
+    static const bool s_async_fem_ok =
+        !s_det_grad
+        && (getenv("STIFF_ABD_PRECOND_LEGACY") == nullptr)
+        && (getenv("STIFF_CONV_BINNED") == nullptr)
+        && (getenv("STIFF_ABD_FORCE_CONV2") == nullptr)
+        && (getenv("STIFF_SHAPE_STAGE") == nullptr)
+        && (getenv("STIFF_XENV") == nullptr)
+        && (getenv("STIFF_NO_ASYNC_FEM") == nullptr);
+    const bool overlap_fem_abd =
+        s_async_fem_ok
+        && (m_aux_stream != nullptr)
+        && (abd_fem_count_info.abd_body_num > 0)
+        && (fem_nonliq_triplets > 0 || gipc_global_triplet.fem_fem_contact_num > 0)
+        && (m_liquid == nullptr);
+
+    int fem_triplet_start = 0;
+    int fem_triplet_num   = 0;
+
+    if(overlap_fem_abd)
     {
-        gipc::Timer timer{"setup_abd_system_gradient_hessian"};
+        m_abd_system->m_stitch_count           = m_d_stitch_paired_vertex ? softNum : 0;
+        m_abd_system->m_d_stitch_paired_vertex = m_d_stitch_paired_vertex;
+        m_abd_system->m_d_stitch_rest_offset   = m_d_stitch_rest_offset;
+        m_abd_system->m_d_stitch_abd_body_id   = m_d_stitch_abd_body_id;
+        m_abd_system->m_d_stitch_fem_vertex_id = targetInd;
+        m_abd_system->m_d_all_vertexes         = _vertexes;
+        m_abd_system->m_stitch_motion_rate     = softMotionRate;
+        m_abd_system->m_stitch_rate            = animation_fullRate;
 
-        // Set stitch spring parameters for ABD-side bilateral coupling
-        // Only report stitch count when data pointers are valid; otherwise
-        // the ABD system reserves triplet slots that are never written,
-        // leaving garbage in the preconditioner and causing illegal access.
-        m_abd_system->m_stitch_count              = m_d_stitch_paired_vertex ? softNum : 0;
-        m_abd_system->m_d_stitch_paired_vertex    = m_d_stitch_paired_vertex;
-        m_abd_system->m_d_stitch_rest_offset      = m_d_stitch_rest_offset;
-        m_abd_system->m_d_stitch_abd_body_id      = m_d_stitch_abd_body_id;
-        m_abd_system->m_d_stitch_fem_vertex_id    = targetInd;
-        m_abd_system->m_d_all_vertexes            = _vertexes;
-        m_abd_system->m_stitch_motion_rate        = softMotionRate;
-        m_abd_system->m_stitch_rate               = animation_fullRate;
+        // 1. Pre-convert ABD-ABD raw contact blocks & reserve full triplet capacity so both streams
+        //    operate on a guaranteed non-reallocating buffer with disjoint regions:
+        //    - aux stream: [0, fem_fem_contact_num) AND [fem_triplet_start, fem_triplet_start + fem_nonliq_triplets)
+        //    - main stream: [fem_fem_contact_num, fem_triplet_start) via scratch >= fem_triplet_start + fem_nonliq_triplets
+        fem_triplet_start = m_abd_system->preconvert_abd_contacts_and_reserve(
+            *m_abd_sim_data, gipc_global_triplet, fem_nonliq_triplets);
 
+        if(!m_aux_reset_event)
+            CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_aux_reset_event, cudaEventDisableTiming));
+        if(!m_aux_done_event)
+            CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_aux_done_event, cudaEventDisableTiming));
+        CUDA_SAFE_CALL(cudaEventRecord(m_aux_reset_event, cudaStreamPerThread));
+        CUDA_SAFE_CALL(cudaStreamWaitEvent(m_aux_stream, m_aux_reset_event, 0));
+
+        // 2. Launch FEM-FEM contact row remap + FEM/bending/triangle/soft assembly on m_aux_stream
+        if(gipc_global_triplet.fem_fem_contact_num > 0)
+        {
+            muda::ParallelFor(256, m_aux_stream)
+                .kernel_name(__FUNCTION__)
+                .apply(gipc_global_triplet.fem_fem_contact_num,
+                       [cfem_rows = gipc_global_triplet.block_row_indices(
+                            gipc_global_triplet.h_fem_fem_contact_start_id),
+                        cfem_cols = gipc_global_triplet.block_col_indices(
+                            gipc_global_triplet.h_fem_fem_contact_start_id),
+                        cfem_vals = gipc_global_triplet.block_values(
+                            gipc_global_triplet.h_fem_fem_contact_start_id),
+                        BDType = TetMesh.BoundaryType,
+                        fem_global_hessian_index_offset] __device__(int i) mutable
+                       {
+                           int row = cfem_rows[i];
+                           int col = cfem_cols[i];
+                           int btypeA = BDType[row];
+                           int btypeB = BDType[col];
+                           if(row <= col)
+                           {
+                               cfem_rows[i] = row + fem_global_hessian_index_offset;
+                               cfem_cols[i] = col + fem_global_hessian_index_offset;
+                               if(btypeA != 0 || btypeB != 0)
+                                   cfem_vals[i].setZero();
+                           }
+                           else
+                           {
+                               cfem_rows[i] = col + fem_global_hessian_index_offset;
+                               cfem_cols[i] = row + fem_global_hessian_index_offset;
+                               cfem_vals[i].setZero();
+                           }
+                       });
+        }
+        int cur_fem_off = fem_triplet_start;
+        if(fem_nonliq_triplets > 0)
+        {
+            zeroBinnedGrad(m_aux_stream);
+            calculate_fem_gradient_hessian(TetMesh.DmInverses,
+                                           TetMesh.vertexes,
+                                           TetMesh.tetrahedras,
+                                           TetMesh.volum,
+                                           shape_grads,
+                                           abd_fem_count_info.fem_tet_num,
+                                           abd_fem_count_info.abd_tet_num,
+                                           TetMesh.lengthRate,
+                                           TetMesh.volumeRate,
+                                           cur_fem_off,
+                                           gipc_global_triplet.block_values(),
+                                           gipc_global_triplet.block_row_indices(),
+                                           gipc_global_triplet.block_col_indices(),
+                                           IPC_dt,
+                                           fem_global_hessian_index_offset,
+                                           TetMesh.d_tet_to_abd_body,
+                                           m_aux_stream);
+            cur_fem_off += abd_fem_count_info.fem_tet_num * 10;
+#ifdef USE_QUADRATIC_BENDING
+            calculate_quad_bending_gradient_hessian(TetMesh.vertexes,
+                                                    TetMesh.rest_vertexes,
+                                                    TetMesh.tri_edges,
+                                                    TetMesh.tri_edge_adj_vertex,
+                                                    TetMesh.quad_bending_Q,
+                                                    shape_grads,
+                                                    tri_edge_num,
+                                                    bendStiff,
+                                                    cur_fem_off,
+                                                    gipc_global_triplet.block_values(),
+                                                    gipc_global_triplet.block_row_indices(),
+                                                    gipc_global_triplet.block_col_indices(),
+                                                    IPC_dt,
+                                                    fem_global_hessian_index_offset,
+                                                    m_aux_stream);
+#else
+            calculate_bending_gradient_hessian(TetMesh.vertexes,
+                                               TetMesh.rest_vertexes,
+                                               TetMesh.tri_edges,
+                                               TetMesh.tri_edge_adj_vertex,
+                                               shape_grads,
+                                               tri_edge_num,
+                                               bendStiff,
+                                               cur_fem_off,
+                                               gipc_global_triplet.block_values(),
+                                               gipc_global_triplet.block_row_indices(),
+                                               gipc_global_triplet.block_col_indices(),
+                                               IPC_dt,
+                                               fem_global_hessian_index_offset,
+                                               TetMesh.bend_theta_p,
+                                               m_aux_stream);
+#endif
+            cur_fem_off += tri_edge_num * 10;
+            calculate_triangle_fem_gradient_hessian(TetMesh.triDmInverses,
+                                                    TetMesh.vertexes,
+                                                    TetMesh.triangles,
+                                                    TetMesh.area,
+                                                    shape_grads,
+                                                    triangleNum,
+                                                    stretchStiff,
+                                                    shearStiff,
+                                                    strainRate,
+                                                    cur_fem_off,
+                                                    gipc_global_triplet.block_values(),
+                                                    gipc_global_triplet.block_row_indices(),
+                                                    gipc_global_triplet.block_col_indices(),
+                                                    IPC_dt,
+                                                    fem_global_hessian_index_offset,
+                                                    m_aux_stream);
+            cur_fem_off += triangleNum * 6;
+            computeSoftConstraintGradientAndHessian(
+                shape_grads, fem_global_hessian_index_offset, cur_fem_off, m_aux_stream);
+            combineBinnedGrad(shape_grads, m_aux_stream);
+            cur_fem_off += softNum;
+        }
+        CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
+
+        // 3. Concurrently run ABD gradient & Hessian assembly on cudaStreamPerThread
         m_abd_system->setup_abd_system_gradient_hessian(
             *m_abd_sim_data,
             TetMesh.BoundaryType,
             muda::BufferView<double3>{TetMesh.fb, vertexNum}.subview(
                 abd_fem_count_info.abd_point_offset, abd_fem_count_info.abd_point_num),
-            gipc_global_triplet);
-    }
-    if(getenv("STIFF_XENV") && m_d_p2g) xenvDiff(TetMesh.fb, "  c.+abd");
+            gipc_global_triplet,
+            fem_nonliq_triplets,
+            true);
 
-    int abd_dofs = abd_fem_count_info.abd_body_num * 4;
-    int fem_global_hessian_index_offset = -abd_fem_count_info.abd_point_num + abd_dofs;
+        CUDA_SAFE_CALL(cudaStreamWaitEvent(cudaStreamPerThread, m_aux_done_event, 0));
+        gipc_global_triplet.global_triplet_offset = cur_fem_off;
+        fem_triplet_num = cur_fem_off - fem_triplet_start;
+    }
+    else
     {
-        muda::ParallelFor(256)
-            .kernel_name(__FUNCTION__)
-            .apply(gipc_global_triplet.fem_fem_contact_num,
-                   [cfem_rows = gipc_global_triplet.block_row_indices(
-                        gipc_global_triplet.h_fem_fem_contact_start_id),
-                    cfem_cols = gipc_global_triplet.block_col_indices(
-                        gipc_global_triplet.h_fem_fem_contact_start_id),
-                    cfem_vals = gipc_global_triplet.block_values(
-                        gipc_global_triplet.h_fem_fem_contact_start_id),
-                    BDType = TetMesh.BoundaryType,
-                    fem_global_hessian_index_offset] __device__(int i) mutable
-                   {
-                       int row = cfem_rows[i];
-                       int col = cfem_cols[i];
-                       int btypeA = BDType[row];
-                       int btypeB = BDType[col];
-                       if(row <= col)
+        {
+            gipc::Timer timer{"setup_abd_system_gradient_hessian"};
+            m_abd_system->m_stitch_count              = m_d_stitch_paired_vertex ? softNum : 0;
+            m_abd_system->m_d_stitch_paired_vertex    = m_d_stitch_paired_vertex;
+            m_abd_system->m_d_stitch_rest_offset      = m_d_stitch_rest_offset;
+            m_abd_system->m_d_stitch_abd_body_id      = m_d_stitch_abd_body_id;
+            m_abd_system->m_d_stitch_fem_vertex_id    = targetInd;
+            m_abd_system->m_d_all_vertexes            = _vertexes;
+            m_abd_system->m_stitch_motion_rate        = softMotionRate;
+            m_abd_system->m_stitch_rate               = animation_fullRate;
+
+            m_abd_system->setup_abd_system_gradient_hessian(
+                *m_abd_sim_data,
+                TetMesh.BoundaryType,
+                muda::BufferView<double3>{TetMesh.fb, vertexNum}.subview(
+                    abd_fem_count_info.abd_point_offset, abd_fem_count_info.abd_point_num),
+                gipc_global_triplet);
+        }
+        if(getenv("STIFF_XENV") && m_d_p2g) xenvDiff(TetMesh.fb, "  c.+abd");
+
+        {
+            muda::ParallelFor(256)
+                .kernel_name(__FUNCTION__)
+                .apply(gipc_global_triplet.fem_fem_contact_num,
+                       [cfem_rows = gipc_global_triplet.block_row_indices(
+                            gipc_global_triplet.h_fem_fem_contact_start_id),
+                        cfem_cols = gipc_global_triplet.block_col_indices(
+                            gipc_global_triplet.h_fem_fem_contact_start_id),
+                        cfem_vals = gipc_global_triplet.block_values(
+                            gipc_global_triplet.h_fem_fem_contact_start_id),
+                        BDType = TetMesh.BoundaryType,
+                        fem_global_hessian_index_offset] __device__(int i) mutable
                        {
-                           cfem_rows[i] = row + fem_global_hessian_index_offset;
-                           cfem_cols[i] = col + fem_global_hessian_index_offset;
-                           if(btypeA != 0 || btypeB != 0)
+                           int row = cfem_rows[i];
+                           int col = cfem_cols[i];
+                           int btypeA = BDType[row];
+                           int btypeB = BDType[col];
+                           if(row <= col)
                            {
+                               cfem_rows[i] = row + fem_global_hessian_index_offset;
+                               cfem_cols[i] = col + fem_global_hessian_index_offset;
+                               if(btypeA != 0 || btypeB != 0)
+                               {
+                                   cfem_vals[i].setZero();
+                               }
+                           }
+                           else
+                           {
+                               cfem_rows[i] = col + fem_global_hessian_index_offset;
+                               cfem_cols[i] = row + fem_global_hessian_index_offset;
                                cfem_vals[i].setZero();
                            }
-                       }
-                       else
-                       {
-                           cfem_rows[i] = col + fem_global_hessian_index_offset;
-                           cfem_cols[i] = row + fem_global_hessian_index_offset;
-                           cfem_vals[i].setZero();
-                       }
-                   });
-    }
+                       });
+        }
 
-    {
         gipc::Timer timer{"cal_fem_gradient_hessian"};
-        int fem_triplet_start = gipc_global_triplet.global_triplet_offset;
-        //CUDA_SAFE_CALL(cudaDeviceSynchronize());
-        // [multi-env determinism 4.3] open the elastic-gradient binned bracket: FEM, bending,
-        // triangle-FEM, strain-limiting AND soft-constraint all scatter to g_gbin; combined
-        // into shape_grads after soft (kinetic is already in shape_grads, written directly).
+        fem_triplet_start = gipc_global_triplet.global_triplet_offset;
         zeroBinnedGrad();
         calculate_fem_gradient_hessian(TetMesh.DmInverses,
                                        TetMesh.vertexes,
@@ -14276,7 +12423,6 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                                        fem_global_hessian_index_offset,
                                        TetMesh.d_tet_to_abd_body);
         gipc_global_triplet.global_triplet_offset += abd_fem_count_info.fem_tet_num * 10;
-
 
 #ifdef USE_QUADRATIC_BENDING
         calculate_quad_bending_gradient_hessian(TetMesh.vertexes,
@@ -14310,7 +12456,6 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                                            TetMesh.bend_theta_p);
 #endif
         gipc_global_triplet.global_triplet_offset += tri_edge_num * 10;
-        //CUDA_SAFE_CALL(cudaDeviceSynchronize());
 
         calculate_triangle_fem_gradient_hessian(TetMesh.triDmInverses,
                                                 TetMesh.vertexes,
@@ -14330,8 +12475,6 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
 
         gipc_global_triplet.global_triplet_offset += triangleNum * 6;
 
-        // [liquid] voxel water elements (gradient into the open g_gbin bracket,
-        // 36 blocks per active voxel; inactive voxels never appear).
         if(m_liquid && m_liquid->has_elements())
         {
             m_liquid->assemble(TetMesh.vertexes,
@@ -14344,15 +12487,13 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
             gipc_global_triplet.global_triplet_offset += m_liquid->triplet_count();
         }
 
-        // [decouple probe] sub-stage e_presoft: kinetic+FEM+bending+triangle (NO soft yet).
-        // Combine current bins into a scratch copy (does NOT disturb shape_grads or the bins).
         if(getenv("STIFF_SHAPE_STAGE") && getenv("STIFF_GRAD_PRE") && TetMesh.d_point_to_group
            && g_dec_frame == atoi(getenv("STIFF_DUMP_FRAME"))
            && g_dec_k == (getenv("STIFF_PROBE_K") ? atoi(getenv("STIFF_PROBE_K")) : 0))
         {
             double3* scratch = TetMesh.temp_double3Mem;
             CUDA_SAFE_CALL(cudaMemcpy(scratch, shape_grads, vertexNum*sizeof(double3), cudaMemcpyDeviceToDevice));
-            combineBinnedGrad(scratch);   // scratch = kinetic + FEM+bending+triangle (bins so far)
+            combineBinnedGrad(scratch);
             std::vector<double3> h(vertexNum);
             CUDA_SAFE_CALL(cudaMemcpy(h.data(), scratch, vertexNum*sizeof(double3), cudaMemcpyDeviceToHost));
             FILE* a=fopen((std::string(getenv("STIFF_GRAD_PRE"))+".epresoft").c_str(),"wb");
@@ -14360,13 +12501,9 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
             printf("[shape-stage] e_presoft (kin+fem+bend+tri, NO soft) dumped @frame %d k=%d\n", g_dec_frame, g_dec_k);
         }
 
-        // [multi-env determinism 4.3] soft constraint is the LAST elastic-side gradient; it
-        // also scatters to g_gbin. Close the bracket: combine all of FEM+bending+triangle+
-        // strain+soft into shape_grads (deterministic).
         computeSoftConstraintGradientAndHessian(shape_grads, fem_global_hessian_index_offset);
         combineBinnedGrad(shape_grads);
         if(getenv("STIFF_XENV") && m_d_p2g) xenvDiff(shape_grads, "  d.elastic(fem+bend+tri+soft)");
-        // [decouple probe] sub-stage 2: shape_grads = kinetic + elastic-bracket (FEM+bend+tri+strain+soft).
         if(getenv("STIFF_SHAPE_STAGE") && getenv("STIFF_GRAD_PRE") && TetMesh.d_point_to_group
            && g_dec_frame == atoi(getenv("STIFF_DUMP_FRAME"))
            && g_dec_k == (getenv("STIFF_PROBE_K") ? atoi(getenv("STIFF_PROBE_K")) : 0))
@@ -14379,8 +12516,9 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         }
         gipc_global_triplet.global_triplet_offset += softNum;
         KSEG("seg_end_soft")
-
-        int fem_triplet_num = gipc_global_triplet.global_triplet_offset - fem_triplet_start;
+        fem_triplet_num = gipc_global_triplet.global_triplet_offset - fem_triplet_start;
+    }
+    {
 
         // [M3.5 substitution method] Chain-rule pinned-vertex FEM Hessian
         // rows/cols onto the ABD body's q-DOFs.  After this:
@@ -14682,7 +12820,12 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                        g12(9)  = lo.x * gz; g12(10) = lo.y * gz; g12(11) = lo.z * gz;
 
                        for(int c = 0; c < 12; ++c)
-                           _binDepBase(g_abd_sysbin + ((size_t)body_id * 12 + c) * BINNED_K, g12(c));
+                       {
+                           if(g_abd_sys_direct)
+                               atomicAdd(&g_abd_sys_direct[(size_t)body_id * 12 + c], g12(c));
+                           else
+                               _binDepBase(g_abd_sysbin + ((size_t)body_id * 12 + c) * BINNED_K, g12(c));
+                       }
                    });
         m_abd_system->couple_bin_close((int)m_abd_system->system_gradient.size());  // [4.3] combine
     }
