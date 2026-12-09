@@ -4,6 +4,32 @@ All notable changes to **stiff-physics** are documented here. This project
 follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] — 2026-12-10
+
+Phase-2 CUDA architectural performance release delivering an additional **2.44× geomean speedup over 0.9.0** (**2.72× cumulative over 0.8.5.5**) across the 33-scene solid/cloth benchmark suite and **1.92× geomean speedup across all 85/85 public Python examples** on NVIDIA Hopper (`sm_90`), with zero API breaking changes and full parity across rigid, soft FEM, cloth, multi-env, MPM liquid, FSI, and MPM solid cutting.
+
+### Added
+- **Native Hopper (`sm_90`) cubin target in prebuilt wheels:** default `CMAKE_CUDA_ARCHITECTURES` expanded from `"80;89;120"` to `"80;89;90;120"` (Ampere, Ada, Hopper, and Blackwell).
+
+### Performance
+- **Stackless warp-cooperative BVH, intra-frame LBVH refit, and line-search CCD superset reuse:**
+  - Replaced 64-entry per-thread traversal stacks (`8.6 KB` stack frame) across all four DCD/CCD BVH query kernels with `0 B`-stack escape-pointer (`NodeMeta`: `escape_idx`, `max_eid`, `uniform_body` rigid-subtree pruning) warp work-stealing and 32-wide leaf narrow-phase with FP32 distance lower-bound culling (`StiffGIPC/gipc/utils/fp32_contact_lower_bound.cuh`, adapted from upstream `libuipc` Apache-2.0; **88.1×** faster on unsimplified 393k-face CAD `R7`).
+  - Decoupled line-search candidate superset buffers (`m_ls_superset_pairs`) from `_ccd_collisionPair` so backtracking trials filter DCD pairs directly from the Newton step's CCD superset without rebuilding or re-traversing the BVH (`STIFF_NO_LS_SUPERSET=1` fallback; `STIFF_VALIDATE_SUPERSET=1` zero-miss verifier).
+  - Replaced intra-frame Morton re-sorting (`thrust::sort_by_key`) with bottom-up LBVH `Refit`/`RefitFullCCD`, pre-allocated `cub::DeviceRadixSort` scratch, stream-pure `calcMaxBV_async`, and concurrent dual-stream face/edge BVH updates.
+- **Stackless contact Hessian assembly (`23.3 KB -> 112 B` stack frame) & multi-stream ABD/FEM overlap:**
+  - Eliminated thread-local `double 12×12` matrices and full Jacobian arrays in `_calBarrierGradientAndHessian` (`23,328 B -> 112 B` stack frame, `0 B` spill), `_calBarrierGradient` (`6,832 B -> 96 B`), and `_calFrictionHessian` via single-column Jacobian evaluation and immediate Rank-1/Rank-2 `3×3` BCOO block emission.
+  - Added direct non-strict contact gradient/ABD atomic accumulation (strict deterministic mode preserved under `STIFF_SPMV_DET=1`), single-warp register-shuffle `12×12` ABD diagonal-block Gauss-Jordan inversion (`0 B` stack), and concurrent multi-stream FEM + ABD gradient/Hessian assembly.
+- **Zero-separate-dot fused PCG graph, direct MAS coarse hierarchy, and 32-bit bit-bounded BCOO sort:**
+  - Fused `p · Ap` into `spmv` warp epilogues and `r · z` into `ABD`, `MAS`, and `Diag` preconditioners, eliminating both full-vector `Cub_PCG_DotReduction` launches inside the PCG CUDA Graph (`9 -> 4` kernels per iteration) alongside fused convergence checks, even-`K` pointer ping-pong, and `PcgGraphSig` capture caching.
+  - Added non-strict direct `float3` / `MasMatrixSymf` coarse-level accumulation in `MASPreconditioner` and coordinate-bounded 32-bit `uint32_t` bit-limited radix sorting in BCOO `Converter`.
+- **Cross-Newton $E_0$ line-search energy reuse, GPU soft-target updates, and outer-loop de-synchronization:**
+  - Reuses the accepted trial energy from line search as the next Newton step's initial energy $E_0$ (`STIFF_NO_E0_REUSE=1` fallback; `STIFF_VALIDATE_E0_REUSE=1` bit-exactness check).
+  - Moved `update_soft_constraint_target_position` (stitch springs & target pins) and `initKappa` ABD dot/norm reductions entirely onto the GPU, eliminating per-frame full-mesh `D2H/H2D` round-trips (`3.4×–5.8×` end-to-end speedup on URDF + cloth/soft-body manipulation scenes).
+  - Removed unused per-frame `minMaxGroundDist`/`minMaxSelfDist` device synchronizations and gated per-frame `stats.json` / `timeCost.txt` disk serialization behind `STIFF_WRITE_STATS=1`.
+
+### Fixed
+- **Eliminated implicit stream synchronization in no-op `muda` buffer/vector resizes:** `muda::DeviceBuffer::resize` and `muda::DeviceDenseVector::resize` now early-return when `new_size == size()` instead of destroying/recreating `cusparseDnVecDescr` and invoking `.wait()` stream synchronizations ~10 times per Newton iteration.
+
 ## [0.9.0] — 2026-12-02
 
 Unified v0.9 release combining three major engine tracks onto 0.8.5.5:
