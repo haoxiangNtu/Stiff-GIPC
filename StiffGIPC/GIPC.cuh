@@ -36,6 +36,7 @@ class GIPC
     // deterministic). Zero offset ⇒ d_bvh_vertexes == _vertexes ⇒ no behavior change.
     double3*  d_env_offset   = nullptr;
     double3*  d_bvh_vertexes = nullptr;
+    bool      m_has_env_offset = false;
     // [multi-env P2 / per-env BVH] per-env face/edge index lists (the BVH _active_idx subset).
     // Faces/edges grouped by env via d_point_to_group[face.x]; per-env [offset,count) so the
     // BVH Construct/Detect can be looped per env on LOCAL _vertexes (full precision, no cross-
@@ -51,7 +52,7 @@ class GIPC
     // bvh_f/bvh_e's scratch to pool slot i%K and run Construct+Detect on stream i%K (Construct captures
     // the swapped pointers at host-launch time, so different slots overlap; same-slot envs serialize on
     // the same stream). Shared I/O (verts/edges/_collisionPair/_cpNum...) stays on bvh_f/bvh_e.
-    struct BvhScratch { Node* nodes=nullptr; AABB* bvs=nullptr; uint64_t* mch=nullptr;
+    struct BvhScratch { Node* nodes=nullptr; NodeMeta* meta=nullptr; AABB* bvs=nullptr; uint64_t* mch=nullptr;
                         uint32_t* idx=nullptr; AABB* tmp=nullptr; uint32_t* flags=nullptr; int* node_env=nullptr;
                         // [perenv-parallel #2] per-slot cub sort scratch: the Morton sort must not
                         // cudaMalloc/cudaFree (device-wide syncs serialized the pool streams).
@@ -229,6 +230,17 @@ class GIPC
     uint32_t m_dcd_snap_count  = 0;
     int      m_dcd_snap_cap    = 0;
     void     snapshotDcdCcdPairs();
+    // [nv-phase2 Step 2] Intra-frame BVH Refit counter + Line-Search Swept Superset DCD cache
+    int       m_bvh_updates_in_frame  = 0;
+    uint32_t* m_ccd_ee_obj_idx        = nullptr;
+    int4*     m_ls_superset_pairs     = nullptr;
+    uint32_t* m_ls_superset_obj_idx   = nullptr;
+    uint32_t  m_ls_superset_count     = 0;
+    int       m_ls_superset_cap       = 0;
+    double    m_ls_superset_max_alpha = 0.0;
+    bool      m_ls_superset_valid     = false;
+    void      snapshotCcdSuperset(double max_alpha);
+    void      filterCPFromSuperset();
     uint32_t h_gpNum     = 0;
 
     uint32_t h_close_cpNum = 0;
@@ -496,7 +508,7 @@ class GIPC
     void init(double m_meanMass, double m_meanVolumn, double3 minConer, double3 maxConer, double buffScale = 1);
 
     void buildCP();
-    void buildFullCP(const double& alpha, const double* alpha_dev = nullptr);
+    void buildFullCP(const double& alpha, const double* alpha_dev = nullptr, double gapl_override = 0.0);
     void buildBVH();
     // [multi-env P2] build the per-env face/edge index lists (once; topology static). NG = #groups.
     void buildPerEnvBVHIndex(int NG, const int* d_point_to_group);

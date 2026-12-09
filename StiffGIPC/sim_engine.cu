@@ -424,17 +424,25 @@ void SimEngine::set_env_offsets(const std::vector<double>& per_group_xyz)
     const auto&  bg  = tm.body_groups;                  // body  -> group
     int          n   = ipc.vertexNum;
     std::vector<double3> off(n, make_double3(0.0, 0.0, 0.0));
+    bool any_nonzero = false;
     for(int v = 0; v < n && v < (int)p2b.size(); ++v)
     {
         int b = p2b[v];
         int g = (b >= 0 && b < (int)bg.size()) ? bg[b] : -1;
         if(g >= 0 && g < G)
-            off[v] = make_double3(per_group_xyz[3 * g + 0],
-                                  per_group_xyz[3 * g + 1],
-                                  per_group_xyz[3 * g + 2]);
+        {
+            const double ox = per_group_xyz[3 * g + 0];
+            const double oy = per_group_xyz[3 * g + 1];
+            const double oz = per_group_xyz[3 * g + 2];
+            off[v] = make_double3(ox, oy, oz);
+            if(ox != 0.0 || oy != 0.0 || oz != 0.0) any_nonzero = true;
+        }
     }
     CUDA_SAFE_CALL(cudaMemcpy(ipc.d_env_offset, off.data(),
                               n * sizeof(double3), cudaMemcpyHostToDevice));
+    ipc.m_has_env_offset = any_nonzero;
+    ipc.bvh_f._vertexes  = any_nonzero ? ipc.d_bvh_vertexes : ipc._vertexes;
+    ipc.bvh_e._vertexes  = any_nonzero ? ipc.d_bvh_vertexes : ipc._vertexes;
     if(::g_gipc_log_level >= 1)
         printf("[env-offset] uploaded per-vertex offsets: %d groups, %d verts\n", G, n);
 }

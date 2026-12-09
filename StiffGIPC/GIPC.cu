@@ -9318,6 +9318,12 @@ void GIPC::FREE_DEVICE_MEM()
     }
     if(_dcd_ccd_snapshot) { CUDA_SAFE_CALL(cudaFree(_dcd_ccd_snapshot)); _dcd_ccd_snapshot = nullptr; }
     m_dcd_snap_count = 0; m_dcd_snap_cap = 0;
+    if(m_ccd_ee_obj_idx)      { CUDA_SAFE_CALL(cudaFree(m_ccd_ee_obj_idx));      m_ccd_ee_obj_idx = nullptr; }
+    if(m_ls_superset_pairs)   { CUDA_SAFE_CALL(cudaFree(m_ls_superset_pairs));   m_ls_superset_pairs = nullptr; }
+    if(m_ls_superset_obj_idx) { CUDA_SAFE_CALL(cudaFree(m_ls_superset_obj_idx)); m_ls_superset_obj_idx = nullptr; }
+    m_ls_superset_count = 0; m_ls_superset_cap = 0;
+    m_ls_superset_max_alpha = 0.0; m_ls_superset_valid = false;
+    m_bvh_updates_in_frame = 0; m_has_env_offset = false;
     if(m_ground_trial_invalid)
     {
         CUDA_SAFE_CALL(cudaFree(m_ground_trial_invalid));
@@ -9347,6 +9353,8 @@ void GIPC::MALLOC_DEVICE_MEM()
                               ((size_t)MAX_COLLITION_PAIRS_NUM + 1) * sizeof(int4)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&_ccd_collisonPairs,
                               ((size_t)MAX_CCD_COLLITION_PAIRS_NUM + 1) * sizeof(int4)));
+    CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_ee_obj_idx,
+                              ((size_t)MAX_CCD_COLLITION_PAIRS_NUM + 1) * sizeof(uint32_t)));
     set_emit_caps(MAX_COLLITION_PAIRS_NUM, MAX_CCD_COLLITION_PAIRS_NUM);
     CUDA_SAFE_CALL(cudaMalloc((void**)&_environment_collisionPair,
                               surf_vertexNum * sizeof(int)));
@@ -9448,10 +9456,10 @@ void GIPC::MALLOC_DEVICE_MEM()
 
 void GIPC::initBVH(int* _btype, int* _bodyId, int* _collision_skip_matrix, int _collision_body_count)
 {
-
+    double3* bvh_verts = m_has_env_offset ? d_bvh_vertexes : _vertexes;
     bvh_e.init(_bodyId,
                _btype,
-               d_bvh_vertexes,   // [multi-env] BVH on offset-separated verts; narrow-phase uses local _vertexes
+               bvh_verts,
                _rest_vertexes,
                _edges,
                _collisonPairs,
@@ -9462,9 +9470,10 @@ void GIPC::initBVH(int* _btype, int* _bodyId, int* _collision_skip_matrix, int _
                surf_vertexNum,
                _collision_skip_matrix,
                _collision_body_count);
+    bvh_e._ccd_ee_obj_idx = m_ccd_ee_obj_idx;
     bvh_f.init(_bodyId,
                _btype,
-               d_bvh_vertexes,   // [multi-env] BVH on offset-separated verts; narrow-phase uses local _vertexes
+               bvh_verts,
                _faces,
                _surfVerts,
                _collisonPairs,
@@ -10739,8 +10748,12 @@ void GIPC::buildCP()
             CUDA_SAFE_CALL(cudaFree(_ccd_collisonPairs));
             CUDA_SAFE_CALL(cudaMalloc((void**)&_ccd_collisonPairs,
                                       ((size_t)newcap + 1) * sizeof(int4)));
+            if(m_ccd_ee_obj_idx) CUDA_SAFE_CALL(cudaFree(m_ccd_ee_obj_idx));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_ee_obj_idx,
+                                      ((size_t)newcap + 1) * sizeof(uint32_t)));
             MAX_CCD_COLLITION_PAIRS_NUM = newcap;
             bvh_f._ccd_collisionPair = bvh_e._ccd_collisionPair = _ccd_collisonPairs;
+            bvh_e._ccd_ee_obj_idx    = m_ccd_ee_obj_idx;
         }
         bvh_f._collisionPair = bvh_e._collisionPair = _collisonPairs;
         bvh_f._MatIndex      = bvh_e._MatIndex      = _MatIndex;
@@ -10785,9 +10798,148 @@ void GIPC::snapshotDcdCcdPairs()
         CUDA_SAFE_CALL(cudaMalloc((void**)&_dcd_ccd_snapshot,
                                   (size_t)m_dcd_snap_cap * sizeof(int4)));
     }
-    CUDA_SAFE_CALL(cudaMemcpy(_dcd_ccd_snapshot, _ccd_collisonPairs,
-                              (size_t)m_dcd_snap_count * sizeof(int4),
-                              cudaMemcpyDeviceToDevice));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(_dcd_ccd_snapshot, _ccd_collisonPairs,
+                                   (size_t)m_dcd_snap_count * sizeof(int4),
+                                   cudaMemcpyDeviceToDevice, 0));
+}
+
+void GIPC::snapshotCcdSuperset(double max_alpha)
+{
+    m_ls_superset_count     = h_ccd_cpNum;
+    m_ls_superset_max_alpha = max_alpha;
+    m_ls_superset_valid     = true;
+    if(m_ls_superset_count == 0)
+        return;
+    if((int)m_ls_superset_count > m_ls_superset_cap)
+    {
+        if(m_ls_superset_pairs)   CUDA_SAFE_CALL(cudaFree(m_ls_superset_pairs));
+        if(m_ls_superset_obj_idx) CUDA_SAFE_CALL(cudaFree(m_ls_superset_obj_idx));
+        m_ls_superset_cap = (int)(m_ls_superset_count + m_ls_superset_count / 2) + 64;
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_ls_superset_pairs,
+                                  (size_t)m_ls_superset_cap * sizeof(int4)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_ls_superset_obj_idx,
+                                  (size_t)m_ls_superset_cap * sizeof(uint32_t)));
+    }
+    CUDA_SAFE_CALL(cudaMemcpyAsync(m_ls_superset_pairs, _ccd_collisonPairs,
+                                   (size_t)m_ls_superset_count * sizeof(int4),
+                                   cudaMemcpyDeviceToDevice, 0));
+    if(m_ccd_ee_obj_idx)
+    {
+        CUDA_SAFE_CALL(cudaMemcpyAsync(m_ls_superset_obj_idx, m_ccd_ee_obj_idx,
+                                       (size_t)m_ls_superset_count * sizeof(uint32_t),
+                                       cudaMemcpyDeviceToDevice, 0));
+    }
+}
+
+__global__ void _addEnvOffset(double3* out, const double3* v, const double3* off, int n);
+
+void GIPC::filterCPFromSuperset()
+{
+    if(m_skip_all_collision)
+    {
+        memset(h_cpNum, 0, sizeof(h_cpNum));
+        h_gpNum = 0;
+        return;
+    }
+
+    set_ee_nodedup(getenv("STIFF_EE_NODEDUP") ? 1 : 0);
+    set_ee_detgate(getenv("STIFF_EE_DETGATE") ? 1 : 0);
+    set_ee_canon(getenv("STIFF_EE_CANON") ? 1 : 0);
+    set_ee_nomollify(getenv("STIFF_EE_NOMOLLIFY") ? 1 : 0);
+
+    const double3* eval_verts = _vertexes;
+    if(m_has_env_offset)
+    {
+        int bs = 256, gs = ((int)vertexNum + bs - 1) / bs;
+        _addEnvOffset<<<gs, bs>>>(d_bvh_vertexes, _vertexes, d_env_offset, vertexNum);
+        eval_verts = d_bvh_vertexes;
+    }
+    const int nE        = bvh_e.active_leaf_count();
+    const bool skip_self = (getenv("STIFF_SKIP_F") != nullptr || getenv("STIFF_SKIP_E") != nullptr);
+    if(skip_self)
+    {
+        buildBVH();
+        buildCP();
+        return;
+    }
+
+    CUDA_SAFE_CALL(cudaMemsetAsync(_cpNum, 0, 6 * sizeof(uint32_t), 0));
+    CUDA_SAFE_CALL(cudaMemsetAsync(_gdCollapse, 0, sizeof(int), 0));
+    if(m_ls_superset_count > 0)
+    {
+        filterSupersetDCD(eval_verts,
+                          _rest_vertexes,
+                          m_ls_superset_pairs,
+                          m_ls_superset_obj_idx,
+                          (int)m_ls_superset_count,
+                          dHat,
+                          _cpNum,
+                          _MatIndex,
+                          _collisonPairs,
+                          _ccd_collisonPairs,
+                          nE,
+                          0);
+    }
+    GroundCollisionDetect();
+
+    {
+        uint32_t cp_gp_buf[6];
+        CUDA_SAFE_CALL(cudaMemcpy(cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
+        h_gpNum = cp_gp_buf[5];
+    }
+
+    while((int)h_cpNum[0] > MAX_COLLITION_PAIRS_NUM)
+    {
+        int newcap = (int)(h_cpNum[0] + h_cpNum[0] / 2) + 1;
+        printf("[DCD-superset-grow] h_cpNum=%u > cap=%d -> grow to %d, redo filter\n",
+               h_cpNum[0], MAX_COLLITION_PAIRS_NUM, newcap);
+        CUDA_SAFE_CALL(cudaFree(_collisonPairs));
+        CUDA_SAFE_CALL(cudaFree(_MatIndex));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&_collisonPairs, ((size_t)newcap + 1) * sizeof(int4)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&_MatIndex,      ((size_t)newcap + 1) * sizeof(int)));
+        MAX_COLLITION_PAIRS_NUM = newcap;
+        if(MAX_COLLITION_PAIRS_NUM > MAX_CCD_COLLITION_PAIRS_NUM)
+        {
+            CUDA_SAFE_CALL(cudaFree(_ccd_collisonPairs));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&_ccd_collisonPairs,
+                                      ((size_t)newcap + 1) * sizeof(int4)));
+            if(m_ccd_ee_obj_idx) CUDA_SAFE_CALL(cudaFree(m_ccd_ee_obj_idx));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_ee_obj_idx,
+                                      ((size_t)newcap + 1) * sizeof(uint32_t)));
+            MAX_CCD_COLLITION_PAIRS_NUM = newcap;
+            bvh_f._ccd_collisionPair = bvh_e._ccd_collisionPair = _ccd_collisonPairs;
+            bvh_e._ccd_ee_obj_idx    = m_ccd_ee_obj_idx;
+        }
+        bvh_f._collisionPair = bvh_e._collisionPair = _collisonPairs;
+        bvh_f._MatIndex      = bvh_e._MatIndex      = _MatIndex;
+        set_emit_caps(MAX_COLLITION_PAIRS_NUM, MAX_CCD_COLLITION_PAIRS_NUM);
+        CUDA_SAFE_CALL(cudaMemsetAsync(_cpNum, 0, 6 * sizeof(uint32_t), 0));
+        CUDA_SAFE_CALL(cudaMemsetAsync(_gdCollapse, 0, sizeof(int), 0));
+        if(m_ls_superset_count > 0)
+        {
+            filterSupersetDCD(eval_verts,
+                              _rest_vertexes,
+                              m_ls_superset_pairs,
+                              m_ls_superset_obj_idx,
+                              (int)m_ls_superset_count,
+                              dHat,
+                              _cpNum,
+                              _MatIndex,
+                              _collisonPairs,
+                              _ccd_collisonPairs,
+                              nE,
+                              0);
+        }
+        GroundCollisionDetect();
+        uint32_t cp_gp_buf[6];
+        CUDA_SAFE_CALL(cudaMemcpy(cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
+        h_gpNum = cp_gp_buf[5];
+    }
+
+    snapshotDcdCcdPairs();
+    throwIfGroundDistanceInvalid();
 }
 
 // IPC's invariant is ground distance d > 0, maintained by
@@ -11618,14 +11770,15 @@ void GIPC::buildBVH_and_CP_perenv_CCD(double alpha, const double* alpha_dev)
     if(ccd_par) { int cap = getenv("STIFF_PERENV_K") ? atoi(getenv("STIFF_PERENV_K")) : 8;
                   ccd_K = (int)h_perenv_active.size(); if(ccd_K > cap) ccd_K = cap; if(ccd_K < 1) ccd_K = 1;
                   allocPerEnvPool(ccd_K); }
-    BvhScratch cof{bvh_f._nodes,bvh_f._bvs,bvh_f._MChash,bvh_f._indices,bvh_f._tempLeafBox,bvh_f._flags,bvh_f.m_node_env,
+    BvhScratch cof{bvh_f._nodes,bvh_f._meta,bvh_f._bvs,bvh_f._MChash,bvh_f._indices,bvh_f._tempLeafBox,bvh_f._flags,bvh_f.m_node_env,
                    bvh_f._sort_tmp,bvh_f._sort_tmp_bytes,bvh_f._mch_alt,bvh_f._idx_alt,bvh_f._sort_cap};
-    BvhScratch coe{bvh_e._nodes,bvh_e._bvs,bvh_e._MChash,bvh_e._indices,bvh_e._tempLeafBox,bvh_e._flags,bvh_e.m_node_env,
+    BvhScratch coe{bvh_e._nodes,bvh_e._meta,bvh_e._bvs,bvh_e._MChash,bvh_e._indices,bvh_e._tempLeafBox,bvh_e._flags,bvh_e.m_node_env,
                    bvh_e._sort_tmp,bvh_e._sort_tmp_bytes,bvh_e._mch_alt,bvh_e._idx_alt,bvh_e._sort_cap};
-    auto cswapIn = [](lbvh& b, BvhScratch& s){ b._nodes=s.nodes; b._bvs=s.bvs; b._MChash=s.mch;
+    auto cswapIn = [](lbvh& b, BvhScratch& s){ b._nodes=s.nodes; b._meta=s.meta; b._bvs=s.bvs; b._MChash=s.mch;
         b._indices=s.idx; b._tempLeafBox=s.tmp; b._flags=s.flags; b.m_node_env=s.node_env;
         b._sort_tmp=s.sort_tmp; b._sort_tmp_bytes=s.sort_bytes;
-        b._mch_alt=s.mch_alt; b._idx_alt=s.idx_alt; b._sort_cap=s.sort_cap; };
+        b._mch_alt=s.mch_alt; b._idx_alt=s.idx_alt; b._sort_cap=s.sort_cap;
+        b._built_leaf_count=0; b._built_active_idx=nullptr; };
   ccd_redo:
     CUDA_SAFE_CALL(cudaMemset(_cpNum, 0, sizeof(uint32_t)));
     // memset is on the DEFAULT stream; pool-stream detects atomicAdd _cpNum → make the zero globally
@@ -11669,18 +11822,21 @@ void GIPC::buildBVH_and_CP_perenv_CCD(double alpha, const double* alpha_dev)
                h_ccd_cpNum, MAX_CCD_COLLITION_PAIRS_NUM, newcap);
         CUDA_SAFE_CALL(cudaFree(_ccd_collisonPairs));
         CUDA_SAFE_CALL(cudaMalloc((void**)&_ccd_collisonPairs, ((size_t)newcap + 1) * sizeof(int4)));
+        if(m_ccd_ee_obj_idx) CUDA_SAFE_CALL(cudaFree(m_ccd_ee_obj_idx));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_ee_obj_idx, ((size_t)newcap + 1) * sizeof(uint32_t)));
         MAX_CCD_COLLITION_PAIRS_NUM = newcap;
         bvh_f._ccd_collisionPair = bvh_e._ccd_collisionPair = _ccd_collisonPairs;
+        bvh_e._ccd_ee_obj_idx    = m_ccd_ee_obj_idx;
         set_emit_caps(MAX_COLLITION_PAIRS_NUM, MAX_CCD_COLLITION_PAIRS_NUM);
         goto ccd_redo;
     }
-    bvh_f._active_idx = nullptr; bvh_f.face_number_active = 0;
-    bvh_e._active_idx = nullptr; bvh_e.face_number_active = 0;
+    bvh_f._active_idx = nullptr; bvh_f.face_number_active = 0; bvh_f._built_leaf_count = 0;
+    bvh_e._active_idx = nullptr; bvh_e.face_number_active = 0; bvh_e._built_leaf_count = 0;
     bvh_f._vertexes = sf;
     bvh_e._vertexes = se;
 }
 
-void GIPC::buildFullCP(const double& alpha, const double* alpha_dev)
+void GIPC::buildFullCP(const double& alpha, const double* alpha_dev, double gapl_override)
 {
     if(m_skip_all_collision)
     {
@@ -11709,9 +11865,9 @@ void GIPC::buildFullCP(const double& alpha, const double* alpha_dev)
     CUDA_SAFE_CALL(cudaStreamWaitEvent(m_aux_stream, m_aux_reset_event, 0));
 
     // Same overlap pattern as buildCP.
-    bvh_f.SelfCollitionFullDetect(dHat, _moveDir, alpha, 0, alpha_dev);
+    bvh_f.SelfCollitionFullDetect(dHat, _moveDir, alpha, 0, alpha_dev, gapl_override);
     bvh_e.SelfCollitionFullDetect(
-        dHat, _moveDir, alpha, m_aux_stream, alpha_dev);
+        dHat, _moveDir, alpha, m_aux_stream, alpha_dev, gapl_override);
     CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
     CUDA_SAFE_CALL(cudaStreamWaitEvent(
         cudaStreamPerThread, m_aux_done_event, 0));
@@ -11730,18 +11886,21 @@ void GIPC::buildFullCP(const double& alpha, const double* alpha_dev)
                h_ccd_cpNum, MAX_CCD_COLLITION_PAIRS_NUM, newcap);
         CUDA_SAFE_CALL(cudaFree(_ccd_collisonPairs));
         CUDA_SAFE_CALL(cudaMalloc((void**)&_ccd_collisonPairs, ((size_t)newcap + 1) * sizeof(int4)));
+        if(m_ccd_ee_obj_idx) CUDA_SAFE_CALL(cudaFree(m_ccd_ee_obj_idx));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_ee_obj_idx, ((size_t)newcap + 1) * sizeof(uint32_t)));
         MAX_CCD_COLLITION_PAIRS_NUM = newcap;
         bvh_f._ccd_collisionPair = _ccd_collisonPairs;
         bvh_e._ccd_collisionPair = _ccd_collisonPairs;
+        bvh_e._ccd_ee_obj_idx    = m_ccd_ee_obj_idx;
         set_emit_caps(MAX_COLLITION_PAIRS_NUM, MAX_CCD_COLLITION_PAIRS_NUM);
         CUDA_SAFE_CALL(cudaMemsetAsync(_cpNum, 0, sizeof(uint32_t), 0));
         // Preserve the v0.8.4.2 grow-redo reset ordering without allocating a
         // temporary event or synchronizing the auxiliary stream on the host.
         CUDA_SAFE_CALL(cudaEventRecord(m_aux_reset_event, cudaStreamPerThread));
         CUDA_SAFE_CALL(cudaStreamWaitEvent(m_aux_stream, m_aux_reset_event, 0));
-        bvh_f.SelfCollitionFullDetect(dHat, _moveDir, alpha, 0, alpha_dev);
+        bvh_f.SelfCollitionFullDetect(dHat, _moveDir, alpha, 0, alpha_dev, gapl_override);
         bvh_e.SelfCollitionFullDetect(
-            dHat, _moveDir, alpha, m_aux_stream, alpha_dev);
+            dHat, _moveDir, alpha, m_aux_stream, alpha_dev, gapl_override);
         CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
         CUDA_SAFE_CALL(cudaStreamWaitEvent(
             cudaStreamPerThread, m_aux_done_event, 0));
@@ -11767,10 +11926,42 @@ void GIPC::buildBVH()
     // [multi-env P2] per-env mode builds trees inside buildCP (per-env loop); skip the merged build.
     if(m_perenv_bvh && m_perenv_bvh_groups > 0)
         return;
-    { int bs = 256, gs = (vertexNum + bs - 1) / bs;
-      _addEnvOffset<<<gs, bs>>>(d_bvh_vertexes, _vertexes, d_env_offset, vertexNum); }
-    bvh_f.Construct();
-    bvh_e.Construct();
+    if(m_has_env_offset)
+    {
+        int bs = 256, gs = (vertexNum + bs - 1) / bs;
+        _addEnvOffset<<<gs, bs>>>(d_bvh_vertexes, _vertexes, d_env_offset, vertexNum);
+    }
+    if(!m_aux_stream)
+        CUDA_SAFE_CALL(cudaStreamCreate(&m_aux_stream));
+    if(!m_aux_reset_event)
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_aux_reset_event, cudaEventDisableTiming));
+    if(!m_aux_done_event)
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_aux_done_event, cudaEventDisableTiming));
+
+    static const bool s_no_refit = [] {
+        const char* e = getenv("STIFF_NO_BVH_REFIT");
+        return e && e[0] && e[0] != '0';
+    }();
+    const bool do_refit = !s_no_refit && !m_liquid
+                       && (m_bvh_updates_in_frame > 0)
+                       && ((m_bvh_updates_in_frame & 7) != 0)
+                       && bvh_f.can_refit() && bvh_e.can_refit();
+
+    CUDA_SAFE_CALL(cudaEventRecord(m_aux_reset_event, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaStreamWaitEvent(m_aux_stream, m_aux_reset_event, 0));
+    if(do_refit)
+    {
+        bvh_f.Refit(0);
+        bvh_e.Refit(m_aux_stream);
+    }
+    else
+    {
+        bvh_f.Construct(0);
+        bvh_e.Construct(m_aux_stream);
+    }
+    CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
+    CUDA_SAFE_CALL(cudaStreamWaitEvent(cudaStreamPerThread, m_aux_done_event, 0));
+    ++m_bvh_updates_in_frame;
 }
 
 // [multi-env cross-env DIAGNOSTIC] scatter a per-vertex buffer into [env*maxL + localid] for
@@ -12029,23 +12220,31 @@ void GIPC::allocPerEnvPool(int K)
     for(int k = 0; k < K; ++k)
     {
         if(!m_pool_f[k].nodes) { BvhScratch& s = m_pool_f[k];
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.nodes,(2*nF-1)*sizeof(Node)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.bvs,(2*nF-1)*sizeof(AABB)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.mch,nF*sizeof(uint64_t)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.idx,nF*sizeof(uint32_t)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.tmp,nF*sizeof(AABB)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.flags,(nF-1)*sizeof(uint32_t)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.node_env,(2*nF-1)*sizeof(int)));
-            allocSort(s, nF); }
+            const size_t nf_node = nF > 0 ? (size_t)(2 * nF - 1) : 1;
+            const size_t nf_leaf = nF > 0 ? (size_t)nF : 1;
+            const size_t nf_int  = nF > 1 ? (size_t)(nF - 1) : 1;
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.nodes,nf_node*sizeof(Node)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.meta,nf_node*sizeof(NodeMeta)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.bvs,nf_node*sizeof(AABB)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.mch,nf_leaf*sizeof(uint64_t)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.idx,nf_leaf*sizeof(uint32_t)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.tmp,nf_leaf*sizeof(AABB)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.flags,nf_int*sizeof(uint32_t)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.node_env,nf_node*sizeof(int)));
+            allocSort(s, nF > 0 ? nF : 1); }
         if(!m_pool_e[k].nodes) { BvhScratch& s = m_pool_e[k];
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.nodes,(2*nE-1)*sizeof(Node)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.bvs,(2*nE-1)*sizeof(AABB)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.mch,nE*sizeof(uint64_t)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.idx,nE*sizeof(uint32_t)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.tmp,nE*sizeof(AABB)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.flags,(nE-1)*sizeof(uint32_t)));
-            CUDA_SAFE_CALL(cudaMalloc((void**)&s.node_env,(2*nE-1)*sizeof(int)));
-            allocSort(s, nE); }
+            const size_t ne_node = nE > 0 ? (size_t)(2 * nE - 1) : 1;
+            const size_t ne_leaf = nE > 0 ? (size_t)nE : 1;
+            const size_t ne_int  = nE > 1 ? (size_t)(nE - 1) : 1;
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.nodes,ne_node*sizeof(Node)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.meta,ne_node*sizeof(NodeMeta)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.bvs,ne_node*sizeof(AABB)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.mch,ne_leaf*sizeof(uint64_t)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.idx,ne_leaf*sizeof(uint32_t)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.tmp,ne_leaf*sizeof(AABB)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.flags,ne_int*sizeof(uint32_t)));
+            CUDA_SAFE_CALL(cudaMalloc((void**)&s.node_env,ne_node*sizeof(int)));
+            allocSort(s, nE > 0 ? nE : 1); }
     }
     m_pool_streams.resize(K);
     for(int k = 0; k < K; ++k) CUDA_SAFE_CALL(cudaStreamCreate(&m_pool_streams[k]));
@@ -12071,14 +12270,15 @@ void GIPC::buildBVH_and_CP_perenv(double dHat)
     if(par) { int cap = getenv("STIFF_PERENV_K") ? atoi(getenv("STIFF_PERENV_K")) : 8;  // concurrency cap
               K = (int)h_perenv_active.size(); if(K > cap) K = cap; if(K < 1) K = 1; allocPerEnvPool(K); }
     // snapshot bvh scratch so we can point-swap per env + restore at the end.
-    BvhScratch of{bvh_f._nodes,bvh_f._bvs,bvh_f._MChash,bvh_f._indices,bvh_f._tempLeafBox,bvh_f._flags,bvh_f.m_node_env,
+    BvhScratch of{bvh_f._nodes,bvh_f._meta,bvh_f._bvs,bvh_f._MChash,bvh_f._indices,bvh_f._tempLeafBox,bvh_f._flags,bvh_f.m_node_env,
                   bvh_f._sort_tmp,bvh_f._sort_tmp_bytes,bvh_f._mch_alt,bvh_f._idx_alt,bvh_f._sort_cap};
-    BvhScratch oe{bvh_e._nodes,bvh_e._bvs,bvh_e._MChash,bvh_e._indices,bvh_e._tempLeafBox,bvh_e._flags,bvh_e.m_node_env,
+    BvhScratch oe{bvh_e._nodes,bvh_e._meta,bvh_e._bvs,bvh_e._MChash,bvh_e._indices,bvh_e._tempLeafBox,bvh_e._flags,bvh_e.m_node_env,
                   bvh_e._sort_tmp,bvh_e._sort_tmp_bytes,bvh_e._mch_alt,bvh_e._idx_alt,bvh_e._sort_cap};
-    auto swapIn = [](lbvh& b, BvhScratch& s){ b._nodes=s.nodes; b._bvs=s.bvs; b._MChash=s.mch;
+    auto swapIn = [](lbvh& b, BvhScratch& s){ b._nodes=s.nodes; b._meta=s.meta; b._bvs=s.bvs; b._MChash=s.mch;
         b._indices=s.idx; b._tempLeafBox=s.tmp; b._flags=s.flags; b.m_node_env=s.node_env;
         b._sort_tmp=s.sort_tmp; b._sort_tmp_bytes=s.sort_bytes;   // [perenv-parallel #2]
-        b._mch_alt=s.mch_alt; b._idx_alt=s.idx_alt; b._sort_cap=s.sort_cap; };
+        b._mch_alt=s.mch_alt; b._idx_alt=s.idx_alt; b._sort_cap=s.sort_cap;
+        b._built_leaf_count=0; b._built_active_idx=nullptr; };
   perenv_redo:
     CUDA_SAFE_CALL(cudaMemset(_cpNum, 0, 5 * sizeof(uint32_t)));
     CUDA_SAFE_CALL(cudaMemset(_gpNum, 0, sizeof(uint32_t)));
@@ -12122,19 +12322,22 @@ void GIPC::buildBVH_and_CP_perenv(double dHat)
         CUDA_SAFE_CALL(cudaFree(_collisonPairs));
         CUDA_SAFE_CALL(cudaFree(_MatIndex));
         CUDA_SAFE_CALL(cudaFree(_ccd_collisonPairs));
+        if(m_ccd_ee_obj_idx) CUDA_SAFE_CALL(cudaFree(m_ccd_ee_obj_idx));
         CUDA_SAFE_CALL(cudaMalloc((void**)&_collisonPairs,     ((size_t)newcap + 1) * sizeof(int4)));
         CUDA_SAFE_CALL(cudaMalloc((void**)&_MatIndex,          ((size_t)newcap + 1) * sizeof(int)));
         CUDA_SAFE_CALL(cudaMalloc((void**)&_ccd_collisonPairs, ((size_t)newcap + 1) * sizeof(int4)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_ee_obj_idx,   ((size_t)newcap + 1) * sizeof(uint32_t)));
         MAX_COLLITION_PAIRS_NUM     = newcap;
         if(newcap > MAX_CCD_COLLITION_PAIRS_NUM) MAX_CCD_COLLITION_PAIRS_NUM = newcap;
         bvh_f._collisionPair     = bvh_e._collisionPair     = _collisonPairs;
         bvh_f._ccd_collisionPair = bvh_e._ccd_collisionPair = _ccd_collisonPairs;
+        bvh_e._ccd_ee_obj_idx    = m_ccd_ee_obj_idx;
         bvh_f._MatIndex          = bvh_e._MatIndex          = _MatIndex;
         set_emit_caps(MAX_COLLITION_PAIRS_NUM, MAX_CCD_COLLITION_PAIRS_NUM);
         goto perenv_redo;
     }
-    bvh_f._active_idx = nullptr; bvh_f.face_number_active = 0;
-    bvh_e._active_idx = nullptr; bvh_e.face_number_active = 0;
+    bvh_f._active_idx = nullptr; bvh_f.face_number_active = 0; bvh_f._built_leaf_count = 0;
+    bvh_e._active_idx = nullptr; bvh_e.face_number_active = 0; bvh_e._built_leaf_count = 0;
     bvh_f._vertexes = saved_f;
     bvh_e._vertexes = saved_e;
     CUDA_SAFE_CALL(cudaMemsetAsync(_gdCollapse, 0, sizeof(int), 0));  // [d-floor fail-fast] reset per detection
@@ -12162,10 +12365,42 @@ void GIPC::buildBVH_FULLCCD(const double& alpha, const double* alpha_dev)
     // [multi-env P2] per-env mode builds swept trees inside buildFullCP; skip merged build.
     if(m_perenv_bvh && m_perenv_bvh_groups > 0)
         return;
-    { int bs = 256, gs = (vertexNum + bs - 1) / bs;
-      _addEnvOffset<<<gs, bs>>>(d_bvh_vertexes, _vertexes, d_env_offset, vertexNum); }
-    bvh_f.ConstructFullCCD(_moveDir, alpha, 0, alpha_dev);
-    bvh_e.ConstructFullCCD(_moveDir, alpha, 0, alpha_dev);
+    if(m_has_env_offset)
+    {
+        int bs = 256, gs = (vertexNum + bs - 1) / bs;
+        _addEnvOffset<<<gs, bs>>>(d_bvh_vertexes, _vertexes, d_env_offset, vertexNum);
+    }
+    if(!m_aux_stream)
+        CUDA_SAFE_CALL(cudaStreamCreate(&m_aux_stream));
+    if(!m_aux_reset_event)
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_aux_reset_event, cudaEventDisableTiming));
+    if(!m_aux_done_event)
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_aux_done_event, cudaEventDisableTiming));
+
+    static const bool s_no_refit = [] {
+        const char* e = getenv("STIFF_NO_BVH_REFIT");
+        return e && e[0] && e[0] != '0';
+    }();
+    const bool do_refit = !s_no_refit && !m_liquid
+                       && (m_bvh_updates_in_frame > 0)
+                       && ((m_bvh_updates_in_frame & 7) != 0)
+                       && bvh_f.can_refit() && bvh_e.can_refit();
+
+    CUDA_SAFE_CALL(cudaEventRecord(m_aux_reset_event, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaStreamWaitEvent(m_aux_stream, m_aux_reset_event, 0));
+    if(do_refit)
+    {
+        bvh_f.RefitFullCCD(_moveDir, alpha, 0, alpha_dev);
+        bvh_e.RefitFullCCD(_moveDir, alpha, m_aux_stream, alpha_dev);
+    }
+    else
+    {
+        bvh_f.ConstructFullCCD(_moveDir, alpha, 0, alpha_dev);
+        bvh_e.ConstructFullCCD(_moveDir, alpha, m_aux_stream, alpha_dev);
+    }
+    CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
+    CUDA_SAFE_CALL(cudaStreamWaitEvent(cudaStreamPerThread, m_aux_done_event, 0));
+    ++m_bvh_updates_in_frame;
 }
 
 void GIPC::calBarrierGradientAndHessian(double3* _gradient, double mKappa)
@@ -15766,10 +16001,88 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         // reference lastEnergyVal is the eager entry computeEnergy (bit-exact original semantics).
     }
 
+    static const bool s_force_ccd_sanity = [] {
+        const char* v = std::getenv("GIPC_FORCE_CCD_SANITY");
+        return v && v[0] && v[0] != '0';
+    }();
+    static const bool s_no_ls_superset = [] {
+        const char* v = std::getenv("STIFF_NO_LS_SUPERSET");
+        return v && v[0] && v[0] != '0';
+    }();
+    static const bool s_validate_superset = [] {
+        const char* v = std::getenv("STIFF_VALIDATE_SUPERSET");
+        return v && v[0] && v[0] != '0';
+    }();
+    const bool use_ls_superset = !s_no_ls_superset && !s_force_ccd_sanity
+                              && m_ls_superset_valid && !m_perenv_bvh
+                              && TetMesh.n_fem_pins == 0 && !m_liquid
+                              && !(alpha > m_ls_superset_max_alpha);
+
+    auto run_ls_cp = [&]() {
+        if(!use_ls_superset)
+        {
+            buildCP();
+            return;
+        }
+        filterCPFromSuperset();
+        if(s_validate_superset)
+        {
+            const uint32_t sup_cp[5] = {h_cpNum[0], h_cpNum[1], h_cpNum[2], h_cpNum[3], h_cpNum[4]};
+            const uint32_t sup_gp    = h_gpNum;
+            std::vector<int4> sup_pairs(sup_cp[0]);
+            if(sup_cp[0] > 0)
+                CUDA_SAFE_CALL(cudaMemcpy(sup_pairs.data(), _collisonPairs,
+                                          (size_t)sup_cp[0] * sizeof(int4), cudaMemcpyDeviceToHost));
+            buildBVH();
+            buildCP();
+            if(h_gpNum != sup_gp || h_cpNum[0] != sup_cp[0]
+               || h_cpNum[2] != sup_cp[2] || h_cpNum[3] != sup_cp[3] || h_cpNum[4] != sup_cp[4])
+            {
+                fprintf(stderr,
+                        "[superset-validate][FAIL] count mismatch: superset cp=(%u,%u,%u,%u) gp=%u vs full cp=(%u,%u,%u,%u) gp=%u\n",
+                        sup_cp[0], sup_cp[2], sup_cp[3], sup_cp[4], sup_gp,
+                        h_cpNum[0], h_cpNum[2], h_cpNum[3], h_cpNum[4], h_gpNum);
+                throw std::runtime_error("[superset-validate] DCD pair count mismatch against full buildBVH+buildCP");
+            }
+            if(sup_cp[0] > 0)
+            {
+                std::vector<int4> full_pairs(h_cpNum[0]);
+                CUDA_SAFE_CALL(cudaMemcpy(full_pairs.data(), _collisonPairs,
+                                          (size_t)h_cpNum[0] * sizeof(int4), cudaMemcpyDeviceToHost));
+                auto cmp4 = [](const int4& a, const int4& b) {
+                    if(a.x != b.x) return a.x < b.x;
+                    if(a.y != b.y) return a.y < b.y;
+                    if(a.z != b.z) return a.z < b.z;
+                    return a.w < b.w;
+                };
+                std::sort(sup_pairs.begin(), sup_pairs.end(), cmp4);
+                std::sort(full_pairs.begin(), full_pairs.end(), cmp4);
+                for(size_t pi = 0; pi < sup_pairs.size(); ++pi)
+                {
+                    if(sup_pairs[pi].x != full_pairs[pi].x || sup_pairs[pi].y != full_pairs[pi].y
+                       || sup_pairs[pi].z != full_pairs[pi].z || sup_pairs[pi].w != full_pairs[pi].w)
+                    {
+                        fprintf(stderr,
+                                "[superset-validate][FAIL] pair[%zu] mismatch: sup=(%d,%d,%d,%d) vs full=(%d,%d,%d,%d)\n",
+                                pi, sup_pairs[pi].x, sup_pairs[pi].y, sup_pairs[pi].z, sup_pairs[pi].w,
+                                full_pairs[pi].x, full_pairs[pi].y, full_pairs[pi].z, full_pairs[pi].w);
+                        throw std::runtime_error("[superset-validate] DCD pair multiset mismatch against full buildBVH+buildCP");
+                    }
+                }
+            }
+            static long long s_val_ok = 0;
+            ++s_val_ok;
+            if(s_val_ok == 1 || s_val_ok % 200 == 0)
+                printf("[superset-validate] %lld line-search DCD filters verified 100%% exact (cp=%u, superset=%u)\n",
+                       s_val_ok, sup_cp[0], m_ls_superset_count);
+        }
+    };
+
     { _LsSplitTimer _ts(&g_aud_ls_step_ms); step_forward(TetMesh, alpha, false); }
 
     bool rehash = true;
 
+    if(!use_ls_superset)
     { _LsSplitTimer _tb(&g_aud_ls_bvh_ms); buildBVH(); }
 
     int ground_trial_backtracks = 0;
@@ -15779,6 +16092,7 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         alpha *= 0.5;
         ++ground_trial_backtracks;
         { _LsSplitTimer _ts(&g_aud_ls_step_ms); step_forward(TetMesh, alpha, false); }
+        if(!use_ls_superset)
         { _LsSplitTimer _tb(&g_aud_ls_bvh_ms); buildBVH(); }
         ground_trial_status = groundTrialStatus(nullptr, 0);
     }
@@ -15815,7 +16129,7 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         //break;
     }
 
-    { _LsSplitTimer _tc(&g_aud_ls_cp_ms); buildCP(); }
+    { _LsSplitTimer _tc(&g_aud_ls_cp_ms); run_ls_cp(); }
 
     double testingE = 0.0;
 
@@ -15918,8 +16232,9 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         ++numOfLineSearch;
 
         { _LsSplitTimer _ts(&g_aud_ls_step_ms); step_forward(TetMesh, alpha, false); }
+        if(!use_ls_superset)
         { _LsSplitTimer _tb(&g_aud_ls_bvh_ms); buildBVH(); }
-        { _LsSplitTimer _tc(&g_aud_ls_cp_ms); buildCP(); }
+        { _LsSplitTimer _tc(&g_aud_ls_cp_ms); run_ls_cp(); }
         { _LsSplitTimer _te(&g_aud_ls_e_ms); energy_decision = evaluate_trial_energy(alpha); }
     }
     bool line_search_exhausted = energy_decision == 1;
@@ -15927,8 +16242,8 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
     {   // completion sub-step that does not lower the energy: undo it
         alpha = 0.0;
         step_forward(TetMesh, 0.0, false);
-        buildBVH();
-        buildCP();
+        if(!use_ls_superset) buildBVH();
+        run_ls_cp();
         g_ls_reverted         = true;
         line_search_exhausted = false;
     }
@@ -16211,6 +16526,8 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     g_aud_k0_exit = 0; g_aud_pin_pairs_max = 0; g_aud_pairs_max = 0; g_aud_liq_exp_max = 0; g_aud_liq_cpart_max = 0;
     g_aud_ls_step_ms = g_aud_ls_bvh_ms = g_aud_ls_cp_ms = g_aud_ls_e_ms = 0.0;
     g_pcg_build_ms = g_pcg_solve_ms = g_pcg_setup_ms = g_pcg_iter_ms = 0.0; g_pcg_solves = 0;
+    m_bvh_updates_in_frame = 0;
+    m_ls_superset_valid    = false;
     const int active_group_count = TetMesh.h_group_count;
     m_active_group_count = active_group_count;
     // [env-det] capture p2g at entry so the canon env-local-id tiebreak (g_vloc) is built BEFORE the
@@ -16900,17 +17217,25 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                     nullptr);
         }
 
-        // [audit A2 / solid-audit S1.5, opt-in STIFF_CCD_SKIP=1, default off] If
-        // alpha_CFL = 0.5 sqrt(dHat) / max_surface|d| >= temp_alpha, _ccd_final_alpha_combine
-        // returns temp_alpha whatever the swept candidates are (min(temp, cfl) = temp, and the
-        // refinement only runs when temp > 2 cfl), so the swept build / query / refined passes
-        // cannot change the step. Decide that BEFORE building: same reduction, same formula
-        // (sqrt and division are correctly rounded on both sides; x0.5 is exact).
-        static const bool s_ccd_skip = [] { const char* e = getenv("STIFF_CCD_SKIP"); return e && e[0] && e[0] != '0'; }();
-        bool ccd_skipped = false;
-        if(s_ccd_skip && !s1_on && !m_perenv_bvh && surf_vertexNum >= 1 && !getenv("GIPC_FORCE_CCD_SANITY"))
+        // [nv-phase2 Step 2] Enable exact CFL CCD skip by default (STIFF_CCD_SKIP=0 opts out).
+        // When alpha_CFL = 0.5 * sqrt(dHat) / max_surface|d| >= temp_alpha, _ccd_final_alpha_combine
+        // returns temp_alpha regardless of swept candidates (min(temp, cfl) == temp and temp <= 2*cfl),
+        // so swept BVH + swept query + ACCD TOI cannot alter alpha by even 1 bit.
+        static const bool s_ccd_skip = [] {
+            const char* e = getenv("STIFF_CCD_SKIP");
+            return !e || !e[0] || e[0] != '0';
+        }();
+        bool ccd_skipped  = false;
+        bool cfl_computed = false;
+        m_ls_superset_valid = false;
+        const bool build_ls_superset = !s1_on && !m_perenv_bvh
+                                    && TetMesh.n_fem_pins == 0 && !m_liquid
+                                    && !m_skip_all_collision;
+        if(s_ccd_skip && !s1_on && !m_perenv_bvh && TetMesh.n_fem_pins == 0 && !m_liquid
+           && surf_vertexNum >= 1 && !getenv("GIPC_FORCE_CCD_SANITY") && !getenv("STIFF_VALIDATE_SUPERSET"))
         {
             cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
+            cfl_computed = true;
             double tm[2] = {0.0, 0.0};   // slots 2 (temp_alpha) and 3 (max surface |d|)
             CUDA_SAFE_CALL(cudaMemcpy(tm, m_ccd_alpha_slots + 2, 2 * sizeof(double), cudaMemcpyDeviceToHost));
             if(tm[1] > 0.0 && (sqrt(dHat) / tm[1]) * 0.5 >= tm[0])
@@ -16932,19 +17257,21 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             h_ccd_cpNum = 0;   // no swept candidates this iteration (only S1 / diagnostics read it)
         else
         {
-        buildBVH_FULLCCD(1.0, m_ccd_alpha_slots + 2);
-        buildFullCP(1.0, m_ccd_alpha_slots + 2);
-        if(h_ccd_cpNum > 0)
-        {
-            cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
-            // Launch the refined reduction unconditionally. Its raw invalid
-            // status becomes effective only if the exact refinement gate fires.
-            self_full_largestFeasibleStepSize_DeviceOut(
-                slackness_m,
-                ensure_reduce_scratch(h_ccd_cpNum),
-                h_ccd_cpNum,
-                m_ccd_alpha_slots + 4);
-        }
+            const double superset_gapl = build_ls_superset ? (sqrt(dHat) * (1.0 + 1e-7) + 1e-12) : 0.0;
+            buildBVH_FULLCCD(1.0, m_ccd_alpha_slots + 2);
+            buildFullCP(1.0, m_ccd_alpha_slots + 2, superset_gapl);
+            if(h_ccd_cpNum > 0)
+            {
+                if(!cfl_computed)
+                    cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
+                // Launch the refined reduction unconditionally. Its raw invalid
+                // status becomes effective only if the exact refinement gate fires.
+                self_full_largestFeasibleStepSize_DeviceOut(
+                    slackness_m,
+                    ensure_reduce_scratch(h_ccd_cpNum),
+                    h_ccd_cpNum,
+                    m_ccd_alpha_slots + 4);
+            }
         }
         _ccd_final_alpha_combine<<<1, 1>>>(m_ccd_alpha_slots,
                                            h_ccd_cpNum > 0 ? 1 : 0,
@@ -16963,6 +17290,10 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                                   sizeof(h_ccd_state),
                                   cudaMemcpyDeviceToHost));
         validateFinalCcdStateOrThrow(h_ccd_state, "device CCD chain");
+        if(!ccd_skipped && build_ls_superset && std::isfinite(h_ccd_state[2]) && h_ccd_state[2] > 0.0)
+        {
+            snapshotCcdSuperset(h_ccd_state[2]);
+        }
         if(ccd_would_skip)
         {
             static long long s_verify_n = 0, s_verify_bad = 0, s_verify_pairs = 0;

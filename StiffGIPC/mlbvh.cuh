@@ -63,6 +63,27 @@ struct Node
     uint32_t element_idx;
 };
 
+struct alignas(16) NodeMeta
+{
+    uint32_t escape_idx;    // Stackless pre-order escape link (0xFFFFFFFFu at end)
+    uint32_t max_eid;       // Max element_idx in subtree (EE dedup pruning)
+    int32_t  uniform_body;  // >= -1 if all leaves share the same body_id; -2 if mixed/unset
+    uint32_t flags;         // bit 0: all vertices of all elements in subtree have _btype >= 2
+};
+
+void filterSupersetDCD(const double3*  _vertexes,
+                       const double3*  _rest_vertexes,
+                       const int4*     superset_pairs,
+                       const uint32_t* superset_obj_idx,
+                       int             superset_count,
+                       double          dHat,
+                       uint32_t*       _cpNum,
+                       int*            _MatIndex,
+                       int4*           _collisionPair,
+                       int4*           _ccd_collisionPair,
+                       int             edgeNum,
+                       cudaStream_t    stream = 0);
+
 class lbvh
 {
   public:
@@ -71,6 +92,7 @@ class lbvh
     AABB*     _bvs = nullptr;
     AABB*     _tempLeafBox = nullptr;
     Node*     _nodes = nullptr;
+    NodeMeta* _meta  = nullptr;
     uint64_t* _MChash = nullptr;
     uint32_t* _indices = nullptr;
     int4*     _collisionPair;
@@ -79,6 +101,9 @@ class lbvh
     int*      _MatIndex;
     uint32_t* _flags = nullptr;
     AABB      scene;
+    bool      _scene_valid      = false;
+    int       _built_leaf_count = 0;
+    const int* _built_active_idx = nullptr;
     int*      _btype;
     int*      _bodyId;
     int*      _collision_skip_matrix = nullptr;  // NxN exclusion matrix (null if none)
@@ -146,20 +171,37 @@ class lbvh_f : public lbvh
                 int*       collision_skip_matrix = nullptr,
                 int        collision_body_count  = 0);
     double Construct(cudaStream_t stream = 0);
+    double Refit(cudaStream_t stream = 0);
     AABB*  getSceneSize();
     double ConstructFullCCD(const double3* moveDir, const double& alpha, cudaStream_t stream = 0,
                             const double* alpha_dev = nullptr);
+    double RefitFullCCD(const double3* moveDir, const double& alpha, cudaStream_t stream = 0,
+                        const double* alpha_dev = nullptr);
+    int    active_leaf_count() const
+    {
+        return (_active_idx != nullptr && face_number_active > 0
+                && face_number_active <= (int)face_number)
+                   ? face_number_active
+                   : (int)face_number;
+    }
+    bool can_refit() const
+    {
+        const int n = active_leaf_count();
+        return n > 0 && _built_leaf_count == n && _built_active_idx == _active_idx;
+    }
     void   SelfCollitionDetect(double dHat, cudaStream_t stream = 0);
     void SelfCollitionFullDetect(double dHat, const double3* moveDir, const double& alpha,
-                                 cudaStream_t stream = 0, const double* alpha_dev = nullptr);
+                                 cudaStream_t stream = 0, const double* alpha_dev = nullptr,
+                                 double gapl_override = 0.0);
 };
 
 class lbvh_e : public lbvh
 {
   public:
-    double3* _rest_vertexes;
-    uint32_t edge_number;
-    uint2*   _edges;
+    double3*  _rest_vertexes;
+    uint32_t  edge_number;
+    uint2*    _edges;
+    uint32_t* _ccd_ee_obj_idx = nullptr;
 
   public:
     void   init(int*       _bodyID,
@@ -176,11 +218,27 @@ class lbvh_e : public lbvh
                 int*       collision_skip_matrix = nullptr,
                 int        collision_body_count  = 0);
     double Construct(cudaStream_t stream = 0);
+    double Refit(cudaStream_t stream = 0);
     double ConstructFullCCD(const double3* moveDir, const double& alpha, cudaStream_t stream = 0,
                             const double* alpha_dev = nullptr);
+    double RefitFullCCD(const double3* moveDir, const double& alpha, cudaStream_t stream = 0,
+                        const double* alpha_dev = nullptr);
+    int    active_leaf_count() const
+    {
+        return (_active_idx != nullptr && face_number_active > 0
+                && face_number_active <= (int)edge_number)
+                   ? face_number_active
+                   : (int)edge_number;
+    }
+    bool can_refit() const
+    {
+        const int n = active_leaf_count();
+        return n > 0 && _built_leaf_count == n && _built_active_idx == _active_idx;
+    }
     void   SelfCollitionDetect(double dHat, cudaStream_t stream = 0);
     void SelfCollitionFullDetect(double dHat, const double3* moveDir, const double& alpha,
-                                 cudaStream_t stream = 0, const double* alpha_dev = nullptr);
+                                 cudaStream_t stream = 0, const double* alpha_dev = nullptr,
+                                 double gapl_override = 0.0);
 };
 
 __device__ void _d_PP(const double3& v0, const double3& v1, double& d);
