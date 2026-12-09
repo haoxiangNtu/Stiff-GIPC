@@ -5,9 +5,14 @@ namespace gipc
 {
 void ABDSystem::copy_q_to_q_temp(ABDSimData& sim_data)
 {
-    using namespace muda;
-    auto& abd             = sim_data.device;
-    abd.body_id_to_q_temp = abd.body_id_to_q;
+    auto&      abd = sim_data.device;
+    const auto n   = abd.body_id_to_q.size();
+    abd.body_id_to_q_temp.resize(n);
+    if(n > 0)
+        cudaMemcpyAsync(abd.body_id_to_q_temp.data(),
+                        abd.body_id_to_q.data(),
+                        n * sizeof(Vector12),
+                        cudaMemcpyDeviceToDevice);
 }
 
 void ABDSystem::step_forward(ABDSimData&                sim_data,

@@ -178,6 +178,8 @@ class device_TetraData
     int*     d_stitch_paired_vertex = nullptr;  // GPU: ABD unique point id per spring (-1 if functor)
     double3* d_stitch_rest_offset   = nullptr;  // GPU: rest offset per spring
     int*     d_stitch_abd_body_id   = nullptr;  // GPU: ABD body id per spring
+    double3* d_soft_gather_scratch  = nullptr;
+    int      m_soft_gather_cap      = 0;
 
     // Per-frame callback to update body_motor_params on the GPU.
     // Called at the beginning of each timestep with (step_id, ipc_dt, body_motor_params_gpu, body_count).

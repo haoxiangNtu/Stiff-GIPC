@@ -7283,8 +7283,9 @@ void GIPC::FREE_DEVICE_MEM()
     if(m_ccd_ee_obj_idx)      { CUDA_SAFE_CALL(cudaFree(m_ccd_ee_obj_idx));      m_ccd_ee_obj_idx = nullptr; }
     if(m_ls_superset_pairs)   { CUDA_SAFE_CALL(cudaFree(m_ls_superset_pairs));   m_ls_superset_pairs = nullptr; }
     if(m_ls_superset_obj_idx) { CUDA_SAFE_CALL(cudaFree(m_ls_superset_obj_idx)); m_ls_superset_obj_idx = nullptr; }
+    if(m_close_change_flag)   { CUDA_SAFE_CALL(cudaFree(m_close_change_flag));   m_close_change_flag = nullptr; }
     m_ls_superset_count = 0; m_ls_superset_cap = 0;
-    m_ls_superset_max_alpha = 0.0; m_ls_superset_valid = false;
+    m_ls_superset_max_alpha = 0.0; m_ls_superset_valid = false; m_e0_cache_valid = false;
     m_bvh_updates_in_frame = 0; m_has_env_offset = false;
     if(m_ground_trial_invalid)
     {
@@ -7582,6 +7583,16 @@ void GIPC::init(double m_meanMass, double m_meanVolumn, double3 minConer, double
 
 GIPC::~GIPC()
 {
+    if(m_frame_start_ev)
+    {
+        cudaEventDestroy(m_frame_start_ev);
+        m_frame_start_ev = nullptr;
+    }
+    if(m_frame_end_ev)
+    {
+        cudaEventDestroy(m_frame_end_ev);
+        m_frame_end_ev = nullptr;
+    }
     if(m_aux_done_event)
     {
         cudaEventDestroy(m_aux_done_event);
@@ -7906,8 +7917,8 @@ void GIPC::commitFrictionAnchors(device_TetraData& TetMesh)
         return;
     const double eps = sqrt(fDhat) * IPC_dt;
     if(fric_anchor_gd_dense)
-        CUDA_SAFE_CALL(cudaMemset(fric_anchor_gd_dense, 0,
-                                  (size_t)fric_gd_dense_cap * sizeof(double3)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(fric_anchor_gd_dense, 0,
+                                       (size_t)fric_gd_dense_cap * sizeof(double3)));
     if(h_gpNum_last > 0 && fric_anchor_gd)
     {
         int bn = ((int)h_gpNum_last + 255) / 256;
@@ -7946,7 +7957,7 @@ void GIPC::commitFrictionAnchors(device_TetraData& TetMesh)
 
 void GIPC::buildFrictionSets()
 {
-    CUDA_SAFE_CALL(cudaMemset(_cpNum, 0, 5 * sizeof(uint32_t)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(_cpNum, 0, 5 * sizeof(uint32_t)));
     int                numbers   = h_cpNum[0];
     if(getenv("STIFF_KSUM"))
     {
@@ -7957,13 +7968,7 @@ void GIPC::buildFrictionSets()
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
     if(numbers > 0)
     {
-        // [multi-env determinism 4.3] zero distCoord first: PP (point-point) lagged pairs write
-        // tanBasis but NOT distCoord (no barycentric coords), leaving GARBAGE in their slots.
-        // Those slots sit at non-deterministic positions (atomicAdd last_index) → the lagged
-        // friction data is non-deterministic run-to-run → the friction Hessian (frame 0) → the
-        // whole solve. Zeroing makes PP distCoord deterministically 0 (the friction Hessian for
-        // PP doesn't use it; EE/PE/PT overwrite it). THIS is the residual non-atomic source.
-        CUDA_SAFE_CALL(cudaMemset(distCoord, 0, (size_t)h_cpNum[0] * sizeof(double2)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(distCoord, 0, (size_t)h_cpNum[0] * sizeof(double2)));
         _calFrictionLastH_DistAndTan<<<blockNum, threadNum>>>(_vertexes,
                                                               _collisonPairs,
                                                               lambda_lastH_scalar,
@@ -8118,17 +8123,15 @@ bool GIPC::checkCloseGroundVal()
     if(numbers < 1)
         return false;
     const unsigned int threadNum = default_threads;
-    int                blockNum  = (numbers + threadNum - 1) / threadNum;  //
-    int*               _isChange;
-    CUDA_SAFE_CALL(cudaMalloc((void**)&_isChange, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemset(_isChange, 0, sizeof(int)));
+    int                blockNum  = (numbers + threadNum - 1) / threadNum;
+    if(!m_close_change_flag)
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_close_change_flag, sizeof(int)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(m_close_change_flag, 0, sizeof(int)));
     _checkGroundCloseVal<<<blockNum, threadNum>>>(
-        _vertexes, _groundOffset, _groundNormal, _isChange, _closeConstraintID, _closeConstraintVal, numbers,
+        _vertexes, _groundOffset, _groundNormal, m_close_change_flag, _closeConstraintID, _closeConstraintVal, numbers,
         m_pergroup_kappa ? m_d_close_grp : nullptr, m_pergroup_kappa ? m_d_p2g : nullptr);
-    int isChange;
-    CUDA_SAFE_CALL(cudaMemcpy(&isChange, _isChange, sizeof(int), cudaMemcpyDeviceToHost));
-    CUDA_SAFE_CALL(cudaFree(_isChange));
-
+    int isChange = 0;
+    CUDA_SAFE_CALL(cudaMemcpy(&isChange, m_close_change_flag, sizeof(int), cudaMemcpyDeviceToHost));
     return (isChange == 1);
 }
 
@@ -10519,18 +10522,57 @@ bool GIPC::checkSelfCloseVal()
     if(numbers < 1)
         return false;
     const unsigned int threadNum = default_threads;
-    int                blockNum  = (numbers + threadNum - 1) / threadNum;  //
-    int*               _isChange;
-    CUDA_SAFE_CALL(cudaMalloc((void**)&_isChange, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemset(_isChange, 0, sizeof(int)));
+    int                blockNum  = (numbers + threadNum - 1) / threadNum;
+    if(!m_close_change_flag)
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_close_change_flag, sizeof(int)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(m_close_change_flag, 0, sizeof(int)));
     _checkSelfCloseVal<<<blockNum, threadNum>>>(
-        _vertexes, _isChange, _closeMConstraintID, _closeMConstraintVal, numbers,
+        _vertexes, m_close_change_flag, _closeMConstraintID, _closeMConstraintVal, numbers,
         m_pergroup_kappa ? m_d_close_grp : nullptr, m_pergroup_kappa ? m_d_p2g : nullptr);
-    int isChange;
-    CUDA_SAFE_CALL(cudaMemcpy(&isChange, _isChange, sizeof(int), cudaMemcpyDeviceToHost));
-    CUDA_SAFE_CALL(cudaFree(_isChange));
-
+    int isChange = 0;
+    CUDA_SAFE_CALL(cudaMemcpy(&isChange, m_close_change_flag, sizeof(int), cudaMemcpyDeviceToHost));
     return (isChange == 1);
+}
+
+__global__ void _abd_init_kappa_reduce_k(const double* total_g,
+                                         const double* nonc_g,
+                                         int           n,
+                                         double*       out2)
+{
+    __shared__ double sh_sum[256];
+    __shared__ double sh_nrm[256];
+    double s = 0.0;
+    double m = 0.0;
+    for(int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        const double nonc = nonc_g[i];
+        const double c    = total_g[i] - nonc;
+        s += c * nonc;
+        m += c * c;
+    }
+    sh_sum[threadIdx.x] = s;
+    sh_nrm[threadIdx.x] = m;
+    __syncthreads();
+    for(int off = 128; off > 0; off >>= 1)
+    {
+        if(threadIdx.x < off)
+        {
+            sh_sum[threadIdx.x] += sh_sum[threadIdx.x + off];
+            sh_nrm[threadIdx.x] += sh_nrm[threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    if(threadIdx.x == 0)
+    {
+        out2[0] = sh_sum[0];
+        out2[1] = sh_nrm[0];
+    }
+}
+
+static bool gipc_write_stats_enabled()
+{
+    static const bool on = std::getenv("STIFF_WRITE_STATS") != nullptr;
+    return on;
 }
 
 double2 GIPC::minMaxSelfDist()
@@ -11427,37 +11469,47 @@ void GIPC::initKappa(device_TetraData& TetMesh)
     bool perenv_kappa_filled = false;   // [decouple] set when per-env κ replaces the stub broadcast
     if(h_cpNum[0] > 0 || h_gpNum > 0)
     {
+        static const bool s_det_grad_k =
+            (getenv("STIFF_SPMV_DET") != nullptr) || (getenv("STIFF_DIAG_BINNED_GRAD") != nullptr);
         double3* _GE = TetMesh.fb;
         double3* _gc = TetMesh.temp_double3Mem;
-        //CUDA_SAFE_CALL(cudaMalloc((void**)&_gc, vertexNum * sizeof(double3)));
-        //CUDA_SAFE_CALL(cudaMalloc((void**)&_GE, vertexNum * sizeof(double3)));
-        CUDA_SAFE_CALL(cudaMemset(_gc, 0, vertexNum * sizeof(double3)));
-        CUDA_SAFE_CALL(cudaMemset(_GE, 0, vertexNum * sizeof(double3)));
-        calKineticGradient(TetMesh.vertexes, TetMesh.xTilta, _GE, TetMesh.masses, vertexNum);
-        // [multi-env determinism 4.3] elastic-side binned bracket: FEM + soft → g_gbin → _GE
-        // (kinetic already written directly to _GE above).
-        zeroBinnedGrad();
-        calculate_fem_gradient(TetMesh.DmInverses,
-                               TetMesh.vertexes,
-                               TetMesh.tetrahedras,
-                               TetMesh.volum,
-                               _GE,
-                               tetrahedraNum,
-                               TetMesh.lengthRate,
-                               TetMesh.volumeRate,
-                               IPC_dt);
-        //calculate_triangle_fem_gradient(TetMesh.triDmInverses, TetMesh.vertexes, TetMesh.triangles, TetMesh.area, _GE, triangleNum, stretchStiff, shearStiff, IPC_dt);
-        // soft constraint is the last elastic-side gradient → g_gbin; close the bracket → _GE:
-        computeSoftConstraintGradient(_GE);
-        combineBinnedGrad(_GE);
-        // ground + barrier → _gc:
-        zeroBinnedGrad();
-        // Kappa estimation needs the UNIT contact gradient. Reusing the current
-        // per-group stiffness here makes the estimate depend on the previous frame
-        // (and reads uninitialized device memory on the first frame).
-        computeGroundGradient(_gc, 1.0, false);
-        calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false);
-        combineBinnedGrad(_gc);
+        CUDA_SAFE_CALL(cudaMemsetAsync(_gc, 0, vertexNum * sizeof(double3)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(_GE, 0, vertexNum * sizeof(double3)));
+        if(abd_fem_count_info.fem_point_num > 0 || tetrahedraNum > 0 || softNum > 0)
+        {
+            calKineticGradient(TetMesh.vertexes, TetMesh.xTilta, _GE, TetMesh.masses, vertexNum);
+        }
+        if(tetrahedraNum > 0 || softNum > 0)
+        {
+            zeroBinnedGrad();
+            calculate_fem_gradient(TetMesh.DmInverses,
+                                   TetMesh.vertexes,
+                                   TetMesh.tetrahedras,
+                                   TetMesh.volum,
+                                   _GE,
+                                   tetrahedraNum,
+                                   TetMesh.lengthRate,
+                                   TetMesh.volumeRate,
+                                   IPC_dt);
+            computeSoftConstraintGradient(_GE);
+            combineBinnedGrad(_GE);
+        }
+        if(s_det_grad_k)
+        {
+            zeroBinnedGrad();
+            computeGroundGradient(_gc, 1.0, false);
+            calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false);
+            combineBinnedGrad(_gc);
+        }
+        else
+        {
+            set_binned_on(0);
+            set_det_reduce(0);
+            set_gbin_direct(reinterpret_cast<double*>(_gc));
+            computeGroundGradient(_gc, 1.0, false);
+            calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false);
+            set_gbin_direct(nullptr);
+        }
 
         int fem_offset = abd_fem_count_info.fem_point_offset;
         int fem_count  = abd_fem_count_info.fem_point_num;
@@ -11475,23 +11527,29 @@ void GIPC::initKappa(device_TetraData& TetMesh)
         double abd_gsnorm = 0.0;
         if(abd_fem_count_info.abd_body_num > 0)
         {
+            const int abd_dofs = static_cast<int>(abd_fem_count_info.abd_body_num) * 12;
             m_abd_system->setup_abd_non_contact_gradient(*m_abd_sim_data);
-            m_abd_system->temp_system_gradient = m_abd_system->system_gradient;
+            m_abd_system->temp_system_gradient.resize(abd_dofs);
+            CUDA_SAFE_CALL(cudaMemcpyAsync(
+                m_abd_system->temp_system_gradient.buffer_view().data(),
+                m_abd_system->system_gradient.buffer_view().data(),
+                (size_t)abd_dofs * sizeof(double),
+                cudaMemcpyDeviceToDevice));
             m_abd_system->add_abd_contact_gradient(
                 *m_abd_sim_data,
                 muda::CBufferView<double3>{_gc, abd_fem_count_info.abd_point_num});
 
-            std::vector<double> abd_total_gradient;
-            std::vector<double> abd_non_contact_gradient;
-            m_abd_system->system_gradient.copy_to(abd_total_gradient);
-            m_abd_system->temp_system_gradient.copy_to(abd_non_contact_gradient);
-            for(size_t i = 0; i < abd_total_gradient.size(); ++i)
-            {
-                const double contact =
-                    abd_total_gradient[i] - abd_non_contact_gradient[i];
-                abd_gsum += contact * abd_non_contact_gradient[i];
-                abd_gsnorm += contact * contact;
-            }
+            double* d_abd_out = ensure_reduce_scratch(512);
+            _abd_init_kappa_reduce_k<<<1, 256>>>(
+                m_abd_system->system_gradient.buffer_view().data(),
+                m_abd_system->temp_system_gradient.buffer_view().data(),
+                abd_dofs,
+                d_abd_out);
+            double h_abd_out[2] = {0.0, 0.0};
+            CUDA_SAFE_CALL(cudaMemcpy(
+                h_abd_out, d_abd_out, 2 * sizeof(double), cudaMemcpyDeviceToHost));
+            abd_gsum   = h_abd_out[0];
+            abd_gsnorm = h_abd_out[1];
             gsum += abd_gsum;
             gsnorm += abd_gsnorm;
         }
@@ -13742,8 +13800,11 @@ int GIPC::calculateMovingDirection(device_TetraData& TetMesh, int cpNum, int pre
     }
 
 
-    auto& json = gipc::Statistics::instance().at_current_frame();
-    json["newton"].back()["pcg"]["iterations"] = iter;
+    if(gipc_write_stats_enabled())
+    {
+        auto& json = gipc::Statistics::instance().at_current_frame();
+        json["newton"].back()["pcg"]["iterations"] = iter;
+    }
     return iter;
 }
 
@@ -14000,22 +14061,54 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         }
         (void)saved;
     }
-    if(device_ls)
-    {
-        computeEnergy_DeviceOut(TetMesh, m_line_search_energy + 0);
-        if(getenv("LIQ_DEBUG") || (getenv("STIFF_LS_SLOTS_FRAME") && g_dec_frame == atoi(getenv("STIFF_LS_SLOTS_FRAME"))))
-        {   // [liquid debug] keep E0's slot breakdown for the exhaustion report / the per-frame slot probe
-            CUDA_SAFE_CALL(cudaMemcpy(m_liq_dbg_e0_slots, m_energy_slots, sizeof(m_liq_dbg_e0_slots), cudaMemcpyDeviceToHost));
-            for(int i = 0; i < 5; ++i) m_liq_dbg_e0_cp[i] = h_cpNum[i];
-            m_liq_dbg_e0_cp[5] = h_gpNum;
-        }
-    }
-    else
-        lastEnergyVal = computeEnergy(TetMesh);
     bool perenv_try = (m_env_alpha_valid && m_env_alpha && TetMesh.d_point_to_group
                        && TetMesh.h_groups_present
                        && abd_fem_count_info.fem_point_num > 0
                        && getenv("STIFF_PERENV_ALPHA"));
+    static const bool s_no_e0_reuse = [] {
+        const char* e = std::getenv("STIFF_NO_E0_REUSE");
+        return e && e[0] && e[0] != '0';
+    }();
+    static const bool s_validate_e0_reuse = [] {
+        const char* e = std::getenv("STIFF_VALIDATE_E0_REUSE");
+        return e && e[0] && e[0] != '0';
+    }();
+    if(device_ls)
+    {
+        const bool slot_dbg = getenv("LIQ_DEBUG")
+            || (getenv("STIFF_LS_SLOTS_FRAME") && g_dec_frame == atoi(getenv("STIFF_LS_SLOTS_FRAME")));
+        const bool reuse_e0 = m_e0_cache_valid && !s_no_e0_reuse && !perenv_try && !slot_dbg && (m_liquid == nullptr);
+        if(reuse_e0 && s_validate_e0_reuse)
+        {
+            computeEnergy_DeviceOut(TetMesh, m_compatibility_energy);
+            double cached_e0 = 0.0, fresh_e0 = 0.0;
+            CUDA_SAFE_CALL(cudaMemcpy(&cached_e0, m_line_search_energy + 0, sizeof(double), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(&fresh_e0,  m_compatibility_energy,   sizeof(double), cudaMemcpyDeviceToHost));
+            if(std::memcmp(&cached_e0, &fresh_e0, sizeof(double)) != 0)
+            {
+                fprintf(stderr,
+                        "[E0-VALIDATE-FAIL] cached=%.17e fresh=%.17e diff=%.3e\n",
+                        cached_e0, fresh_e0, std::fabs(cached_e0 - fresh_e0));
+                throw std::runtime_error("[line-search] reused E0 differs from fresh computeEnergy_DeviceOut");
+            }
+        }
+        else if(!reuse_e0)
+        {
+            computeEnergy_DeviceOut(TetMesh, m_line_search_energy + 0);
+            if(slot_dbg)
+            {   // [liquid debug] keep E0's slot breakdown for the exhaustion report / the per-frame slot probe
+                CUDA_SAFE_CALL(cudaMemcpy(m_liq_dbg_e0_slots, m_energy_slots, sizeof(m_liq_dbg_e0_slots), cudaMemcpyDeviceToHost));
+                for(int i = 0; i < 5; ++i) m_liq_dbg_e0_cp[i] = h_cpNum[i];
+                m_liq_dbg_e0_cp[5] = h_gpNum;
+            }
+        }
+        m_e0_cache_valid = false;
+    }
+    else
+    {
+        m_e0_cache_valid = false;
+        lastEnergyVal    = computeEnergy(TetMesh);
+    }
 
     // [multi-env S3] validate per-env energy decomposition (Sum_g E_g(FEM) ==
     // global FEM). Read-only; gated. Run a couple times then it's confirmed.
@@ -14032,10 +14125,10 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         c1m += armijoParam * Energy_Add_Reduction_Algorithm(3, TetMesh);
     }
 
-    CUDA_SAFE_CALL(cudaMemcpy(TetMesh.temp_double3Mem,
-                              TetMesh.vertexes,
-                              vertexNum * sizeof(double3),
-                              cudaMemcpyDeviceToDevice));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(TetMesh.temp_double3Mem,
+                                   TetMesh.vertexes,
+                                   vertexNum * sizeof(double3),
+                                   cudaMemcpyDeviceToDevice));
 
     m_abd_system->copy_q_to_q_temp(*m_abd_sim_data);
 
@@ -14464,6 +14557,7 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
     }
 
 
+    bool tail_recomputed_cs = false;
     if(alpha < LFStepSize)
     {
         bool needRecomputeCS = false;
@@ -14490,7 +14584,21 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         if(needRecomputeCS)
         {
             buildCP();
+            tail_recomputed_cs = true;
         }
+    }
+
+    if(device_ls && !perenv_try && !g_ls_reverted && !tail_recomputed_cs && (m_liquid == nullptr))
+    {
+        CUDA_SAFE_CALL(cudaMemcpyAsync(m_line_search_energy + 0,
+                                       m_line_search_energy + 1,
+                                       sizeof(double),
+                                       cudaMemcpyDeviceToDevice));
+        m_e0_cache_valid = true;
+    }
+    else
+    {
+        m_e0_cache_valid = false;
     }
 
     return stopped;
@@ -14502,28 +14610,27 @@ void GIPC::postLineSearch(device_TetraData& TetMesh, double alpha)
     if(Kappa == 0.0)
     {
         initKappa(TetMesh);
+        m_e0_cache_valid = false;
     }
     else
     {
+        // Close-contact in-frame Kappa doubling is inactive when h_close_gpNum == 0
+        // and h_close_cpNum == 0 (computeCloseGroundVal/computeSelfCloseVal do not
+        // populate host counts); skip the dead memsets/kernels unless active.
+        if(h_close_gpNum == 0 && h_close_cpNum == 0)
+            return;
+
         if(m_pergroup_kappa && m_kappa_group && m_d_close_grp)
         {
-            // [multi-env per-group κ] run BOTH close-val checks (no short-circuit) to populate the
-            // per-group flags, then double ONLY the groups that hit a close contact. This decouples
-            // the cross-env bifurcation (a global κ doubling was the dominant cross-env coupling).
             int NG = m_active_group_count;
-            CUDA_SAFE_CALL(cudaMemset(m_d_close_grp, 0, NG * sizeof(int)));
-            (void)checkCloseGroundVal();   // populates m_d_close_grp (global bool ignored)
+            CUDA_SAFE_CALL(cudaMemsetAsync(m_d_close_grp, 0, NG * sizeof(int)));
+            (void)checkCloseGroundVal();
             (void)checkSelfCloseVal();
-            // [perf/device-residence] double the close groups' κ ON DEVICE (in m_kappa_group), taking the
-            // envelope via atomicMax — replaces the per-Newton D2H(close flags) + 256-env host loop +
-            // H2D(κ). kappaMax is a host scalar (env-independent), the doubling+cap+max are all order-free
-            // → strict bit-identical. h_kappa_group is NOT touched here (it is re-seeded by initKappa each
-            // frame and read nowhere else during the frame; device m_kappa_group is the in-frame truth).
             double kappaMax = 1e300;
-            upperBoundKappa(kappaMax);     // kappaMax = env-independent cap (was recomputed per group)
+            upperBoundKappa(kappaMax);
             static double* d_maxK = nullptr;
             if(!d_maxK) CUDA_SAFE_CALL(cudaMalloc(&d_maxK, sizeof(double)));
-            CUDA_SAFE_CALL(cudaMemcpy(d_maxK, &Kappa, sizeof(double), cudaMemcpyHostToDevice));  // envelope init
+            CUDA_SAFE_CALL(cudaMemcpy(d_maxK, &Kappa, sizeof(double), cudaMemcpyHostToDevice));
             {
                 int bs = 256;
                 const double* frozen_alpha =
@@ -14533,11 +14640,12 @@ void GIPC::postLineSearch(device_TetraData& TetMesh, double alpha)
                 _per_group_kappa_double<<<(NG + bs - 1) / bs, bs>>>(
                     m_kappa_group, m_d_close_grp, frozen_alpha, NG, kappaMax, d_maxK);
             }
-            CUDA_SAFE_CALL(cudaMemcpy(&Kappa, d_maxK, sizeof(double), cudaMemcpyDeviceToHost));  // scalar envelope
+            CUDA_SAFE_CALL(cudaMemcpy(&Kappa, d_maxK, sizeof(double), cudaMemcpyDeviceToHost));
+            m_e0_cache_valid = false;
             tempFree_closeConstraint();
             tempMalloc_closeConstraint();
-            CUDA_SAFE_CALL(cudaMemset(_close_cpNum, 0, sizeof(uint32_t)));
-            CUDA_SAFE_CALL(cudaMemset(_close_gpNum, 0, sizeof(uint32_t)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(_close_cpNum, 0, sizeof(uint32_t)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(_close_gpNum, 0, sizeof(uint32_t)));
             computeCloseGroundVal();
             computeSelfCloseVal();
             return;
@@ -14552,11 +14660,12 @@ void GIPC::postLineSearch(device_TetraData& TetMesh, double alpha)
         {
             Kappa *= 2.0;
             upperBoundKappa(Kappa);
+            m_e0_cache_valid = false;
         }
         tempFree_closeConstraint();
         tempMalloc_closeConstraint();
-        CUDA_SAFE_CALL(cudaMemset(_close_cpNum, 0, sizeof(uint32_t)));
-        CUDA_SAFE_CALL(cudaMemset(_close_gpNum, 0, sizeof(uint32_t)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(_close_cpNum, 0, sizeof(uint32_t)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(_close_gpNum, 0, sizeof(uint32_t)));
 
         computeCloseGroundVal();
 
@@ -14636,7 +14745,7 @@ void GIPC::ensure_frictionBuffers()
         m_fric_gd_cap = n;
     }
     if(h_cpNum[0])
-        CUDA_SAFE_CALL(cudaMemset(distCoord, 0, h_cpNum[0] * sizeof(double2)));  // [4.3] frame-0 lag uninit
+        CUDA_SAFE_CALL(cudaMemsetAsync(distCoord, 0, h_cpNum[0] * sizeof(double2)));  // [4.3] frame-0 lag uninit
 }
 double maxCOllisionPairNum = 0;
 double totalCollisionPairs = 0;
@@ -14656,12 +14765,13 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                       double&           time3,
                       double&           time4)
 {
-    auto& stats_at_current_frame = gipc::Statistics::instance().at_current_frame();
+    const bool write_stats = gipc_write_stats_enabled();
     if(g_gipc_log_level >= 1)
         std::cout << "solve_subIP >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>"
                   << std::endl;
 
-    stats_at_current_frame["newton"] = gipc::Json::array();
+    if(write_stats)
+        gipc::Statistics::instance().at_current_frame()["newton"] = gipc::Json::array();
     g_t3_s1_ms = 0.0; g_t3_ls_ms = 0.0;   // [phase-time] time3 sub-split, per frame
     g_ls_e_ms = 0.0; g_ls_bvh_ms = 0.0; g_ls_cp_ms = 0.0; g_ls_step_ms = 0.0;
     g_aud_ls_trials = g_aud_ls_calls = g_aud_ls_max_trials = 0;
@@ -14669,8 +14779,8 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     g_aud_k0_exit = 0; g_aud_pin_pairs_max = 0; g_aud_pairs_max = 0; g_aud_liq_exp_max = 0; g_aud_liq_cpart_max = 0;
     g_aud_ls_step_ms = g_aud_ls_bvh_ms = g_aud_ls_cp_ms = g_aud_ls_e_ms = 0.0;
     g_pcg_build_ms = g_pcg_solve_ms = g_pcg_setup_ms = g_pcg_iter_ms = 0.0; g_pcg_solves = 0;
-    m_bvh_updates_in_frame = 0;
     m_ls_superset_valid    = false;
+    m_e0_cache_valid       = false;
     const int active_group_count = TetMesh.h_group_count;
     m_active_group_count = active_group_count;
     // [env-det] capture p2g at entry so the canon env-local-id tiebreak (g_vloc) is built BEFORE the
@@ -14699,7 +14809,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     const bool drive_substep_on = s_drive_substep > 1 && m_drive_substep_mesh;
     double     drive_ratio      = drive_substep_on ? 0.0 : 1.0;
 
-    CUDA_SAFE_CALL(cudaMemset(_moveDir, 0, vertexNum * sizeof(double3)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(_moveDir, 0, vertexNum * sizeof(double3)));
     double totalTimeStep = 0;
 
     // [multi-env S4] inject per-env mask into the linear system: solve_linear_system
@@ -14774,9 +14884,12 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     {
         const bool liq_completion = liq_split_pending;
         liq_split_pending = false;
+        if(liq_completion)
+            m_e0_cache_valid = false;
         if(g_gipc_log_level >= 1 && k > 0 && k % 10 == 0)
             printf("  Newton iter %d ...\n", k);
-        stats_at_current_frame["newton"].push_back(gipc::Json::object());
+        if(write_stats)
+            gipc::Statistics::instance().at_current_frame()["newton"].push_back(gipc::Json::object());
 
         // [drive-substep] ramp the joint driving targets across the solve.
         // theta_prev/d_prev derive from q_prev (frame-start state, constant
@@ -14785,6 +14898,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         {
             drive_ratio = std::min(1.0, double(k + 1) / s_drive_substep);
             update_joint_angle_targets_from_mesh(*m_drive_substep_mesh, drive_ratio);
+            m_e0_cache_valid = false;
         }
 
         // [S4-dev] periodic all-active recheck (bounce-back detection): every RECHECK iters, unmask
@@ -16187,11 +16301,23 @@ void GIPC::snapshotFrictionForce(device_TetraData& TetMesh)
         CUDA_SAFE_CALL(cudaMalloc(&m_d_fric_force_snap, (size_t)nv * sizeof(double3)));
         m_fric_snap_cap = nv;
     }
-    CUDA_SAFE_CALL(cudaMemset(m_d_fric_force_snap, 0, (size_t)nv * sizeof(double3)));
-    // mirror the accessor's binned-gradient protocol exactly
-    zeroBinnedGrad();
-    calFrictionGradient(m_d_fric_force_snap, TetMesh);
-    combineBinnedGrad(m_d_fric_force_snap);
+    CUDA_SAFE_CALL(cudaMemsetAsync(m_d_fric_force_snap, 0, (size_t)nv * sizeof(double3)));
+    static const bool s_det_grad_snap =
+        (getenv("STIFF_SPMV_DET") != nullptr) || (getenv("STIFF_DIAG_BINNED_GRAD") != nullptr);
+    if(s_det_grad_snap)
+    {
+        zeroBinnedGrad();
+        calFrictionGradient(m_d_fric_force_snap, TetMesh);
+        combineBinnedGrad(m_d_fric_force_snap);
+    }
+    else
+    {
+        set_binned_on(0);
+        set_det_reduce(0);
+        set_gbin_direct(reinterpret_cast<double*>(m_d_fric_force_snap));
+        calFrictionGradient(m_d_fric_force_snap, TetMesh);
+        set_gbin_direct(nullptr);
+    }
     m_have_fric_snap = true;
 #else
     (void)TetMesh;
@@ -16338,16 +16464,15 @@ double ttime4           = 0;
 bool   isUpdateBoundary = false;
 void   GIPC::IPC_Solver(device_TetraData& TetMesh)
 {
-    //double animation_fullRate = 0;
-    cudaEvent_t start, end0;
-    cudaEventCreate(&start);
-    cudaEventCreate(&end0);
-    double alpha = 1;
-    cudaEventRecord(start);
-    //    if(isRotate&&total_Frames*IPC_dt>=2.2){
-    //        isRotate = false;
-    //        updateBoundary2(TetMesh);
-    //    }
+    if(!m_frame_start_ev)
+        CUDA_SAFE_CALL(cudaEventCreate(&m_frame_start_ev));
+    if(!m_frame_end_ev)
+        CUDA_SAFE_CALL(cudaEventCreate(&m_frame_end_ev));
+    m_bvh_updates_in_frame = 0;
+    m_e0_cache_valid       = false;
+    double alpha           = 1;
+    CUDA_SAFE_CALL(cudaEventRecord(m_frame_start_ev));
+
     if(isUpdateBoundary)
     {
         updateBoundaryMoveDir(TetMesh, alpha, total_Frames);
@@ -16360,17 +16485,13 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
             alpha              = std::min(alpha,
                              self_largestFeasibleStepSize(slackness_m, ensure_reduce_scratch(h_ccd_cpNum), h_ccd_cpNum));
         }
-        //updateBoundary(TetMesh, alpha);
 
-        CUDA_SAFE_CALL(cudaMemcpy(TetMesh.temp_double3Mem,
-                                  TetMesh.vertexes,
-                                  vertexNum * sizeof(double3),
-                                  cudaMemcpyDeviceToDevice));
+        CUDA_SAFE_CALL(cudaMemcpyAsync(TetMesh.temp_double3Mem,
+                                       TetMesh.vertexes,
+                                       vertexNum * sizeof(double3),
+                                       cudaMemcpyDeviceToDevice));
         updateBoundaryMoveDir(TetMesh, alpha, total_Frames);
         stepForward(TetMesh.vertexes, TetMesh.temp_double3Mem, _moveDir, TetMesh.BoundaryType, 1, true, vertexNum);
-        //step_forward(TetMesh, 1, true);
-
-        bool rehash = true;
 
         buildBVH();
         int       numOfIntersect        = 0;
@@ -16394,29 +16515,26 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
                         1,
                         true,
                         vertexNum);
-            //step_forward(TetMesh, 1, true);
             buildBVH();
         }
 
         buildCP();
-        printf("boundary alpha: %f\n  finished a step\n", alpha);
+        if(g_gipc_log_level >= 1)
+            printf("boundary alpha: %f\n  finished a step\n", alpha);
     }
 
     TetMesh.update_soft_constraint_target_position(total_Frames + 1, IPC_dt);
-    //suggestKappa(Kappa);
     upperBoundKappa(Kappa);
     if(Kappa < 1e-16)
     {
         suggestKappa(Kappa);
     }
     initKappa(TetMesh);
-    //Kappa = 1e4;
 #ifdef USE_FRICTION
     ensure_frictionBuffers();  // [0be8da3-port] grow-only, no per-frame malloc
     buildFrictionSets();
 #endif
     animation_fullRate = animation_subRate;
-    int    k           = 0;
     double time0       = 0;
     double time1       = 0;
     double time2       = 0;
@@ -16428,37 +16546,28 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
 
     while(true)
     {
-        //if (h_cpNum[0] > 0) return;
-        tempMalloc_closeConstraint();
-        CUDA_SAFE_CALL(cudaMemset(_close_cpNum, 0, sizeof(uint32_t)));
-        CUDA_SAFE_CALL(cudaMemset(_close_gpNum, 0, sizeof(uint32_t)));
+        const bool use_close_constraint = (h_close_cpNum > 0 || h_close_gpNum > 0);
+        if(use_close_constraint)
+        {
+            tempMalloc_closeConstraint();
+            CUDA_SAFE_CALL(cudaMemsetAsync(_close_cpNum, 0, sizeof(uint32_t)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(_close_gpNum, 0, sizeof(uint32_t)));
+        }
 
         totalNT += solve_subIP(TetMesh, time0, time1, time2, time3, time4);
 
-        double2 minMaxDist1 = minMaxGroundDist();
-        double2 minMaxDist2 = minMaxSelfDist();
+        const bool finishMotion = animation_fullRate > 0.99;
 
-        double minDist = std::min(minMaxDist1.x, minMaxDist2.x);
-        double maxDist = std::max(minMaxDist1.y, minMaxDist2.y);
-
-
-        bool finishMotion = animation_fullRate > 0.99 ? true : false;
-
+        if(use_close_constraint)
+        {
+            tempFree_closeConstraint();
+        }
         if(finishMotion)
         {
-            tempFree_closeConstraint();
             break;
-            //}
-        }
-        else
-        {
-            tempFree_closeConstraint();
         }
 
         animation_fullRate += animation_subRate;
-        //updateVelocities(TetMesh);
-
-        //computeXTilta(TetMesh, 1);
 #ifdef USE_FRICTION
         ensure_frictionBuffers();  // [0be8da3-port] grow-only, no sub-iter realloc
         buildFrictionSets();
@@ -16481,13 +16590,11 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     updateVelocities(TetMesh);
 
     computeXTilta(TetMesh, 1);
-    cudaEventRecord(end0);
+    CUDA_SAFE_CALL(cudaEventRecord(m_frame_end_ev));
     // Engine.step remains synchronous, but only waits for this PTDS chain.
-    CUDA_SAFE_CALL(cudaEventSynchronize(end0));
-    float tttime;
-    cudaEventElapsedTime(&tttime, start, end0);
-    cudaEventDestroy(start);
-    cudaEventDestroy(end0);
+    CUDA_SAFE_CALL(cudaEventSynchronize(m_frame_end_ev));
+    float tttime = 0.0f;
+    CUDA_SAFE_CALL(cudaEventElapsedTime(&tttime, m_frame_start_ev, m_frame_end_ev));
     totalTime += tttime;
     total_Frames++;
     if(g_gipc_log_level >= 1)
@@ -16528,37 +16635,39 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     ttime3 += time3;
     ttime4 += time4;
 
-
-    std::ofstream outTime("timeCost.txt");
-
-    outTime << "time0: " << ttime0 / 1000.0 << std::endl;
-    outTime << "time1: " << ttime1 / 1000.0 << std::endl;
-    outTime << "time2: " << ttime2 / 1000.0 << std::endl;
-    outTime << "time3: " << ttime3 / 1000.0 << std::endl;
-    outTime << "time4: " << ttime4 / 1000.0 << std::endl;
-    outTime << "time_makePD: " << timemakePd / 1000.0 << std::endl;
-
-    outTime << "totalTime: " << totalTime / 1000.0 << std::endl;
-    outTime << "total iter: " << totalNT << std::endl;
-    outTime << "frames: " << total_Frames << std::endl;
-    outTime << "totalCollisionNum: " << totalCollisionPairs << std::endl;
-    outTime << "averageCollision: " << totalCollisionPairs / totalNT << std::endl;
-    outTime << "maxCOllisionPairNum: " << maxCOllisionPairNum << std::endl;
-    outTime << "totalCgTime: " << total_Cg_count << std::endl;
-    outTime.close();
-
-
-    auto& stats = gipc::Statistics::instance();
-
-    stats.at_current_frame()["timer"] =
-        gipc::GlobalTimer::current()->report_merged_as_json();
     if(g_gipc_log_level >= 1)
         gipc::GlobalTimer::current()->print_merged_timings();
-    gipc::GlobalTimer::current()->clear();
-    stats.write_to_file(std::string{gipc::output_dir()} + "/stats.json");
 
-    auto f = stats.frame();
-    stats.frame(f + 1);
+    if(gipc_write_stats_enabled())
+    {
+        std::ofstream outTime("timeCost.txt");
+        outTime << "time0: " << ttime0 / 1000.0 << std::endl;
+        outTime << "time1: " << ttime1 / 1000.0 << std::endl;
+        outTime << "time2: " << ttime2 / 1000.0 << std::endl;
+        outTime << "time3: " << ttime3 / 1000.0 << std::endl;
+        outTime << "time4: " << ttime4 / 1000.0 << std::endl;
+        outTime << "time_makePD: " << timemakePd / 1000.0 << std::endl;
+        outTime << "totalTime: " << totalTime / 1000.0 << std::endl;
+        outTime << "total iter: " << totalNT << std::endl;
+        outTime << "frames: " << total_Frames << std::endl;
+        outTime << "totalCollisionNum: " << totalCollisionPairs << std::endl;
+        outTime << "averageCollision: " << (totalNT > 0 ? totalCollisionPairs / totalNT : 0) << std::endl;
+        outTime << "maxCOllisionPairNum: " << maxCOllisionPairNum << std::endl;
+        outTime << "totalCgTime: " << total_Cg_count << std::endl;
+        outTime.close();
+
+        auto& stats = gipc::Statistics::instance();
+        stats.at_current_frame()["timer"] =
+            gipc::GlobalTimer::current()->report_merged_as_json();
+        gipc::GlobalTimer::current()->clear();
+        stats.write_to_file(std::string{gipc::output_dir()} + "/stats.json");
+        auto f = stats.frame();
+        stats.frame(f + 1);
+    }
+    else
+    {
+        gipc::GlobalTimer::current()->clear();
+    }
 }
 
 

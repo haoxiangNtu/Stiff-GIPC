@@ -162,9 +162,50 @@ void device_TetraData::FREE_DEVICE_MEM()
     CUDA_SAFE_CALL(cudaFree(d_stitch_paired_vertex));
     CUDA_SAFE_CALL(cudaFree(d_stitch_rest_offset));
     CUDA_SAFE_CALL(cudaFree(d_stitch_abd_body_id));
+    if(d_soft_gather_scratch)
+    {
+        CUDA_SAFE_CALL(cudaFree(d_soft_gather_scratch));
+        d_soft_gather_scratch = nullptr;
+        m_soft_gather_cap     = 0;
+    }
 
     // [Hybrid mesh] per-tet ABD body assignment.
     CUDA_SAFE_CALL(cudaFree(d_tet_to_abd_body));
+}
+
+__global__ void _updateSoftTargets_k(double3*        targetVert,
+                                     const double3*  vertexes,
+                                     const uint32_t* targetIndex,
+                                     const int*      stitch_paired,
+                                     const double3*  stitch_offset,
+                                     int             n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if(i >= n)
+        return;
+    if(stitch_paired && stitch_paired[i] >= 0)
+    {
+        double3 p = vertexes[stitch_paired[i]];
+        double3 o = stitch_offset[i];
+        targetVert[i] = make_double3(p.x + o.x, p.y + o.y, p.z + o.z);
+    }
+    else
+    {
+        targetVert[i] = vertexes[targetIndex[i]];
+    }
+}
+
+__global__ void _gatherSoftVerts_k(double3*        out_verts,
+                                   const double3*  vertexes,
+                                   const uint32_t* targetIndex,
+                                   const int*      stitch_paired,
+                                   int             n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if(i >= n)
+        return;
+    int v = (stitch_paired && stitch_paired[i] >= 0) ? stitch_paired[i] : static_cast<int>(targetIndex[i]);
+    out_verts[i] = vertexes[v];
 }
 
 void device_TetraData::update_soft_constraint_target_position(int step_id, double ipc_dt)
@@ -178,36 +219,50 @@ void device_TetraData::update_soft_constraint_target_position(int step_id, doubl
     if(m_soft_num < 1)
         return;
 
-    std::vector<double3> host_vertexes(m_vertex_num);
+    if(update_soft_constraint_functor == nullptr)
+    {
+        const int bs = 256, gs = (m_soft_num + bs - 1) / bs;
+        _updateSoftTargets_k<<<gs, bs>>>(targetVert,
+                                         vertexes,
+                                         targetIndex,
+                                         d_stitch_paired_vertex,
+                                         d_stitch_rest_offset,
+                                         m_soft_num);
+        return;
+    }
+
+    if(m_soft_num > m_soft_gather_cap)
+    {
+        if(d_soft_gather_scratch)
+            CUDA_SAFE_CALL(cudaFree(d_soft_gather_scratch));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_soft_gather_scratch, (size_t)m_soft_num * sizeof(double3)));
+        m_soft_gather_cap = m_soft_num;
+    }
+    const int bs = 256, gs = (m_soft_num + bs - 1) / bs;
+    _gatherSoftVerts_k<<<gs, bs>>>(
+        d_soft_gather_scratch, vertexes, targetIndex, d_stitch_paired_vertex, m_soft_num);
+
+    std::vector<double3> gathered(m_soft_num);
     CUDA_SAFE_CALL(cudaMemcpy(
-        host_vertexes.data(), vertexes, m_vertex_num * sizeof(double3), cudaMemcpyDeviceToHost));
+        gathered.data(), d_soft_gather_scratch, (size_t)m_soft_num * sizeof(double3), cudaMemcpyDeviceToHost));
 
     for(int i = 0; i < m_soft_num; i++)
     {
-        // Bilateral stitch spring: target is computed dynamically in GPU kernel
-        // from current ABD vertex position + rest_offset.  No pre-computed target needed.
         if(!stitch_paired_vertex.empty() && stitch_paired_vertex[i] >= 0)
         {
-            // Still update targetVert as fallback (not used by bilateral kernel,
-            // but keeps the array valid for debugging / energy printout).
-            auto abd_pos = host_vertexes[stitch_paired_vertex[i]];
+            auto abd_pos = gathered[i];
             auto off     = stitch_rest_offset[i];
             host_target_vertices[i] = make_double3(
                 abd_pos.x + off.x, abd_pos.y + off.y, abd_pos.z + off.z);
         }
-        else if(update_soft_constraint_functor != nullptr)
-        {
-            host_target_vertices[i] = update_soft_constraint_functor(
-                host_vertexes[host_target_indices[i]], step_id, ipc_dt);
-        }
         else
         {
-            host_target_vertices[i] = host_vertexes[host_target_indices[i]];
+            host_target_vertices[i] = update_soft_constraint_functor(gathered[i], step_id, ipc_dt);
         }
     }
 
-    CUDA_SAFE_CALL(cudaMemcpy(targetVert,
-                              host_target_vertices.data(),
-                              m_soft_num * sizeof(double3),
-                              cudaMemcpyHostToDevice));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(targetVert,
+                                   host_target_vertices.data(),
+                                   (size_t)m_soft_num * sizeof(double3),
+                                   cudaMemcpyHostToDevice));
 }

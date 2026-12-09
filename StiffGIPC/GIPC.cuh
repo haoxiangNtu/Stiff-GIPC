@@ -239,6 +239,8 @@ class GIPC
     int       m_ls_superset_cap       = 0;
     double    m_ls_superset_max_alpha = 0.0;
     bool      m_ls_superset_valid     = false;
+    bool      m_e0_cache_valid        = false;
+    int*      m_close_change_flag     = nullptr;
     void      snapshotCcdSuperset(double max_alpha);
     void      filterCPFromSuperset();
     uint32_t h_gpNum     = 0;
@@ -487,6 +489,8 @@ class GIPC
     cudaStream_t m_aux_stream      = nullptr;
     cudaEvent_t  m_aux_reset_event = nullptr;
     cudaEvent_t  m_aux_done_event  = nullptr;
+    cudaEvent_t  m_frame_start_ev  = nullptr;
+    cudaEvent_t  m_frame_end_ev    = nullptr;
 
   public:
     GIPC();
