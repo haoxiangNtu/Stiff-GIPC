@@ -32,6 +32,8 @@
 #include "abd_system/abd_system.h"
 #include "mpm/liquid_system.cuh"
 #include "mpm/liquid_validation.h"
+#include "batched/batched_ipc.h"
+#include "batched/batched_template_host.h"
 #include <memory>
 #include <Eigen/Geometry>
 
@@ -5168,5 +5170,323 @@ void SimEngine::save_checkpoint(const std::string& path)
 void SimEngine::load_checkpoint(const std::string& path)
 {
     m_impl->ipc.load_checkpoint(m_impl->d_tetMesh, path.c_str());
+}
+
+void extract_scene_template_from_sim_engine(const SimEngine& eng,
+                                            BatchedSceneTemplateHost& out)
+{
+    const auto& impl = *eng.m_impl;
+    if(!impl.finalized)
+        throw std::invalid_argument(
+            "extract_scene_template_from_sim_engine: template SimEngine must be finalized first");
+    if(impl.liquid)
+        throw std::invalid_argument(
+            "extract_scene_template_from_sim_engine: MPM liquid is not supported in BatchedSimEngine");
+    if(impl.d_tetMesh.n_fem_pins > 0 || impl.tetMesh.softNum > 0)
+        throw std::invalid_argument(
+            "extract_scene_template_from_sim_engine: FEM pins / soft stitch springs are not supported in BatchedSimEngine");
+    if(impl.d_tetMesh.h_groups_present && impl.d_tetMesh.h_group_count > 1)
+        throw std::invalid_argument(
+            "extract_scene_template_from_sim_engine: template SimEngine must represent a single world (N=1), not a multi-group merged scene");
+
+    CUDA_SAFE_CALL(cudaSetDevice(impl.cfg.cuda_device));
+    CUDA_SAFE_CALL(cudaDeviceSynchronize());
+
+    const auto& ipc = impl.ipc;
+    const auto& tm  = impl.tetMesh;
+    const auto& dtm = impl.d_tetMesh;
+    const auto& ci  = tm.abd_fem_count_info;
+
+    out = BatchedSceneTemplateHost{};
+    out.dt               = ipc.IPC_dt;
+    out.velocity_damping = impl.cfg.velocity_damping;
+    out.gravity          = ipc.gravity;
+    Eigen::Vector3d gn   = impl.cfg.ground_normal;
+    if(gn.norm() > 1e-12)
+        gn.normalize();
+    else
+        gn = Eigen::Vector3d(0.0, 1.0, 0.0);
+    out.ground_normal    = make_double3(gn.x(), gn.y(), gn.z());
+    out.ground_offset    = impl.cfg.ground_offset;
+    out.has_ground       = !impl.cfg.skip_all_collision;
+
+    out.friction_rate    = ipc.frictionRate;
+    out.gd_friction_rate = ipc.gd_frictionRate;
+
+    out.cloth_stretch_stiff = ipc.stretchStiff;
+    out.cloth_shear_stiff   = ipc.shearStiff;
+    out.bend_stiff          = ipc.bendStiff;
+    out.strain_rate         = ipc.strainRate;
+
+    if(ipc.m_abd_system)
+    {
+        out.abd_kappa                        = ipc.m_abd_system->parms.kappa;
+        out.joint_strength_ratio             = ipc.m_abd_system->parms.joint_strength_ratio;
+        out.revolute_driving_strength_ratio  = ipc.m_abd_system->parms.revolute_driving_strength_ratio;
+        out.prismatic_strength_ratio         = ipc.m_abd_system->parms.prismatic_strength_ratio;
+        out.prismatic_driving_strength_ratio = ipc.m_abd_system->parms.prismatic_driving_strength_ratio;
+        out.max_revolute_step_per_frame      = ipc.m_abd_system->parms.max_revolute_step_per_frame;
+        out.max_prismatic_step_per_frame     = ipc.m_abd_system->parms.max_prismatic_step_per_frame;
+    }
+
+    out.dHat            = ipc.dHat;
+    out.fDhat           = ipc.fDhat;
+    out.bbox_diag_size2 = ipc.bboxDiagSize2;
+    double eff_bb       = ipc.bboxDiagSize2;
+    if(ipc.absolute_dhat > 0.0 && ipc.relative_dhat > 0.0)
+        eff_bb = (ipc.absolute_dhat * ipc.absolute_dhat) / (ipc.relative_dhat * ipc.relative_dhat);
+    out.eff_bbox_diag_size2 = eff_bb;
+    out.dTol                = 1e-18 * eff_bb;
+    out.mean_mass           = ipc.meanMass;
+
+    {
+        const double d_ref = 1.0e-16 * eff_bb;
+        const double t_ref = d_ref - out.dHat;
+        const double H_b   = (-2.0 * std::log(d_ref / out.dHat) - 4.0 * t_ref / d_ref)
+                           + (t_ref * t_ref) / (d_ref * d_ref);
+        out.suggest_kappa = (out.mean_mass == 0.0)
+                                ? (1e11 / (4.0e-16 * eff_bb * H_b))
+                                : (1e11 * out.mean_mass / (4.0e-16 * eff_bb * H_b));
+        out.max_kappa     = 100.0 * out.suggest_kappa;
+    }
+
+    out.newton_tol           = ipc.Newton_solver_threshold;
+    out.newton_velocity_tol  = ipc.newton_velocity_tol;
+    out.newton_iter_cap      = ipc.newton_iter_cap;
+    out.pcg_tol              = ipc.pcg_threshold;
+    out.pcg_max_iter_ratio   = ipc.pcg_max_iter_ratio;
+    out.line_search_max_iter = ipc.line_search_max_iter > 0 ? ipc.line_search_max_iter : 64;
+    out.energy_abs_tol       = ipc.energy_abs_tol;
+    out.energy_rel_tol       = ipc.energy_rel_tol;
+    out.skip_all_collision   = ipc.m_skip_all_collision;
+
+    out.num_verts          = static_cast<int>(ipc.vertexNum);
+    out.abd_vert_offset    = static_cast<int>(ci.abd_point_offset);
+    out.abd_vert_num       = static_cast<int>(ci.abd_point_num);
+    out.fem_vert_offset    = static_cast<int>(ci.fem_point_offset);
+    out.fem_vert_num       = static_cast<int>(ci.fem_point_num);
+    out.abd_body_num       = static_cast<int>(ci.abd_body_num);
+    out.fem_body_num       = static_cast<int>(ci.fem_body_num);
+    out.collision_body_num = dtm.collision_body_num;
+
+    out.rest_vertices.resize(out.num_verts);
+    out.init_vertices.resize(out.num_verts);
+    out.masses.resize(out.num_verts);
+    out.apply_gravity.resize(out.num_verts);
+    out.boundary_type.resize(out.num_verts);
+    out.point_id_to_body_id.resize(out.num_verts);
+
+    if(out.num_verts > 0)
+    {
+        CUDA_SAFE_CALL(cudaMemcpy(out.rest_vertices.data(), dtm.rest_vertexes,
+                                  out.num_verts * sizeof(double3), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.init_vertices.data(), dtm.vertexes,
+                                  out.num_verts * sizeof(double3), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.masses.data(), dtm.masses,
+                                  out.num_verts * sizeof(double), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.apply_gravity.data(), dtm.apply_gravity,
+                                  out.num_verts * sizeof(int), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.boundary_type.data(), dtm.BoundaryType,
+                                  out.num_verts * sizeof(int), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.point_id_to_body_id.data(), dtm.point_id_to_body_id,
+                                  out.num_verts * sizeof(int), cudaMemcpyDeviceToHost));
+    }
+    out.vertex_metis_to_input = tm.vertex_metis_to_input;
+
+    if(out.collision_body_num > 0)
+    {
+        out.body_id_to_is_fem.resize(out.collision_body_num, 0);
+        out.collision_skip_matrix.resize(out.collision_body_num * out.collision_body_num, 0);
+        out.ground_skip_body.resize(out.collision_body_num, 0);
+        if(dtm.body_id_to_is_fem)
+            CUDA_SAFE_CALL(cudaMemcpy(out.body_id_to_is_fem.data(), dtm.body_id_to_is_fem,
+                                      out.collision_body_num * sizeof(int), cudaMemcpyDeviceToHost));
+        if(dtm.collision_skip_matrix)
+            CUDA_SAFE_CALL(cudaMemcpy(out.collision_skip_matrix.data(), dtm.collision_skip_matrix,
+                                      out.collision_body_num * out.collision_body_num * sizeof(int),
+                                      cudaMemcpyDeviceToHost));
+        if(dtm.ground_skip_body)
+            CUDA_SAFE_CALL(cudaMemcpy(out.ground_skip_body.data(), dtm.ground_skip_body,
+                                      out.collision_body_num * sizeof(int), cudaMemcpyDeviceToHost));
+    }
+
+    // Volumetric FEM tets
+    const int fem_tet_off = static_cast<int>(ci.fem_tet_offset);
+    const int fem_tet_num = static_cast<int>(ci.fem_tet_num);
+    if(fem_tet_num > 0)
+    {
+        out.fem_tets.resize(fem_tet_num);
+        out.fem_dm_inv.resize(fem_tet_num);
+        out.fem_vol.resize(fem_tet_num);
+        out.fem_len_rate.resize(fem_tet_num);
+        out.fem_vol_rate.resize(fem_tet_num);
+        CUDA_SAFE_CALL(cudaMemcpy(out.fem_tets.data(), dtm.tetrahedras + fem_tet_off,
+                                  fem_tet_num * sizeof(uint4), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.fem_dm_inv.data(), dtm.DmInverses + fem_tet_off,
+                                  fem_tet_num * sizeof(__GEIGEN__::Matrix3x3d), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.fem_vol.data(), dtm.volum + fem_tet_off,
+                                  fem_tet_num * sizeof(double), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.fem_len_rate.data(), dtm.lengthRate + fem_tet_off,
+                                  fem_tet_num * sizeof(double), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.fem_vol_rate.data(), dtm.volumeRate + fem_tet_off,
+                                  fem_tet_num * sizeof(double), cudaMemcpyDeviceToHost));
+    }
+
+    // Cloth triangles & hinges
+    const int n_tri = tm.triangleNum;
+    if(n_tri > 0)
+    {
+        out.tris.resize(n_tri);
+        out.tri_dm_inv.resize(n_tri);
+        out.tri_area.resize(n_tri);
+        CUDA_SAFE_CALL(cudaMemcpy(out.tris.data(), dtm.triangles,
+                                  n_tri * sizeof(uint3), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.tri_dm_inv.data(), dtm.triDmInverses,
+                                  n_tri * sizeof(__GEIGEN__::Matrix2x2d), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.tri_area.data(), dtm.area,
+                                  n_tri * sizeof(double), cudaMemcpyDeviceToHost));
+    }
+    const int n_te = static_cast<int>(tm.tri_edges.size());
+    if(n_te > 0)
+    {
+        out.tri_edges    = tm.tri_edges;
+        out.tri_edge_adj = tm.tri_edges_adj_points;
+#ifdef USE_QUADRATIC_BENDING
+        if(dtm.quad_bending_Q)
+        {
+            out.quad_bending_Q.resize(n_te);
+            CUDA_SAFE_CALL(cudaMemcpy(out.quad_bending_Q.data(), dtm.quad_bending_Q,
+                                      n_te * sizeof(Eigen::Matrix4d), cudaMemcpyDeviceToHost));
+        }
+#endif
+    }
+
+    // METIS MAS 16-vertex clusters
+    out.metis_part_offset = static_cast<int>(tm.part_offset);
+    out.partId_map_real   = tm.partId_map_real;
+    out.real_map_partId   = tm.real_map_partId;
+
+    // ABD rigid bodies & joints/drives
+    if(out.abd_body_num > 0 && ipc.m_abd_sim_data && ipc.m_abd_system)
+    {
+        const auto& abd_dev = ipc.m_abd_sim_data->device;
+        const auto& abd_sys = *ipc.m_abd_system;
+        const int   nb      = out.abd_body_num;
+
+        out.abd_init_q.resize(nb);
+        out.abd_mass.resize(nb);
+        out.abd_mass_inv.resize(nb);
+        out.abd_scalar_mass.resize(nb);
+        out.abd_volume.resize(nb);
+        out.abd_gravity_acc.resize(nb);
+        out.abd_is_fixed.resize(nb, 0);
+
+        CUDA_SAFE_CALL(cudaMemcpy(out.abd_init_q.data(), abd_dev.body_id_to_q.data(),
+                                  nb * sizeof(Eigen::Matrix<double, 12, 1>), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.abd_mass.data(), abd_dev.body_id_to_abd_mass.data(),
+                                  nb * sizeof(ABDJacobiDyadicMass), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.abd_mass_inv.data(), abd_dev.body_id_to_abd_mass_inv.data(),
+                                  nb * sizeof(Eigen::Matrix<double, 12, 12>), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.abd_scalar_mass.data(), abd_sys.body_mass.data(),
+                                  nb * sizeof(double), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.abd_volume.data(), abd_dev.body_id_to_volume.data(),
+                                  nb * sizeof(double), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.abd_gravity_acc.data(), abd_dev.body_id_to_abd_gravity.data(),
+                                  nb * sizeof(Eigen::Matrix<double, 12, 1>), cudaMemcpyDeviceToHost));
+
+        std::vector<BodyBoundaryType> h_btypes(nb);
+        auto btype_view = ipc.m_abd_sim_data->body_id_to_boundary_type();
+        CUDA_SAFE_CALL(cudaMemcpy(h_btypes.data(), btype_view.data(),
+                                  nb * sizeof(BodyBoundaryType), cudaMemcpyDeviceToHost));
+        for(int b = 0; b < nb; ++b)
+            out.abd_is_fixed[b] = (h_btypes[b] == BodyBoundaryType::Fixed) ? 1 : 0;
+
+        if(out.abd_vert_num > 0)
+        {
+            std::vector<ABDJacobi> h_J(out.abd_vert_num);
+            CUDA_SAFE_CALL(cudaMemcpy(h_J.data(), abd_dev.unique_point_id_to_J.data(),
+                                      out.abd_vert_num * sizeof(ABDJacobi), cudaMemcpyDeviceToHost));
+            out.abd_point_xbar.resize(out.abd_vert_num);
+            for(int i = 0; i < out.abd_vert_num; ++i)
+            {
+                const auto& xb     = h_J[i].x_bar();
+                out.abd_point_xbar[i] = make_double3(xb.x(), xb.y(), xb.z());
+            }
+        }
+
+        if(abd_sys.m_num_joints > 0)
+        {
+            out.joints.resize(abd_sys.m_num_joints);
+            CUDA_SAFE_CALL(cudaMemcpy(out.joints.data(), abd_sys.m_joint_data.data(),
+                                      abd_sys.m_num_joints * sizeof(JointConstraintGPUData),
+                                      cudaMemcpyDeviceToHost));
+        }
+        if(abd_sys.m_num_revolute_driving > 0)
+        {
+            out.rev_drives.resize(abd_sys.m_num_revolute_driving);
+            CUDA_SAFE_CALL(cudaMemcpy(out.rev_drives.data(), abd_sys.m_revolute_driving_data.data(),
+                                      abd_sys.m_num_revolute_driving * sizeof(RevoluteDrivingGPUData),
+                                      cudaMemcpyDeviceToHost));
+            out.rev_ctrl_sr.assign(abd_sys.m_num_revolute_driving, 1.0);
+            out.rev_init_ctrl_target.assign(abd_sys.m_num_revolute_driving, 0.0);
+            for(int i = 0; i < abd_sys.m_num_revolute_driving
+                           && i < static_cast<int>(tm.joint_angle_controls.size()); ++i)
+            {
+                out.rev_ctrl_sr[i]          = tm.joint_angle_controls[i].strength_ratio;
+                out.rev_init_ctrl_target[i] = tm.joint_angle_controls[i].target_angle;
+            }
+        }
+        if(abd_sys.m_num_prismatic > 0)
+        {
+            out.pris_joints.resize(abd_sys.m_num_prismatic);
+            CUDA_SAFE_CALL(cudaMemcpy(out.pris_joints.data(), abd_sys.m_prismatic_data.data(),
+                                      abd_sys.m_num_prismatic * sizeof(PrismaticJointGPUData),
+                                      cudaMemcpyDeviceToHost));
+        }
+        if(abd_sys.m_num_prismatic_driving > 0)
+        {
+            out.pris_drives.resize(abd_sys.m_num_prismatic_driving);
+            CUDA_SAFE_CALL(cudaMemcpy(out.pris_drives.data(), abd_sys.m_prismatic_driving_data.data(),
+                                      abd_sys.m_num_prismatic_driving * sizeof(PrismaticDrivingGPUData),
+                                      cudaMemcpyDeviceToHost));
+            out.pris_ctrl_sr.assign(abd_sys.m_num_prismatic_driving, 1.0);
+            out.pris_init_ctrl_target.assign(abd_sys.m_num_prismatic_driving, 0.0);
+            for(int i = 0; i < abd_sys.m_num_prismatic_driving
+                           && i < static_cast<int>(tm.prismatic_drive_controls.size()); ++i)
+            {
+                out.pris_ctrl_sr[i]          = tm.prismatic_drive_controls[i].strength_ratio;
+                out.pris_init_ctrl_target[i] = tm.prismatic_drive_controls[i].target_distance;
+            }
+        }
+    }
+
+    // Surface mesh & shared LBVH topology
+    out.surf_verts = tm.surfVerts;
+    out.surf_faces = tm.surface;
+    out.surf_edges = tm.surfEdges;
+
+    out.f_bvh_leaf_num = ipc.bvh_f.active_leaf_count();
+    if(out.f_bvh_leaf_num > 0 && ipc.bvh_f._nodes && ipc.bvh_f._meta)
+    {
+        const int n_nodes = 2 * out.f_bvh_leaf_num - 1;
+        out.f_bvh_nodes.resize(n_nodes);
+        out.f_bvh_meta.resize(n_nodes);
+        CUDA_SAFE_CALL(cudaMemcpy(out.f_bvh_nodes.data(), ipc.bvh_f._nodes,
+                                  n_nodes * sizeof(Node), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.f_bvh_meta.data(), ipc.bvh_f._meta,
+                                  n_nodes * sizeof(NodeMeta), cudaMemcpyDeviceToHost));
+    }
+
+    out.e_bvh_leaf_num = ipc.bvh_e.active_leaf_count();
+    if(out.e_bvh_leaf_num > 0 && ipc.bvh_e._nodes && ipc.bvh_e._meta)
+    {
+        const int n_nodes = 2 * out.e_bvh_leaf_num - 1;
+        out.e_bvh_nodes.resize(n_nodes);
+        out.e_bvh_meta.resize(n_nodes);
+        CUDA_SAFE_CALL(cudaMemcpy(out.e_bvh_nodes.data(), ipc.bvh_e._nodes,
+                                  n_nodes * sizeof(Node), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(out.e_bvh_meta.data(), ipc.bvh_e._meta,
+                                  n_nodes * sizeof(NodeMeta), cudaMemcpyDeviceToHost));
+    }
 }
 }  // namespace gipc

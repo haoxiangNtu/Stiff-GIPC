@@ -7,6 +7,11 @@ def __getattr__(name):
         globals()["Engine"] = Engine
         globals()["Config"] = Config
         return globals()[name]
+    if name in ("BatchedEngine", "BatchedConfig"):
+        from stiff_physics.batched import BatchedEngine, BatchedConfig
+        globals()["BatchedEngine"] = BatchedEngine
+        globals()["BatchedConfig"] = BatchedConfig
+        return globals()[name]
     if name in ("Robot", "JointInfo"):
         from stiff_physics.robot import Robot, JointInfo
         globals()["Robot"] = Robot
@@ -19,4 +24,12 @@ def __getattr__(name):
     raise AttributeError(f"module 'stiff_physics' has no attribute {name!r}")
 
 
-__all__ = ["Engine", "Config", "Robot", "JointInfo", "Pipeline"]
+__all__ = [
+    "Engine",
+    "Config",
+    "BatchedEngine",
+    "BatchedConfig",
+    "Robot",
+    "JointInfo",
+    "Pipeline",
+]

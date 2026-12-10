@@ -777,6 +777,8 @@ class SimEngine
     int    get_total_frames_done() const;
     uint64_t get_total_energy_tolerance_accepts() const;
 
+    friend void extract_scene_template_from_sim_engine(const SimEngine& eng,
+                                                       struct BatchedSceneTemplateHost& out);
 
   private:
     struct Impl;

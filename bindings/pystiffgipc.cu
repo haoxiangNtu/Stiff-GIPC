@@ -3,6 +3,7 @@
 #include <pybind11/stl.h>
 #include <pybind11/eigen.h>
 #include "sim_engine.h"
+#include "batched/batched_ipc.h"
 #include "GIPC.cuh"
 #include "mpm/liquid_system.cuh"
 #include <limits>
@@ -1078,4 +1079,139 @@ PYBIND11_MODULE(pystiffgipc, m)
                 joints.push_back(e.get_prismatic_joint_info(i));
             return joints;
         });
+
+    // ---- BatchedConfig ----
+    py::class_<BatchedConfig>(m, "BatchedConfig")
+        .def(py::init<>())
+        .def_readwrite("num_envs",              &BatchedConfig::num_envs)
+        .def_readwrite("schedule",              &BatchedConfig::schedule)
+        .def_readwrite("initial_dcd_cap",       &BatchedConfig::initial_dcd_cap)
+        .def_readwrite("initial_ccd_cap",       &BatchedConfig::initial_ccd_cap)
+        .def_readwrite("initial_lr_cap",        &BatchedConfig::initial_lr_cap)
+        .def_readwrite("pcg_check_interval",    &BatchedConfig::pcg_check_interval)
+        .def_readwrite("enable_multilevel_mas", &BatchedConfig::enable_multilevel_mas)
+        .def_readwrite("cuda_device",           &BatchedConfig::cuda_device)
+        .def("__repr__", [](const BatchedConfig& c) {
+            return "<pystiffgipc.BatchedConfig num_envs=" + std::to_string(c.num_envs)
+                   + " schedule='" + c.schedule + "'>";
+        });
+
+    // ---- BatchedStepStats ----
+    py::class_<BatchedStepStats>(m, "BatchedStepStats")
+        .def_readonly("num_envs",                 &BatchedStepStats::num_envs)
+        .def_readonly("window_steps",             &BatchedStepStats::window_steps)
+        .def_readonly("total_env_steps",          &BatchedStepStats::total_env_steps)
+        .def_readonly("total_newton_rounds",      &BatchedStepStats::total_newton_rounds)
+        .def_readonly("total_active_env_newton",  &BatchedStepStats::total_active_env_newton)
+        .def_readonly("total_pcg_iters",          &BatchedStepStats::total_pcg_iters)
+        .def_readonly("overflow_rollbacks",       &BatchedStepStats::overflow_rollbacks)
+        .def_readonly("quarantined_envs",         &BatchedStepStats::quarantined_envs)
+        .def_readonly("dcd_cap_per_env",          &BatchedStepStats::dcd_cap_per_env)
+        .def_readonly("ccd_cap_per_env",          &BatchedStepStats::ccd_cap_per_env)
+        .def_readonly("lr_cap_per_env",           &BatchedStepStats::lr_cap_per_env)
+        .def_readonly("wall_ms",                  &BatchedStepStats::wall_ms)
+        .def_readonly("env_steps_per_sec",        &BatchedStepStats::env_steps_per_sec)
+        .def_readonly("mean_newton_per_env_step", &BatchedStepStats::mean_newton_per_env_step)
+        .def_readonly("tail_inflation_rho",       &BatchedStepStats::tail_inflation_rho)
+        .def_readonly("vram_bytes",               &BatchedStepStats::vram_bytes)
+        .def("__repr__", [](const BatchedStepStats& s) {
+            return "<pystiffgipc.BatchedStepStats B=" + std::to_string(s.num_envs)
+                   + " K=" + std::to_string(s.window_steps)
+                   + " sps=" + std::to_string(s.env_steps_per_sec)
+                   + " rho=" + std::to_string(s.tail_inflation_rho) + ">";
+        });
+
+    // ---- BatchedSimEngine (Native B-IPC) ----
+    py::class_<BatchedSimEngine>(m, "BatchedSimEngine")
+        .def(py::init<>())
+        .def("init_from_sim_engine", &BatchedSimEngine::init_from_sim_engine,
+             py::arg("template_engine"), py::arg("config"))
+        .def("reset", &BatchedSimEngine::reset)
+        .def("num_envs", &BatchedSimEngine::num_envs)
+        .def("env_stride", &BatchedSimEngine::env_stride)
+        .def("num_vertices", &BatchedSimEngine::num_vertices)
+        .def("num_fem_vertices", &BatchedSimEngine::num_fem_vertices)
+        .def("num_abd_bodies", &BatchedSimEngine::num_abd_bodies)
+        .def("num_revolute_drives", &BatchedSimEngine::num_revolute_drives)
+        .def("num_prismatic_drives", &BatchedSimEngine::num_prismatic_drives)
+        .def("num_total_drives", &BatchedSimEngine::num_total_drives)
+        .def("set_prismatic_joint_axes", [](BatchedSimEngine& self,
+                                            int prismatic_joint_idx,
+                                            py::array_t<double, py::array::c_style | py::array::forcecast> axes) {
+            auto buf = axes.request();
+            if(buf.ndim != 2 || buf.shape[0] != self.num_envs() || buf.shape[1] != 3)
+                throw py::value_error("set_prismatic_joint_axes: expected shape (num_envs, 3)");
+            self.set_prismatic_joint_axes(prismatic_joint_idx, static_cast<const double*>(buf.ptr));
+        }, py::arg("prismatic_joint_idx"), py::arg("world_axes"))
+        .def("set_drive_targets", [](BatchedSimEngine& self,
+                                     py::array_t<double, py::array::c_style | py::array::forcecast> targets) {
+            auto buf = targets.request();
+            const int nd = self.num_total_drives();
+            if(buf.ndim != 2 || buf.shape[0] != self.num_envs() || buf.shape[1] != nd)
+                throw py::value_error("set_drive_targets: expected shape (num_envs, num_total_drives)");
+            self.set_drive_targets(static_cast<const double*>(buf.ptr));
+        }, py::arg("targets"))
+        .def("set_window_controls", [](BatchedSimEngine& self,
+                                       py::array_t<double, py::array::c_style | py::array::forcecast> targets) {
+            auto buf = targets.request();
+            const int nd = self.num_total_drives();
+            if(buf.ndim != 3 || buf.shape[1] != self.num_envs() || buf.shape[2] != nd)
+                throw py::value_error("set_window_controls: expected shape (K, num_envs, num_total_drives)");
+            self.set_window_controls(static_cast<const double*>(buf.ptr), static_cast<int>(buf.shape[0]));
+        }, py::arg("targets"))
+        .def("step", &BatchedSimEngine::step)
+        .def("step_window", &BatchedSimEngine::step_window,
+             py::arg("window_steps"), py::arg("schedule") = std::string(""))
+        .def("get_vertices_batch", [](const BatchedSimEngine& self) {
+            auto arr = py::array_t<double>({self.num_envs(), self.num_vertices(), 3});
+            if(self.num_envs() > 0 && self.num_vertices() > 0)
+                self.get_vertices_batch(arr.mutable_data());
+            return arr;
+        })
+        .def("get_env_vertices", [](const BatchedSimEngine& self, int env_id) {
+            auto arr = py::array_t<double>({self.num_vertices(), 3});
+            if(self.num_vertices() > 0)
+                self.get_env_vertices(env_id, arr.mutable_data());
+            return arr;
+        }, py::arg("env_id"))
+        .def("set_env_vertices", [](BatchedSimEngine& self,
+                                    int env_id,
+                                    py::array_t<double, py::array::c_style | py::array::forcecast> verts) {
+            auto buf = verts.request();
+            if(buf.ndim != 2 || buf.shape[0] != self.num_vertices() || buf.shape[1] != 3)
+                throw py::value_error("set_env_vertices: expected shape (num_vertices, 3)");
+            self.set_env_vertices(env_id, static_cast<const double*>(buf.ptr));
+        }, py::arg("env_id"), py::arg("vertices"))
+        .def("get_abd_q_batch", [](const BatchedSimEngine& self) {
+            auto arr = py::array_t<double>({self.num_envs(), self.num_abd_bodies(), 12});
+            if(self.num_envs() > 0 && self.num_abd_bodies() > 0)
+                self.get_abd_q_batch(arr.mutable_data());
+            return arr;
+        })
+        .def("set_env_abd_q", [](BatchedSimEngine& self,
+                                 int env_id,
+                                 py::array_t<double, py::array::c_style | py::array::forcecast> q) {
+            auto buf = q.request();
+            if(buf.ndim != 2 || buf.shape[0] != self.num_abd_bodies() || buf.shape[1] != 12)
+                throw py::value_error("set_env_abd_q: expected shape (num_abd_bodies, 12)");
+            self.set_env_abd_q(env_id, static_cast<const double*>(buf.ptr));
+        }, py::arg("env_id"), py::arg("q"))
+        .def("get_env_status", [](const BatchedSimEngine& self) {
+            auto v = self.get_env_status();
+            return py::array_t<int>({static_cast<int>(v.size())}, v.data());
+        })
+        .def("get_env_steps_completed", [](const BatchedSimEngine& self) {
+            auto v = self.get_env_steps_completed();
+            return py::array_t<int>({static_cast<int>(v.size())}, v.data());
+        })
+        .def("get_env_newton_iters", [](const BatchedSimEngine& self) {
+            auto v = self.get_env_newton_iters();
+            return py::array_t<int>({static_cast<int>(v.size())}, v.data());
+        })
+        .def("compute_min_distance", [](const BatchedSimEngine& self) {
+            auto v = self.compute_min_distance();
+            return py::array_t<double>({static_cast<int>(v.size())}, v.data());
+        })
+        .def("vram_allocated_bytes", &BatchedSimEngine::vram_allocated_bytes)
+        .def("last_stats", &BatchedSimEngine::last_stats, py::return_value_policy::reference_internal);
 }
