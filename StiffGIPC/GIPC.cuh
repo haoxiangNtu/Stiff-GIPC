@@ -198,6 +198,8 @@ class GIPC
     // non-finite-direction scan flags (both lazy, kEnvAlphaSlots ints).
     int* m_d_env_quarantined = nullptr;
     int* m_d_env_dirnan      = nullptr;
+    int* m_d_env_frozen_iter = nullptr;
+    int* m_d_env_status      = nullptr;
     int              env_newton_iter_cap = 0;  // per-env iter budget; 0 = off
     // [T1] line-search backtracking budget (halvings); 0 = engine default (64).
     int              line_search_max_iter = 64;
@@ -240,6 +242,7 @@ class GIPC
     double    m_ls_superset_max_alpha = 0.0;
     bool      m_ls_superset_valid     = false;
     bool      m_e0_cache_valid        = false;
+    bool      m_perenv_e0_cache_valid = false;
     int*      m_close_change_flag     = nullptr;
     void      snapshotCcdSuperset(double max_alpha);
     void      filterCPFromSuperset();

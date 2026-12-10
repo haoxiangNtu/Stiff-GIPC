@@ -1496,7 +1496,7 @@ SizeT PCGSolver::seg_pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<
                                  rz_cur, d_dot_g, d_break_g, d2g, ng, n);
         // [seg-fused dot] preconditioners accumulate per-env r·z alongside their z-write
         // (final-z exact via the ABD correction); falls back if any preconditioner isn't capable.
-        bool rz_armed = fuse_dot && fsys->arm_precond_seg_dot(d_dot_partials, d2g, ng);
+        bool rz_armed = fuse_dot && fsys->arm_precond_seg_dot(d_dot_partials, d2g, ng, b.size());
         apply_preconditioner(z, r);
         if(rz_armed)
             _seg_partial_combine_ck<<<ng, 256>>>(rz_next, d_dot_partials, d_rz0_g,
@@ -1562,63 +1562,93 @@ SizeT PCGSolver::seg_pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<
         if(getenv("STIFF_SPMV_DET"))
             spmv(p.cview(), Ap.view());
 
+        uint64_t cur_sig = 1469598103934665603ULL;
+        auto mix_sig = [&](uint64_t v) { cur_sig ^= v; cur_sig *= 1099511628211ULL; };
+        mix_sig(fsys ? fsys->pcg_graph_signature() : 0ULL);
+        mix_sig((uint64_t)(uintptr_t)x.data());
+        mix_sig((uint64_t)(uintptr_t)r.view().data());
+        mix_sig((uint64_t)(uintptr_t)z.view().data());
+        mix_sig((uint64_t)(uintptr_t)p.view().data());
+        mix_sig((uint64_t)(uintptr_t)Ap.view().data());
+        mix_sig((uint64_t)(uintptr_t)d2g);
+        mix_sig((uint64_t)ng);
+        mix_sig((uint64_t)n);
+        mix_sig((uint64_t)K);
+        mix_sig((uint64_t)max_iter);
+        uint64_t tol_bits = 0;
+        std::memcpy(&tol_bits, &tol, sizeof(tol_bits));
+        mix_sig(tol_bits);
+        mix_sig((uint64_t)(uintptr_t)tol2_arg);
+        mix_sig((uint64_t)s_seg_binned_host);
+
+        const bool sig_hit = m_seg_device_loop_exec
+                          && m_has_seg_device_loop_sig
+                          && m_seg_device_loop_sig == cur_sig;
+
         cudaGraph_t dg = nullptr;
-        bool ready = false;
+        bool ready = sig_hit;
         bool rebuilt = false;
-        cudaError_t capture_status = cudaStreamBeginCapture(
-            cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
-        if(capture_status == cudaSuccess)
+        cudaError_t capture_status = cudaSuccess;
+        if(!sig_hit)
         {
-            for(SizeT i = 0; i < K; ++i)
-                body();
-            pcg_seg_graph_tail_relaunch<<<1, 1>>>(
-                d_graph_state,
-                d_break_g,
-                ng,
-                static_cast<unsigned long long>(max_iter),
-                static_cast<unsigned long long>(K));
-            capture_status = cudaStreamEndCapture(cudaStreamPerThread, &dg);
-            if(capture_status == cudaSuccess && dg)
+            capture_status = cudaStreamBeginCapture(
+                cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+            if(capture_status == cudaSuccess)
             {
-                if(m_seg_device_loop_exec)
+                for(SizeT i = 0; i < K; ++i)
+                    body();
+                pcg_seg_graph_tail_relaunch<<<1, 1>>>(
+                    d_graph_state,
+                    d_break_g,
+                    ng,
+                    static_cast<unsigned long long>(max_iter),
+                    static_cast<unsigned long long>(K));
+                capture_status = cudaStreamEndCapture(cudaStreamPerThread, &dg);
+                if(capture_status == cudaSuccess && dg)
                 {
-                    cudaGraphExecUpdateResultInfo update_info{};
-                    capture_status = cudaGraphExecUpdate(
-                        m_seg_device_loop_exec, dg, &update_info);
-                    ready = capture_status == cudaSuccess
-                         && update_info.result == cudaGraphExecUpdateSuccess;
-                    if(!ready)
+                    if(m_seg_device_loop_exec)
                     {
-                        // A rejected update is expected when the captured topology changed (it is rebuilt below), but
-                        // cudaGraphExecUpdate also leaves its error as the thread's last error. Clear it, otherwise the
-                        // next runtime-checked call (e.g. a thrust/cub launch in the CCD BVH build) reports it and throws.
-                        cudaGetLastError();
-                        cudaGraphExecDestroy(m_seg_device_loop_exec);
-                        m_seg_device_loop_exec = nullptr;
+                        cudaGraphExecUpdateResultInfo update_info{};
+                        capture_status = cudaGraphExecUpdate(
+                            m_seg_device_loop_exec, dg, &update_info);
+                        ready = capture_status == cudaSuccess
+                             && update_info.result == cudaGraphExecUpdateSuccess;
+                        if(!ready)
+                        {
+                            cudaGetLastError();
+                            cudaGraphExecDestroy(m_seg_device_loop_exec);
+                            m_seg_device_loop_exec     = nullptr;
+                            m_has_seg_device_loop_sig = false;
+                        }
+                    }
+                    if(!m_seg_device_loop_exec)
+                    {
+                        capture_status = cudaGraphInstantiateWithFlags(
+                            &m_seg_device_loop_exec,
+                            dg,
+                            cudaGraphInstantiateFlagDeviceLaunch);
+                        ready   = capture_status == cudaSuccess && m_seg_device_loop_exec;
+                        rebuilt = ready;
                     }
                 }
-                if(!m_seg_device_loop_exec)
-                {
-                    capture_status = cudaGraphInstantiateWithFlags(
-                        &m_seg_device_loop_exec,
-                        dg,
-                        cudaGraphInstantiateFlagDeviceLaunch);
-                    ready   = capture_status == cudaSuccess && m_seg_device_loop_exec;
-                    rebuilt = ready;
-                }
             }
-        }
-        else
-        {
-            cudaGetLastError();
+            else
+            {
+                cudaGetLastError();
+            }
         }
 
         if(ready)
         {
-            CUDA_SAFE_CALL(cudaGraphUpload(m_seg_device_loop_exec,
-                                           cudaStreamPerThread));
-            CUDA_SAFE_CALL(cudaGraphDestroy(dg));
-            dg = nullptr;
+            if(!sig_hit)
+            {
+                CUDA_SAFE_CALL(cudaGraphUpload(m_seg_device_loop_exec,
+                                               cudaStreamPerThread));
+                CUDA_SAFE_CALL(cudaGraphDestroy(dg));
+                dg = nullptr;
+                m_seg_device_loop_sig     = cur_sig;
+                m_has_seg_device_loop_sig = true;
+            }
             pcg_graph_state_init<<<1, 1>>>(d_graph_state, 1ULL);
             CUDA_SAFE_CALL(cudaGraphLaunch(m_seg_device_loop_exec,
                                            cudaStreamPerThread));

@@ -55,6 +55,8 @@ class PCGSolver : public IterativeSolver
     cudaGraphExec_t m_seg_device_loop_exec = nullptr;
     uint64_t   m_device_loop_sig     = 0ULL;
     bool       m_has_device_loop_sig = false;
+    uint64_t   m_seg_device_loop_sig     = 0ULL;
+    bool       m_has_seg_device_loop_sig = false;
     double*    d_scalar_dot_partials = nullptr; // [256] spmv/precond-fused scalar dot partials
     int        h_break    = 0;
     bool       d_scalars_alloced = false;

@@ -48,7 +48,11 @@ constexpr int MAS_SWEEP_THREADS = 96;
 __global__ void __launch_bounds__(MAS_SWEEP_THREADS, 6)
     _mas_inverse_sweep48(__GEIGEN__::MasMatrixSymf*       out,
                          const __GEIGEN__::MasMatrixSymT* in,
-                         int                              nmat)
+                         int                              nmat,
+                         const int*                       env_active = nullptr,
+                         int                              l0_mats    = 0,
+                         int                              l0_wpe     = 0,
+                         int                              seg_n      = 0)
 {
     constexpr int MAT_DIM = BANKSIZE * 3;  // 48
     constexpr int SLOTS   = 13;            // upper-triangle values per thread
@@ -57,6 +61,12 @@ __global__ void __launch_bounds__(MAS_SWEEP_THREADS, 6)
     const int mat_id = blockIdx.x;
     if(mat_id >= nmat)
         return;  // uniform over the block: no thread skips a barrier its block-mates reach
+    if(env_active && l0_wpe > 0 && mat_id < l0_mats)
+    {
+        const int e = mat_id / l0_wpe;
+        if(e >= 0 && e < seg_n && env_active[e] == 0)
+            return;
+    }
     const int t    = threadIdx.x;
     const int part = t % 4;
     const int p    = t / 4;            // column of the pair's slots 0..p

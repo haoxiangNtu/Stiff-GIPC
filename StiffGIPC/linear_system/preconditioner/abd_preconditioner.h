@@ -23,8 +23,8 @@ class ABDPreconditioner : public LocalPreconditioner
     bool seg_dot_capable() const override { return true; }
     bool scalar_dot_capable() const override { return true; }
     bool graph_capturable() const override { return true; }
-    void arm_seg_dot(double* partials, const int* d2g, int ng) override
-    { m_sd_partials = partials; m_sd_d2g = d2g; m_sd_ng = ng; m_sd_subtract_old = true; }
+    void arm_seg_dot(double* partials, const int* d2g, int ng, bool subtract_old = true) override
+    { m_sd_partials = partials; m_sd_d2g = d2g; m_sd_ng = ng; m_sd_subtract_old = subtract_old; }
     void arm_scalar_dot(double* partials, bool subtract_old) override
     { m_sd_partials = partials; m_sd_d2g = nullptr; m_sd_ng = -1; m_sd_subtract_old = subtract_old; }
     uint64_t graph_hash() const override;

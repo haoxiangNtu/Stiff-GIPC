@@ -1,5 +1,6 @@
 #include <linear_system/preconditioner/fem_mas_preconditioner.h>
 #include <linear_system/subsystem/fem_linear_subsystem.h>
+#include <linear_system/linear_system/global_linear_system.h>
 #include <gipc/utils/timer.h>
 #include <cstdlib>
 namespace gipc
@@ -14,6 +15,11 @@ MAS_Preconditioner::MAS_Preconditioner(FEMLinearSubsystem& subsystem,
     , cpNum(mCpNum)
 {
     preconditioner_id = 1;
+}
+
+bool MAS_Preconditioner::seg_dot_capable() const
+{
+    return scalar_dot_capable();
 }
 
 bool MAS_Preconditioner::scalar_dot_capable() const
@@ -39,6 +45,8 @@ void MAS_Preconditioner::assemble()
     gipc::Timer timer{"precomputing mas Preconditioner"};
     int         triplet_number  = 0;
     uint32_t*   indices = calculate_subsystem_bcoo_indices(triplet_number);
+    const GlobalLinearSystem* sys = system_ptr();
+    MAS_Prec.set_active_env_mask(sys ? sys->m_s4_active : nullptr, sys ? sys->m_s4_ng : 0);
     MAS_Prec.setPreconditioner_bcoo(system_bcoo_matrix(),
                                     system_bcoo_rows(),
                                     system_bcoo_cols(),
@@ -51,8 +59,14 @@ void MAS_Preconditioner::assemble()
 void MAS_Preconditioner::apply(muda::CDenseVectorView<Float> r,
                               muda::DenseVectorView<Float>  z)
 {
-    double* partials  = m_scalar_partials;
-    m_scalar_partials = nullptr;
-    MAS_Prec.preconditioning((double3*)r.data(), (double3*)z.data(), partials);
+    double*    partials     = m_scalar_partials;
+    const int* d2g          = m_sd_d2g ? (m_sd_d2g + get_offset()) : nullptr;
+    int        ng           = m_sd_ng;
+    bool       subtract_old = m_sd_subtract_old;
+    m_scalar_partials       = nullptr;
+    m_sd_d2g                = nullptr;
+    m_sd_ng                 = -1;
+    m_sd_subtract_old       = false;
+    MAS_Prec.preconditioning((double3*)r.data(), (double3*)z.data(), partials, d2g, ng, subtract_old);
 }
 }  // namespace gipc

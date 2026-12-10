@@ -4773,22 +4773,58 @@ __global__ void _mark_env_ground_skip(int* skip, const int* b2g, int env, int nb
 // [iron-law completion] per-env non-finite-direction scan: flags[g]=1 when any
 // vertex of env g has a NaN/Inf PCG direction component — the trigger to
 // quarantine a naturally-diverging env BEFORE the CCD chain trips on its NaNs.
-__global__ void _scan_dir_nonfinite(const double3* dir, const int* p2g, int* flags, int n)
+// Also supports zero-D2H device quarantine: marks quar[g]=1 directly and sets
+// any_flags[0]=1 (newly quarantined) and any_flags[1]=1 (any quarantined).
+__global__ void _scan_dir_nonfinite(const double3* dir,
+                                    const int*     p2g,
+                                    int*           flags,
+                                    int            n,
+                                    int*           quar      = nullptr,
+                                    int*           any_flags = nullptr)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if(i >= n) return;
     double3 d = dir[i];
     if(isfinite(d.x) && isfinite(d.y) && isfinite(d.z)) return;
     int g = p2g[i];
-    if(g >= 0) atomicOr(flags + g, 1);
+    if(g >= 0)
+    {
+        atomicOr(flags + g, 1);
+        if(quar)
+        {
+            if(atomicExch(quar + g, 1) == 0 && any_flags)
+                atomicOr(any_flags + 0, 1);
+            if(any_flags)
+                atomicOr(any_flags + 1, 1);
+        }
+    }
+}
+
+__global__ void _sync_quarantined_ground_skip(int*       skip,
+                                              const int* b2g,
+                                              const int* quar,
+                                              const int* any_flags,
+                                              int        nb)
+{
+    if(any_flags && any_flags[0] == 0)
+        return;
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if(b >= nb)
+        return;
+    int g = b2g[b];
+    if(g >= 0 && quar[g])
+        skip[b] = 1;
 }
 
 // [iron-law completion] zero the direction of every quarantined env: its
 // positions stay frozen (alpha==0 keeps temp verbatim) and a ZERO direction
 // gives neutral CCD candidates — the quarantined env becomes fully inert to
 // every downstream consumer (CCD alpha fail-fast, global convergence norm).
-__global__ void _zero_dir_quarantined(double3* dir, const int* p2g, const int* quar, int n)
+__global__ void _zero_dir_quarantined(double3* dir, const int* p2g, const int* quar, int n,
+                                      const int* any_flags = nullptr)
 {
+    if(any_flags && any_flags[1] == 0)
+        return;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if(i >= n) return;
     int g = p2g[i];
@@ -7192,6 +7228,8 @@ void GIPC::FREE_DEVICE_MEM()
     }
     if(m_d_env_quarantined) { CUDA_SAFE_CALL(cudaFree(m_d_env_quarantined)); m_d_env_quarantined = nullptr; }
     if(m_d_env_dirnan)      { CUDA_SAFE_CALL(cudaFree(m_d_env_dirnan));      m_d_env_dirnan = nullptr; }
+    if(m_d_env_frozen_iter) { CUDA_SAFE_CALL(cudaFree(m_d_env_frozen_iter)); m_d_env_frozen_iter = nullptr; }
+    if(m_d_env_status)      { CUDA_SAFE_CALL(cudaFree(m_d_env_status));      m_d_env_status = nullptr; }
     CUDA_SAFE_CALL(cudaFree(_environment_collisionPair));
     // [9d28824-port] _gpNum aliases (_cpNum + 5) — freed above with _cpNum.
     _gpNum = nullptr;
@@ -7285,7 +7323,8 @@ void GIPC::FREE_DEVICE_MEM()
     if(m_ls_superset_obj_idx) { CUDA_SAFE_CALL(cudaFree(m_ls_superset_obj_idx)); m_ls_superset_obj_idx = nullptr; }
     if(m_close_change_flag)   { CUDA_SAFE_CALL(cudaFree(m_close_change_flag));   m_close_change_flag = nullptr; }
     m_ls_superset_count = 0; m_ls_superset_cap = 0;
-    m_ls_superset_max_alpha = 0.0; m_ls_superset_valid = false; m_e0_cache_valid = false;
+    m_ls_superset_max_alpha = 0.0; m_ls_superset_valid = false;
+    m_e0_cache_valid = false; m_perenv_e0_cache_valid = false;
     m_bvh_updates_in_frame = 0; m_has_env_offset = false;
     if(m_ground_trial_invalid)
     {
@@ -8589,7 +8628,7 @@ void GIPC::buildCP()
     // env-local) → cross-env asymmetric. Idempotent; the merged path below re-runs harmlessly.
     set_ee_nodedup(getenv("STIFF_EE_NODEDUP") ? 1 : 0);
     set_ee_detgate(getenv("STIFF_EE_DETGATE") ? 1 : 0);
-    set_bvh_envpart(getenv("STIFF_BVH_ENVPART") ? 1 : 0);
+    set_bvh_envpart((getenv("STIFF_BVH_ENVPART") || getenv("STIFF_BVH_ENVDET")) ? 1 : 0);
     set_bvh_audit((getenv("STIFF_STACK_DIAG") || getenv("STIFF_AUDIT_BVH")) ? 1 : 0);  // [audit-gate] per-pop depth probe + leaf counters, diag only
     if(const char* t = getenv("STIFF_AUDIT_BVH_TAIL"))  // [audit A3 tail] per-thread record threshold (pushes)
         set_bvh_tail_thr((unsigned int)atoi(t));
@@ -8644,7 +8683,7 @@ void GIPC::buildCP()
     //   STIFF_SKIP_E=1 → only point-triangle (tests Morton/candidate; PT has no index dedup)
     set_ee_nodedup(getenv("STIFF_EE_NODEDUP") ? 1 : 0);
     set_ee_detgate(getenv("STIFF_EE_DETGATE") ? 1 : 0);
-    set_bvh_envpart(getenv("STIFF_BVH_ENVPART") ? 1 : 0);  // [env-part B]
+    set_bvh_envpart((getenv("STIFF_BVH_ENVPART") || getenv("STIFF_BVH_ENVDET")) ? 1 : 0);  // [env-part B]
     // [perenv-par] per-vertex cross-env skip at self-collision emission (see note above). null = off.
     set_self_p2g((getenv("STIFF_DECOUPLE_THRESH") && m_d_p2g) ? m_d_p2g : nullptr);
     set_ee_canon(getenv("STIFF_EE_CANON") ? 1 : 0);
@@ -9425,7 +9464,12 @@ __global__ void _per_env_alpha_compute(double* env_alpha, const double* scratch,
                                        const double* env_bbox2, double ntol_dt, double vtol_dt,
                                        const int* refined_invalid,
                                        const int* ccd_alpha_invalid,
-                                       int* cnt)
+                                       int* cnt,
+                                       const int* env_quarantined = nullptr,
+                                       int* d_env_status          = nullptr,
+                                       int* d_env_frozen_iter     = nullptr,
+                                       int  k_iter                = 0,
+                                       int  env_iter_cap          = 0)
 {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if(g >= ng) return;
@@ -9433,7 +9477,8 @@ __global__ void _per_env_alpha_compute(double* env_alpha, const double* scratch,
         atomicOr(&cnt[2], *ccd_alpha_invalid & kCcdInvalidEffectiveMask);
     double hmx = scratch[3 * ng + g];
     double nmx = scratch[4 * ng + g];
-    bool present = nmx > 0.0 || (env_bbox2 && env_bbox2[g] > 0.0);
+    const bool nmx_bad = isnan(nmx) || isinf(nmx);
+    bool present = nmx_bad || (nmx > 0.0) || (env_bbox2 && env_bbox2[g] > 0.0);
     if(!present) return;   // absent env → leave env_alpha[g] unchanged
     double hg = scratch[0 * ng + g], hs = scratch[1 * ng + g], hr = scratch[2 * ng + g];
     double ta = fmin(hg, hs);
@@ -9459,6 +9504,43 @@ __global__ void _per_env_alpha_compute(double* env_alpha, const double* scratch,
     if(env_bbox2 && env_bbox2[g] > 0.0)
         thr_g = (vtol_dt > 0.0) ? vtol_dt : (ntol_dt * sqrt(env_bbox2[g]));
     if(decouple && nmx < thr_g) a = 0.0;   // freeze by ALL vertices, not surface-only CFL
+    if(env_quarantined && env_quarantined[g])
+    {
+        a = 0.0;
+        if(d_env_status && d_env_status[g] != 3)
+        {
+            d_env_status[g] = 3;
+            if(d_env_frozen_iter && d_env_frozen_iter[g] < 0)
+                d_env_frozen_iter[g] = k_iter;
+        }
+    }
+    else if(a != 0.0)
+    {
+        if(nmx_bad)
+        {
+            a = 0.0;
+            if(d_env_status && d_env_status[g] < 2)
+            {
+                d_env_status[g] = 3;
+                if(d_env_frozen_iter) d_env_frozen_iter[g] = k_iter;
+            }
+        }
+        else if(env_iter_cap > 0 && k_iter + 1 >= env_iter_cap)
+        {
+            a = 0.0;
+            if(d_env_status && d_env_status[g] < 2)
+            {
+                d_env_status[g] = 2;
+                if(d_env_frozen_iter) d_env_frozen_iter[g] = k_iter;
+            }
+        }
+    }
+    if(a == 0.0 && d_env_frozen_iter && d_env_frozen_iter[g] < 0)
+    {
+        d_env_frozen_iter[g] = k_iter;
+        if(d_env_status && d_env_status[g] == 0)
+            d_env_status[g] = 1;
+    }
     env_alpha[g] = a;
     atomicAdd(&cnt[0], 1);                   // n_env (present)
     if(a == 0.0) atomicAdd(&cnt[1], 1);      // n_frozen
@@ -9512,10 +9594,16 @@ __global__ void _compute_perenv_ta(const double* scratch, double* ta, int ng)
 // absent and leaves env_alpha unchanged (stays 0) -> stays masked until the periodic all-active
 // recheck (top of loop) re-solves it for bounce-back detection. Deterministic (fixed cadence,
 // per-env decision) -> strict/batch-invariance safe.
-__global__ void _mask_fill(int* m, int v, int n)
+__global__ void _mask_fill(int* m, int v, int n, const int* status = nullptr, const int* quar = nullptr)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if(i < n) m[i] = v;
+    if(i >= n) return;
+    if(v != 0 && ((status && status[i] >= 2) || (quar && quar[i] != 0)))
+    {
+        m[i] = 0;
+        return;
+    }
+    m[i] = v;
 }
 __global__ void _mask_from_env_alpha(int* env_active, const double* env_alpha, int ng)
 {
@@ -11892,14 +11980,17 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
 
     // [multi-env P2] capture d_point_to_group + enable per-env BVH (once). buildCP uses these
     // lazily (it has no TetMesh). STIFF_PERENV_BVH gates; needs grouped envs (d_point_to_group).
-    if(getenv("STIFF_PERENV_BVH") && TetMesh.d_point_to_group
+    if((getenv("STIFF_PERENV_BVH") || getenv("STIFF_DECOUPLE_THRESH")
+        || getenv("STIFF_PERENV_ALPHA"))
+       && TetMesh.d_point_to_group
        && TetMesh.h_groups_present)   // [N=1 guard] all -1 p2g -> per-env index excludes
                                       // EVERY prim (active=0) -> ZERO self-collision
     {
-        m_perenv_bvh = true;
-        m_d_p2g      = TetMesh.d_point_to_group;
-        m_active_group_count = TetMesh.h_group_count;
-        m_d_b2g      = TetMesh.d_body_to_group;        // [iron-law] for env quarantine
+        if(getenv("STIFF_PERENV_BVH"))
+            m_perenv_bvh = true;
+        m_d_p2g                = TetMesh.d_point_to_group;
+        m_active_group_count   = TetMesh.h_group_count;
+        m_d_b2g                = TetMesh.d_body_to_group;        // [iron-law] for env quarantine
         m_collision_body_count = TetMesh.collision_body_num;
     }
     // [multi-env cross-env diagnostic] capture p2g + report env0-vs-env1 vertex divergence at the
@@ -14073,11 +14164,23 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         const char* e = std::getenv("STIFF_VALIDATE_E0_REUSE");
         return e && e[0] && e[0] != '0';
     }();
-    if(device_ls)
+    static const bool s_force_ccd_sanity = [] {
+        const char* v = std::getenv("GIPC_FORCE_CCD_SANITY");
+        return v && v[0] && v[0] != '0';
+    }();
+    static const bool s_no_ls_superset = [] {
+        const char* v = std::getenv("STIFF_NO_LS_SUPERSET");
+        return v && v[0] && v[0] != '0';
+    }();
+    static const bool s_validate_superset = [] {
+        const char* v = std::getenv("STIFF_VALIDATE_SUPERSET");
+        return v && v[0] && v[0] != '0';
+    }();
+    if(device_ls && !perenv_try)
     {
         const bool slot_dbg = getenv("LIQ_DEBUG")
             || (getenv("STIFF_LS_SLOTS_FRAME") && g_dec_frame == atoi(getenv("STIFF_LS_SLOTS_FRAME")));
-        const bool reuse_e0 = m_e0_cache_valid && !s_no_e0_reuse && !perenv_try && !slot_dbg && (m_liquid == nullptr);
+        const bool reuse_e0 = m_e0_cache_valid && !s_no_e0_reuse && !slot_dbg && (m_liquid == nullptr);
         if(reuse_e0 && s_validate_e0_reuse)
         {
             computeEnergy_DeviceOut(TetMesh, m_compatibility_energy);
@@ -14104,10 +14207,15 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         }
         m_e0_cache_valid = false;
     }
+    else if(!device_ls)
+    {
+        m_e0_cache_valid        = false;
+        m_perenv_e0_cache_valid = false;
+        lastEnergyVal           = computeEnergy(TetMesh);
+    }
     else
     {
         m_e0_cache_valid = false;
-        lastEnergyVal    = computeEnergy(TetMesh);
     }
 
     // [multi-env S3] validate per-env energy decomposition (Sum_g E_g(FEM) ==
@@ -14165,8 +14273,14 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
             CUDA_SAFE_CALL(cudaMalloc((void**)&d_decision_counts, 2 * sizeof(int)));
         }
         _LsTimer _t0(&g_ls_e_ms);
-        computeEnergy_perenv_dev(TetMesh, d_Eg0);   // per-env energy at START (temp) config
+        const bool reuse_perenv_e0 = m_perenv_e0_cache_valid && !s_no_e0_reuse && (m_liquid == nullptr);
+        if(!reuse_perenv_e0)
+            computeEnergy_perenv_dev(TetMesh, d_Eg0);   // per-env energy at START (temp) config
+        m_perenv_e0_cache_valid = false;
         _t0.stop();
+        const bool use_perenv_superset = !s_no_ls_superset && !s_force_ccd_sanity
+                                      && m_ls_superset_valid && !m_perenv_bvh
+                                      && TetMesh.n_fem_pins == 0 && !m_liquid;
         bool accepted = false;
         for(int bt = 0; bt <= maxBT; ++bt)
         {
@@ -14184,7 +14298,8 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
             m_perenv_apply = false;
             _ts.stop();
             _LsTimer _tb(&g_ls_bvh_ms);
-            buildBVH();
+            if(!use_perenv_superset)
+                buildBVH();
             int ground_trial_status = groundTrialStatus(TetMesh.d_point_to_group, NG);
             if(ground_trial_status != 0)
             {
@@ -14196,7 +14311,7 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
                 }
                 break;
             }
-            bool _isect = isIntersected(TetMesh);
+            bool _isect = (!use_perenv_superset) ? isIntersected(TetMesh) : false;
             _tb.stop();
             if(_isect)   // CCD-safe alpha should prevent this; safety net
             {
@@ -14204,7 +14319,10 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
                 continue;
             }
             _LsTimer _tc(&g_ls_cp_ms);
-            buildCP();
+            if(use_perenv_superset)
+                filterCPFromSuperset();
+            else
+                buildCP();
             _tc.stop();
             // [backport] buildCP() already D2H-syncs h_cpNum/h_gpNum and the energy
             // kernels consume unsorted pairs directly, so the perf branch's
@@ -14225,6 +14343,11 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
                 energy_tolerance_accept_count +=
                     static_cast<uint64_t>(decision_counts[1]);
                 accepted = true;
+                if(m_liquid == nullptr)
+                {
+                    std::swap(d_Eg0, d_Eg1);
+                    m_perenv_e0_cache_valid = true;
+                }
                 if(getenv("STIFF_PENV_STATS")) printf("[S3-accept] per-env descent ok (bt=%d)\n", bt);
                 break;
             }
@@ -14233,22 +14356,17 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         }
         if(accepted) return false;   // accepted; collision state already rebuilt
         if(getenv("STIFF_PENV_STATS")) printf("[S3-fallback] per-env descent not reached -> global\n");
+        if(device_ls)
+        {
+            step_forward(TetMesh, 0.0, false);
+            buildBVH();
+            buildCP();
+            computeEnergy_DeviceOut(TetMesh, m_line_search_energy + 0);
+        }
         // fall through to standard uniform-alpha line search (re-steps from temp); the Armijo
         // reference lastEnergyVal is the eager entry computeEnergy (bit-exact original semantics).
     }
 
-    static const bool s_force_ccd_sanity = [] {
-        const char* v = std::getenv("GIPC_FORCE_CCD_SANITY");
-        return v && v[0] && v[0] != '0';
-    }();
-    static const bool s_no_ls_superset = [] {
-        const char* v = std::getenv("STIFF_NO_LS_SUPERSET");
-        return v && v[0] && v[0] != '0';
-    }();
-    static const bool s_validate_superset = [] {
-        const char* v = std::getenv("STIFF_VALIDATE_SUPERSET");
-        return v && v[0] && v[0] != '0';
-    }();
     const bool use_ls_superset = !s_no_ls_superset && !s_force_ccd_sanity
                               && m_ls_superset_valid && !m_perenv_bvh
                               && TetMesh.n_fem_pins == 0 && !m_liquid
@@ -14598,7 +14716,8 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
     }
     else
     {
-        m_e0_cache_valid = false;
+        m_e0_cache_valid        = false;
+        m_perenv_e0_cache_valid = false;
     }
 
     return stopped;
@@ -14610,7 +14729,8 @@ void GIPC::postLineSearch(device_TetraData& TetMesh, double alpha)
     if(Kappa == 0.0)
     {
         initKappa(TetMesh);
-        m_e0_cache_valid = false;
+        m_e0_cache_valid        = false;
+        m_perenv_e0_cache_valid = false;
     }
     else
     {
@@ -14641,7 +14761,8 @@ void GIPC::postLineSearch(device_TetraData& TetMesh, double alpha)
                     m_kappa_group, m_d_close_grp, frozen_alpha, NG, kappaMax, d_maxK);
             }
             CUDA_SAFE_CALL(cudaMemcpy(&Kappa, d_maxK, sizeof(double), cudaMemcpyDeviceToHost));
-            m_e0_cache_valid = false;
+            m_e0_cache_valid        = false;
+            m_perenv_e0_cache_valid = false;
             tempFree_closeConstraint();
             tempMalloc_closeConstraint();
             CUDA_SAFE_CALL(cudaMemsetAsync(_close_cpNum, 0, sizeof(uint32_t)));
@@ -14660,7 +14781,8 @@ void GIPC::postLineSearch(device_TetraData& TetMesh, double alpha)
         {
             Kappa *= 2.0;
             upperBoundKappa(Kappa);
-            m_e0_cache_valid = false;
+            m_e0_cache_valid        = false;
+            m_perenv_e0_cache_valid = false;
         }
         tempFree_closeConstraint();
         tempMalloc_closeConstraint();
@@ -14779,8 +14901,9 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     g_aud_k0_exit = 0; g_aud_pin_pairs_max = 0; g_aud_pairs_max = 0; g_aud_liq_exp_max = 0; g_aud_liq_cpart_max = 0;
     g_aud_ls_step_ms = g_aud_ls_bvh_ms = g_aud_ls_cp_ms = g_aud_ls_e_ms = 0.0;
     g_pcg_build_ms = g_pcg_solve_ms = g_pcg_setup_ms = g_pcg_iter_ms = 0.0; g_pcg_solves = 0;
-    m_ls_superset_valid    = false;
-    m_e0_cache_valid       = false;
+    m_ls_superset_valid     = false;
+    m_e0_cache_valid        = false;
+    m_perenv_e0_cache_valid = false;
     const int active_group_count = TetMesh.h_group_count;
     m_active_group_count = active_group_count;
     // [env-det] capture p2g at entry so the canon env-local-id tiebreak (g_vloc) is built BEFORE the
@@ -14792,6 +14915,20 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     // [per-env productization] reset per-env telemetry for this solve
     m_env_frozen_iter.assign(kEnvAlphaSlots, -1);
     m_env_status.assign(kEnvAlphaSlots, 0);
+    const bool use_dev_telem = (active_group_count > 0 && TetMesh.h_groups_present
+                                && getenv("STIFF_PERENV_ALPHA")
+                                && (env_newton_iter_cap > 0
+                                    || (getenv("STIFF_PERENV_TELEM")
+                                        && getenv("STIFF_PERENV_TELEM")[0] != '0')));
+    if(use_dev_telem)
+    {
+        if(!m_d_env_frozen_iter)
+            CUDA_SAFE_CALL(cudaMalloc((void**)&m_d_env_frozen_iter, kEnvAlphaSlots * sizeof(int)));
+        if(!m_d_env_status)
+            CUDA_SAFE_CALL(cudaMalloc((void**)&m_d_env_status, kEnvAlphaSlots * sizeof(int)));
+        CUDA_SAFE_CALL(cudaMemsetAsync(m_d_env_frozen_iter, 0xFF, active_group_count * sizeof(int), 0));
+        CUDA_SAFE_CALL(cudaMemsetAsync(m_d_env_status, 0, active_group_count * sizeof(int), 0));
+    }
     // [semi-implicit per-env] beta_g for the decoupled/host path: each env
     // accumulates its OWN line-search progress (candidate alpha_g from S1)
     // and exits by freezing ITSELF — the per-env analogue of Alg.1 that the
@@ -14885,7 +15022,10 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         const bool liq_completion = liq_split_pending;
         liq_split_pending = false;
         if(liq_completion)
-            m_e0_cache_valid = false;
+        {
+            m_e0_cache_valid        = false;
+            m_perenv_e0_cache_valid = false;
+        }
         if(g_gipc_log_level >= 1 && k > 0 && k % 10 == 0)
             printf("  Newton iter %d ...\n", k);
         if(write_stats)
@@ -14898,17 +15038,20 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         {
             drive_ratio = std::min(1.0, double(k + 1) / s_drive_substep);
             update_joint_angle_targets_from_mesh(*m_drive_substep_mesh, drive_ratio);
-            m_e0_cache_valid = false;
+            m_e0_cache_valid        = false;
+            m_perenv_e0_cache_valid = false;
         }
 
         // [S4-dev] periodic all-active recheck (bounce-back detection): every RECHECK iters, unmask
-        // ALL envs so masked (frozen) envs get one REAL solve — if a κ doubling / friction update
+        // converged envs so masked (frozen) envs get one REAL solve — if a κ doubling / friction update
         // moved a frozen env off its optimum, its hmx exceeds thr and _per_env_alpha_compute
-        // un-freezes it (mask follows at end of this iter). Placed BEFORE the solve so the recheck
-        // iter solves the full system. Fixed cadence → deterministic.
+        // un-freezes it (mask follows at end of this iter). Timed-out (status>=2) and quarantined envs
+        // stay masked. Placed BEFORE the solve so the recheck iter solves the full system.
         if(s4_dev_mask && (k % 4 == 0))
             _mask_fill<<<(active_group_count + 255) / 256, 256>>>(
-                m_env_active, 1, active_group_count);
+                m_env_active, 1, active_group_count,
+                use_dev_telem ? m_d_env_status : nullptr,
+                m_d_env_quarantined);
 
         totalCollisionPairs += h_cpNum[0];
         maxCOllisionPairNum =
@@ -15210,29 +15353,53 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             {
                 const int NGq = m_active_group_count;
                 if(!m_d_env_dirnan)
+                {
                     CUDA_SAFE_CALL(cudaMalloc((void**)&m_d_env_dirnan,
+                                              (kEnvAlphaSlots + 2) * sizeof(int)));
+                    CUDA_SAFE_CALL(cudaMemset(m_d_env_dirnan, 0,
+                                              (kEnvAlphaSlots + 2) * sizeof(int)));
+                }
+                if(!m_d_env_quarantined)
+                {
+                    CUDA_SAFE_CALL(cudaMalloc((void**)&m_d_env_quarantined,
                                               kEnvAlphaSlots * sizeof(int)));
+                    CUDA_SAFE_CALL(cudaMemset(m_d_env_quarantined, 0,
+                                              kEnvAlphaSlots * sizeof(int)));
+                }
+                if(m_d_b2g && m_collision_body_count > 0 && !_ground_skip_body)
+                {
+                    CUDA_SAFE_CALL(cudaMalloc((void**)&_ground_skip_body,
+                                              m_collision_body_count * sizeof(int)));
+                    CUDA_SAFE_CALL(cudaMemset(_ground_skip_body, 0,
+                                              m_collision_body_count * sizeof(int)));
+                    _ground_body_count  = m_collision_body_count;
+                    m_ground_skip_owned = true;
+                }
                 CUDA_SAFE_CALL(cudaMemsetAsync(m_d_env_dirnan, 0, NGq * sizeof(int), 0));
+                CUDA_SAFE_CALL(cudaMemsetAsync(m_d_env_dirnan + kEnvAlphaSlots, 0, sizeof(int), 0));
                 {
                     int bs = 256, gs = ((int)vertexNum + bs - 1) / bs;
                     _scan_dir_nonfinite<<<gs, bs>>>(_moveDir, m_d_p2g,
-                                                    m_d_env_dirnan, (int)vertexNum);
+                                                    m_d_env_dirnan, (int)vertexNum,
+                                                    m_d_env_quarantined,
+                                                    m_d_env_dirnan + kEnvAlphaSlots);
                 }
-                std::vector<int> hnan(NGq);
-                CUDA_SAFE_CALL(cudaMemcpy(hnan.data(), m_d_env_dirnan,
-                                          NGq * sizeof(int), cudaMemcpyDeviceToHost));
-                for(int g = 0; g < NGq; ++g)
-                    if(hnan[g] && (m_env_quarantined.empty() || !m_env_quarantined[g]))
-                        quarantineEnv(g, -1, 0.0);
-                bool any_quar = false;
+                if(_ground_skip_body && m_d_b2g && _ground_body_count > 0)
+                {
+                    int bs = 128, gs = (_ground_body_count + bs - 1) / bs;
+                    _sync_quarantined_ground_skip<<<gs, bs>>>(
+                        _ground_skip_body, m_d_b2g, m_d_env_quarantined,
+                        m_d_env_dirnan + kEnvAlphaSlots, _ground_body_count);
+                }
+                bool any_quar_host = false;
                 if(!m_env_quarantined.empty())
                     for(int g = 0; g < NGq; ++g)
-                        any_quar |= (m_env_quarantined[g] != 0);
-                if(any_quar && m_d_env_quarantined)
+                        any_quar_host |= (m_env_quarantined[g] != 0);
                 {
                     int bs = 256, gs = ((int)vertexNum + bs - 1) / bs;
-                    _zero_dir_quarantined<<<gs, bs>>>(_moveDir, m_d_p2g,
-                                                      m_d_env_quarantined, (int)vertexNum);
+                    _zero_dir_quarantined<<<gs, bs>>>(
+                        _moveDir, m_d_p2g, m_d_env_quarantined, (int)vertexNum,
+                        any_quar_host ? nullptr : (m_d_env_dirnan + kEnvAlphaSlots));
                 }
             }
         }
@@ -15485,7 +15652,8 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         bool ccd_skipped  = false;
         bool cfl_computed = false;
         m_ls_superset_valid = false;
-        const bool build_ls_superset = !s1_on && !m_perenv_bvh
+        const bool use_merged_perenv_ta = (s1_on && !m_perenv_bvh && getenv("STIFF_DECOUPLE_THRESH"));
+        const bool build_ls_superset = (!s1_on || use_merged_perenv_ta) && !m_perenv_bvh
                                     && TetMesh.n_fem_pins == 0 && !m_liquid
                                     && !m_skip_all_collision;
         if(s_ccd_skip && !s1_on && !m_perenv_bvh && TetMesh.n_fem_pins == 0 && !m_liquid
@@ -15514,9 +15682,25 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             h_ccd_cpNum = 0;   // no swept candidates this iteration (only S1 / diagnostics read it)
         else
         {
+            static double* d_merged_perenv_ta = nullptr;
+            if(use_merged_perenv_ta)
+            {
+                if(!d_merged_perenv_ta)
+                    CUDA_SAFE_CALL(cudaMalloc((void**)&d_merged_perenv_ta, kEnvAlphaSlots * sizeof(double)));
+                _compute_perenv_ta<<<(active_group_count + 255) / 256, 256>>>(
+                    m_env_scratch, d_merged_perenv_ta, active_group_count);
+                set_self_p2g(TetMesh.d_point_to_group);
+                mlbvh_set_perenv_ccd_ta(d_merged_perenv_ta);
+            }
+            else
+            {
+                mlbvh_set_perenv_ccd_ta(nullptr);
+            }
             const double superset_gapl = build_ls_superset ? (sqrt(dHat) * (1.0 + 1e-7) + 1e-12) : 0.0;
             buildBVH_FULLCCD(1.0, m_ccd_alpha_slots + 2);
             buildFullCP(1.0, m_ccd_alpha_slots + 2, superset_gapl);
+            if(use_merged_perenv_ta)
+                mlbvh_set_perenv_ccd_ta(nullptr);
             if(h_ccd_cpNum > 0)
             {
                 if(!cfl_computed)
@@ -15730,7 +15914,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             const int NG = active_group_count, bs = 256;
             _fill_double<<<(NG + bs - 1) / bs, bs>>>(
                 m_env_scratch + 2*NG, 1.0, NG);  // refined-alpha region
-            cudaMemset(m_env_scratch + 3*NG, 0, 2 * NG * sizeof(double));  // cfl + Newton max regions
+            CUDA_SAFE_CALL(cudaMemsetAsync(m_env_scratch + 3*NG, 0, 2 * NG * sizeof(double), 0));  // cfl + Newton max regions
             if(h_ccd_cpNum > 0)  // refined-self over NEW _ccd_collisonPairs[0..h_ccd_cpNum)
                 _per_env_selfAlpha_min<<<(h_ccd_cpNum+bs-1)/bs, bs>>>(
                     _vertexes, _ccd_collisonPairs, _moveDir, TetMesh.d_point_to_group,
@@ -15754,19 +15938,17 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             const double _thrcv_ = getenv("STIFF_DECOUPLE_THRESH") ? ((newton_velocity_tol > 0.0) ? (newton_velocity_tol * IPC_dt) : sqrt(Newton_solver_threshold * Newton_solver_threshold * thr_bbox2 * IPC_dt * IPC_dt)) : 0.0;
             const bool _s1diag_ = getenv("STIFF_PENV_STATS") || getenv("STIFF_A0_DUMP")
                                || getenv("STIFF_S1_DEBUG") || getenv("STIFF_ALPHA_DBG")
-                               // [per-env productization] telemetry (freeze iters/
-                               // status), the per-env iter budget and the NaN
-                               // quarantine live in the host loop — route there
-                               // when any of them is requested.
-                               || env_newton_iter_cap > 0
-                               || (getenv("STIFF_PERENV_TELEM")
-                                   && getenv("STIFF_PERENV_TELEM")[0] != '0');
+                               || semi_implicit_enabled;
             if(!_s1diag_)
             {
                 static int* d_env_cnt = nullptr;
                 if(!d_env_cnt)
-                    CUDA_SAFE_CALL(cudaMalloc((void**)&d_env_cnt, 3 * sizeof(int)));
-                CUDA_SAFE_CALL(cudaMemsetAsync(d_env_cnt, 0, 3 * sizeof(int)));
+                    CUDA_SAFE_CALL(cudaMalloc((void**)&d_env_cnt, 4 * sizeof(int)));
+                CUDA_SAFE_CALL(cudaMemsetAsync(d_env_cnt, 0, 4 * sizeof(int)));
+                if(m_d_env_dirnan)
+                    CUDA_SAFE_CALL(cudaMemcpyAsync(
+                        d_env_cnt + 3, m_d_env_dirnan + kEnvAlphaSlots,
+                        sizeof(int), cudaMemcpyDeviceToDevice, 0));
                 _per_env_alpha_compute<<<(NG + bs - 1) / bs, bs>>>(
                     m_env_alpha, m_env_scratch, NG, _sq_, 1.0, (h_ccd_cpNum > 0) ? 1 : 0,
                     temp_alpha, alpha_CFL, getenv("STIFF_DECOUPLE_THRESH") ? 1 : 0,
@@ -15774,10 +15956,24 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                     d_env_bbox2, Newton_solver_threshold * IPC_dt, newton_velocity_tol * IPC_dt,
                     m_ccd_refined_invalid + 1,
                     m_ccd_alpha_invalid,
-                    d_env_cnt);
-                int _hc_[3];
+                    d_env_cnt,
+                    m_d_env_quarantined,
+                    use_dev_telem ? m_d_env_status : nullptr,
+                    use_dev_telem ? m_d_env_frozen_iter : nullptr,
+                    (int)k,
+                    env_newton_iter_cap);
+                int _hc_[4] = {0, 0, 0, 0};
                 CUDA_SAFE_CALL(cudaMemcpy(
-                    _hc_, d_env_cnt, 3 * sizeof(int), cudaMemcpyDeviceToHost));
+                    _hc_, d_env_cnt, 4 * sizeof(int), cudaMemcpyDeviceToHost));
+                if(_hc_[3] != 0 && m_d_env_dirnan)
+                {
+                    std::vector<int> hnan(NG);
+                    CUDA_SAFE_CALL(cudaMemcpy(hnan.data(), m_d_env_dirnan,
+                                              NG * sizeof(int), cudaMemcpyDeviceToHost));
+                    for(int g = 0; g < NG; ++g)
+                        if(hnan[g] && (m_env_quarantined.empty() || !m_env_quarantined[g]))
+                            quarantineEnv(g, -1, 0.0);
+                }
                 throwForInvalidCcdMask(_hc_[2], "per-env CCD reduction");
                 m_env_alpha_valid = true;
                 all_env_frozen    = (_hc_[0] > 0 && _hc_[1] == _hc_[0]);
@@ -16210,6 +16406,14 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     }
     // [multi-env S4] clear the linear-system mask so later/other solves are unmasked
     if(s4_mask_on) m_global_linear_system->set_env_mask(nullptr, nullptr, 0);
+    if(use_dev_telem && !semi_implicit_enabled && m_d_env_frozen_iter && m_d_env_status
+       && active_group_count > 0)
+    {
+        CUDA_SAFE_CALL(cudaMemcpy(m_env_frozen_iter.data(), m_d_env_frozen_iter,
+                                  active_group_count * sizeof(int), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(m_env_status.data(), m_d_env_status,
+                                  active_group_count * sizeof(int), cudaMemcpyDeviceToHost));
+    }
     // Diagnostic strict contract: exhausting the budget is not a verified
     // Newton convergence. The last update may have converged, but another
     // direction evaluation is needed to establish that. Never commit a frame
@@ -16468,8 +16672,9 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
         CUDA_SAFE_CALL(cudaEventCreate(&m_frame_start_ev));
     if(!m_frame_end_ev)
         CUDA_SAFE_CALL(cudaEventCreate(&m_frame_end_ev));
-    m_bvh_updates_in_frame = 0;
-    m_e0_cache_valid       = false;
+    m_bvh_updates_in_frame  = 0;
+    m_e0_cache_valid        = false;
+    m_perenv_e0_cache_valid = false;
     double alpha           = 1;
     CUDA_SAFE_CALL(cudaEventRecord(m_frame_start_ev));
 

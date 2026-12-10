@@ -78,16 +78,27 @@ class GlobalLinearSystem
     // [seg-fused dot] arm the NEXT apply_preconditioner to accumulate the per-env r·z (of the
     // FINAL z) into `partials`. Returns false (and arms nothing) unless the global AND all local
     // preconditioners are seg_dot_capable — caller falls back to the standalone dot.
-    bool arm_precond_seg_dot(double* partials, const int* d2g, int ng)
+    bool arm_precond_seg_dot(double* partials, const int* d2g, int ng, SizeT total_dofs)
     {
-        if(!m_global_preconditioner || !m_global_preconditioner->seg_dot_capable())
+        if(m_global_preconditioner)
+        {
+            if(!m_global_preconditioner->seg_dot_capable())
+                return false;
+            for(auto& p : m_local_preconditioners)
+                if(!p->seg_dot_capable())
+                    return false;
+            m_global_preconditioner->arm_seg_dot(partials, d2g, ng, false);
+            for(auto& p : m_local_preconditioners)
+                p->arm_seg_dot(partials, d2g, ng, true);
+            return true;
+        }
+        if(!local_preconditioners_cover_all(total_dofs))
             return false;
         for(auto& p : m_local_preconditioners)
             if(!p->seg_dot_capable())
                 return false;
-        m_global_preconditioner->arm_seg_dot(partials, d2g, ng);
         for(auto& p : m_local_preconditioners)
-            p->arm_seg_dot(partials, d2g, ng);
+            p->arm_seg_dot(partials, d2g, ng, false);
         return true;
     }
     bool local_preconditioners_cover_all(SizeT total_dofs) const;

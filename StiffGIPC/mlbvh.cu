@@ -1480,6 +1480,66 @@ __global__ void _calcLeafBvs(const double3*      _vertexes,
     _bvs[idx] = _bv;
 }
 
+// [env-part B] traversal pruning gate: skip other-env subtrees by env-id (no cross-env candidates).
+__device__ int g_bvh_envpart = 0;
+void set_bvh_envpart(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_bvh_envpart, &v, sizeof(int))); }
+
+// [perenv-par] per-vertex env id (= d_point_to_group); cross-env self-collision pairs skipped at
+// emission when set. -1 = ungrouped/static (never skipped). Null = gate off (byte-for-byte legacy).
+__device__ const int* g_self_p2g = nullptr;
+__device__ unsigned long long g_xskip = 0;   // [debug] count of cross-env pairs skipped
+void set_self_p2g(const int* p){
+    if(getenv("STIFF_XSKIP_DBG")) fprintf(stderr, "[self_p2g] set to %p\n", (const void*)p);
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_self_p2g, &p, sizeof(const int*)));
+}
+unsigned long long get_xskip(){ unsigned long long h=0; cudaMemcpyFromSymbol(&h, g_xskip, sizeof(h)); return h; }
+
+__device__ const int* g_vertex_env_id = nullptr;
+__device__ inline bool _same_env(int vA, int vB)
+{
+    if(g_vertex_env_id == nullptr) return true;
+    int ea = g_vertex_env_id[vA], eb = g_vertex_env_id[vB];
+    return ea < 0 || eb < 0 || ea == eb;
+}
+void mlbvh_set_vertex_env_id(const int* d_vertex_env_id)
+{
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_vertex_env_id, &d_vertex_env_id, sizeof(const int*)));
+}
+
+__device__ const double* g_perenv_ccd_ta = nullptr;
+void mlbvh_set_perenv_ccd_ta(const double* d_perenv_ta)
+{
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_perenv_ccd_ta, &d_perenv_ta, sizeof(const double*)));
+}
+
+__device__ __forceinline__ int _vertex_env(int v)
+{
+    const int* p2g = g_self_p2g ? g_self_p2g : g_vertex_env_id;
+    return p2g ? p2g[v] : -1;
+}
+
+__device__ __forceinline__ double _resolve_ccd_alpha(int v, double fallback_alpha)
+{
+    if(g_perenv_ccd_ta)
+    {
+        int e = _vertex_env(v);
+        if(e >= 0)
+            return g_perenv_ccd_ta[e];
+    }
+    return fallback_alpha;
+}
+
+// [perenv-par] skip a self-collision pair iff both representative verts are in DIFFERENT non-negative
+// envs. Gate-off (g_self_p2g==null) or any static (-1) endpoint => never skip.
+__device__ inline bool _cross_env_skip(int va, int vb)
+{
+    if(!g_self_p2g) return false;
+    int ga = g_self_p2g[va], gb = g_self_p2g[vb];
+    bool sk = (ga >= 0 && gb >= 0 && ga != gb);
+    if(sk) atomicAdd(&g_xskip, 1ULL);
+    return sk;
+}
+
 template <class element_type>
 __global__ void _calcLeafBvs_ccd(const double3*      _vertexes,
                                  const double3*      _moveDir,
@@ -1511,22 +1571,23 @@ __global__ void _calcLeafBvs_ccd(const double3*      _vertexes,
         }
     }
 
-    double3      _v   = _vertexes[_e.x];
-    double3      _mvD = _moveDir[_e.x];
+    double       e_alpha = _resolve_ccd_alpha((int)_e.x, alpha);
+    double3      _v      = _vertexes[_e.x];
+    double3      _mvD    = _moveDir[_e.x];
     _bv.combines(_v.x, _v.y, _v.z);
-    _bv.combines(_v.x - _mvD.x * alpha, _v.y - _mvD.y * alpha, _v.z - _mvD.z * alpha);
+    _bv.combines(_v.x - _mvD.x * e_alpha, _v.y - _mvD.y * e_alpha, _v.z - _mvD.z * e_alpha);
 
 
     _v   = _vertexes[_e.y];
     _mvD = _moveDir[_e.y];
     _bv.combines(_v.x, _v.y, _v.z);
-    _bv.combines(_v.x - _mvD.x * alpha, _v.y - _mvD.y * alpha, _v.z - _mvD.z * alpha);
+    _bv.combines(_v.x - _mvD.x * e_alpha, _v.y - _mvD.y * e_alpha, _v.z - _mvD.z * e_alpha);
     if(type == 0)
     {
         _v   = _vertexes[*((uint32_t*)(&_e) + 2)];
         _mvD = _moveDir[*((uint32_t*)(&_e) + 2)];
         _bv.combines(_v.x, _v.y, _v.z);
-        _bv.combines(_v.x - _mvD.x * alpha, _v.y - _mvD.y * alpha, _v.z - _mvD.z * alpha);
+        _bv.combines(_v.x - _mvD.x * e_alpha, _v.y - _mvD.y * e_alpha, _v.z - _mvD.z * e_alpha);
     }
     _bvs[idx] = _bv;
 }
@@ -1890,22 +1951,23 @@ __global__ void _calcLeafBvs_ccd_refit(const double3*      _vertexes,
             return;
         }
     }
+    const double e_alpha = _resolve_ccd_alpha((int)_e.x, alpha);
     double3 _v   = _vertexes[_e.x];
     double3 _mvD = _moveDir[_e.x];
     _bv.combines(_v.x, _v.y, _v.z);
-    _bv.combines(_v.x - _mvD.x * alpha, _v.y - _mvD.y * alpha, _v.z - _mvD.z * alpha);
+    _bv.combines(_v.x - _mvD.x * e_alpha, _v.y - _mvD.y * e_alpha, _v.z - _mvD.z * e_alpha);
 
     _v   = _vertexes[_e.y];
     _mvD = _moveDir[_e.y];
     _bv.combines(_v.x, _v.y, _v.z);
-    _bv.combines(_v.x - _mvD.x * alpha, _v.y - _mvD.y * alpha, _v.z - _mvD.z * alpha);
+    _bv.combines(_v.x - _mvD.x * e_alpha, _v.y - _mvD.y * e_alpha, _v.z - _mvD.z * e_alpha);
     if(type == 0)
     {
         const uint32_t ez = *((const uint32_t*)(&_e) + 2);
         _v                = _vertexes[ez];
         _mvD              = _moveDir[ez];
         _bv.combines(_v.x, _v.y, _v.z);
-        _bv.combines(_v.x - _mvD.x * alpha, _v.y - _mvD.y * alpha, _v.z - _mvD.z * alpha);
+        _bv.combines(_v.x - _mvD.x * e_alpha, _v.y - _mvD.y * e_alpha, _v.z - _mvD.z * e_alpha);
     }
     _bvs[l] = _bv;
 }
@@ -1945,49 +2007,6 @@ __global__ void _sortBvs(const uint32_t* _indices, AABB* _bvs, AABB* _temp_bvs, 
     if(idx >= number)
         return;
     _bvs[idx] = _temp_bvs[_indices[idx]];
-}
-
-// [env-part B] traversal pruning gate: skip other-env subtrees by env-id (no cross-env candidates).
-__device__ int g_bvh_envpart = 0;
-void set_bvh_envpart(int v){ CUDA_SAFE_CALL(gipc_to_symbol_cached(g_bvh_envpart, &v, sizeof(int))); }
-
-// [perenv-par] per-vertex env id (= d_point_to_group); cross-env self-collision pairs skipped at
-// emission when set. -1 = ungrouped/static (never skipped). Null = gate off (byte-for-byte legacy).
-__device__ const int* g_self_p2g = nullptr;
-__device__ unsigned long long g_xskip = 0;   // [debug] count of cross-env pairs skipped
-void set_self_p2g(const int* p){
-    if(getenv("STIFF_XSKIP_DBG")) fprintf(stderr, "[self_p2g] set to %p\n", (const void*)p);
-    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_self_p2g, &p, sizeof(const int*)));
-}
-unsigned long long get_xskip(){ unsigned long long h=0; cudaMemcpyFromSymbol(&h, g_xskip, sizeof(h)); return h; }
-
-// [multi-env subscene, v0.6.7 API] user-facing per-vertex env filter
-// (SimEngine::set_vertex_env_ids). SEPARATE symbol from g_self_p2g on purpose:
-// buildCP RESETS g_self_p2g every call (DECOUPLE_THRESH-gated internal filter),
-// which would wipe an API-set array (caught by test_env_isolation: isolate mode
-// stacked instead of passing through). The two filters compose (skip if either
-// says skip). Semantics: pair skipped iff both env ids >= 0 and different.
-__device__ const int* g_vertex_env_id = nullptr;
-__device__ inline bool _same_env(int vA, int vB)
-{
-    if(g_vertex_env_id == nullptr) return true;
-    int ea = g_vertex_env_id[vA], eb = g_vertex_env_id[vB];
-    return ea < 0 || eb < 0 || ea == eb;
-}
-void mlbvh_set_vertex_env_id(const int* d_vertex_env_id)
-{
-    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_vertex_env_id, &d_vertex_env_id, sizeof(const int*)));
-}
-
-// [perenv-par] skip a self-collision pair iff both representative verts are in DIFFERENT non-negative
-// envs. Gate-off (g_self_p2g==null) or any static (-1) endpoint => never skip.
-__device__ inline bool _cross_env_skip(int va, int vb)
-{
-    if(!g_self_p2g) return false;
-    int ga = g_self_p2g[va], gb = g_self_p2g[vb];
-    bool sk = (ga >= 0 && gb >= 0 && ga != gb);
-    if(sk) atomicAdd(&g_xskip, 1ULL);
-    return sk;
 }
 
 // [env-part B] node_env[leaf] = prim env (via the leaf's element_idx). Internal init to -2 (unset);
@@ -2052,7 +2071,8 @@ __global__ void _selfQuery_vf(const int*      _bodyID,
                               int             number,
                               const int*      _collision_skip_matrix,
                               int             _collision_body_count,
-                              const int*      _body_id_to_is_fem)
+                              const int*      _body_id_to_is_fem,
+                              const int*      node_env = nullptr)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= number)
@@ -2064,6 +2084,7 @@ __global__ void _selfQuery_vf(const int*      _bodyID,
 
     AABB _bv;
     idx       = _surfVerts[idx];
+    const int qenv = (g_bvh_envpart && node_env) ? _vertex_env(idx) : -1;
 
     // BVH-skip: query vertex's body has no possible collisions → exit early.
     // (audit/perf-bvh-skip-isolated: diag[B][B]==1 marks isolated body)
@@ -2089,7 +2110,7 @@ __global__ void _selfQuery_vf(const int*      _bodyID,
         const uint32_t L_idx   = _nodes[node_id].left_idx;
         const uint32_t R_idx   = _nodes[node_id].right_idx;
 
-        if(overlap(_bv, _bvs[L_idx], gapl))
+        if((qenv < 0 || node_env[L_idx] < 0 || node_env[L_idx] == qenv) && overlap(_bv, _bvs[L_idx], gapl))
         {
             const auto obj_idx = _nodes[L_idx].element_idx;
             if(obj_idx != 0xFFFFFFFF)
@@ -2127,7 +2148,7 @@ __global__ void _selfQuery_vf(const int*      _bodyID,
                 *stack_ptr++ = L_idx; if(g_bvh_audit) { atomicAdd(&g_bvh_cnt[0][0], 1ull); ++_tp; }
             }
         }
-        if(overlap(_bv, _bvs[R_idx], gapl))
+        if((qenv < 0 || node_env[R_idx] < 0 || node_env[R_idx] == qenv) && overlap(_bv, _bvs[R_idx], gapl))
         {
             const auto obj_idx = _nodes[R_idx].element_idx;
             if(obj_idx != 0xFFFFFFFF)
@@ -2186,7 +2207,8 @@ __global__ void _selfQuery_vf_ccd(const int*      _bodyID,
                                   int             _collision_body_count,
                                   const int*      _body_id_to_is_fem,
                                   const double*   alpha_dev = nullptr,
-                                  double          gapl_override = 0.0)
+                                  double          gapl_override = 0.0,
+                                  const int*      node_env = nullptr)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= number)
@@ -2199,6 +2221,8 @@ __global__ void _selfQuery_vf_ccd(const int*      _bodyID,
 
     AABB _bv;
     idx                    = _surfVerts[idx];
+    const int qenv         = (g_bvh_envpart && node_env) ? _vertex_env(idx) : -1;
+    const double q_alpha   = _resolve_ccd_alpha((int)idx, alpha);
 
     // BVH-skip (audit/perf-bvh-skip-isolated)
     if(_collision_skip_matrix && _collision_body_count > 0) {
@@ -2212,9 +2236,9 @@ __global__ void _selfQuery_vf_ccd(const int*      _bodyID,
     double3 mvD            = moveDir[idx];
     _bv.upper              = current_vertex;
     _bv.lower              = current_vertex;
-    _bv.combines(current_vertex.x - mvD.x * alpha,
-                 current_vertex.y - mvD.y * alpha,
-                 current_vertex.z - mvD.z * alpha);
+    _bv.combines(current_vertex.x - mvD.x * q_alpha,
+                 current_vertex.y - mvD.y * q_alpha,
+                 current_vertex.z - mvD.z * q_alpha);
     //double bboxDiagSize2 = __GEIGEN__::__squaredNorm(__GEIGEN__::__minus(_bvs[0].upper, _bvs[0].lower));
     //printf("%f\n", bboxDiagSize2);
     double gapl = (gapl_override > 0.0) ? gapl_override : sqrt(dHat);
@@ -2228,7 +2252,7 @@ __global__ void _selfQuery_vf_ccd(const int*      _bodyID,
         const uint32_t L_idx   = _nodes[node_id].left_idx;
         const uint32_t R_idx   = _nodes[node_id].right_idx;
 
-        if(overlap(_bv, _bvs[L_idx], gapl))
+        if((qenv < 0 || node_env[L_idx] < 0 || node_env[L_idx] == qenv) && overlap(_bv, _bvs[L_idx], gapl))
         {
             const auto obj_idx = _nodes[L_idx].element_idx;
             if(obj_idx != 0xFFFFFFFF)
@@ -2263,7 +2287,7 @@ __global__ void _selfQuery_vf_ccd(const int*      _bodyID,
                 *stack_ptr++ = L_idx; if(g_bvh_audit) { atomicAdd(&g_bvh_cnt[2][0], 1ull); ++_tp; }
             }
         }
-        if(overlap(_bv, _bvs[R_idx], gapl))
+        if((qenv < 0 || node_env[R_idx] < 0 || node_env[R_idx] == qenv) && overlap(_bv, _bvs[R_idx], gapl))
         {
             const auto obj_idx = _nodes[R_idx].element_idx;
             if(obj_idx != 0xFFFFFFFF)
@@ -2663,6 +2687,7 @@ struct VfWarpShared
     AABB     q_bv[32];
     uint32_t q_vid[32];
     int32_t  q_body[32];
+    int32_t  q_env[32];
     uint32_t q_pinned[32];
     uint32_t pool_cur[64];
     uint32_t pool_end[64];
@@ -2720,7 +2745,8 @@ _selfQuery_vf_warp(const int*      _bodyID,
                    int             number,
                    const int*      _collision_skip_matrix,
                    int             _collision_body_count,
-                   const int*      _body_id_to_is_fem)
+                   const int*      _body_id_to_is_fem,
+                   const int*      node_env)
 {
     __shared__ VfWarpShared smem[4];
     const int               warp_id = threadIdx.x >> 5;
@@ -2731,12 +2757,14 @@ _selfQuery_vf_warp(const int*      _bodyID,
     bool      valid = (q_idx < number);
     uint32_t  vid   = 0u;
     int32_t   qbody = -1;
+    int32_t   qenv  = -1;
     uint32_t  qpin  = 0u;
     AABB      qbv;
     if(valid)
     {
         vid   = _surfVerts[q_idx];
         qbody = _bodyID ? _bodyID[vid] : -1;
+        qenv  = (g_bvh_envpart && node_env) ? _vertex_env((int)vid) : -1;
         if(_collision_skip_matrix && _collision_body_count > 0 && qbody >= 0
            && qbody < _collision_body_count
            && _collision_skip_matrix[qbody * _collision_body_count + qbody] != 0)
@@ -2754,6 +2782,7 @@ _selfQuery_vf_warp(const int*      _bodyID,
     s.q_bv[lane]     = qbv;
     s.q_vid[lane]    = vid;
     s.q_body[lane]   = qbody;
+    s.q_env[lane]    = qenv;
     s.q_pinned[lane] = qpin;
     if(lane == 0)
     {
@@ -2768,6 +2797,7 @@ _selfQuery_vf_warp(const int*      _bodyID,
     uint32_t     qslot     = (uint32_t)lane;
     AABB         my_bv     = qbv;
     int32_t      my_body   = qbody;
+    int32_t      my_env    = qenv;
     uint32_t     my_pinned = qpin;
 
     auto eval_leaf = [&](uint32_t qs, uint32_t obj_idx) {
@@ -2810,6 +2840,7 @@ _selfQuery_vf_warp(const int*      _bodyID,
                 qslot         = s.pool_slot[src];
                 my_bv         = s.q_bv[qslot];
                 my_body       = s.q_body[qslot];
+                my_env        = s.q_env[qslot];
                 my_pinned     = s.q_pinned[qslot];
             }
             __syncwarp();
@@ -2827,6 +2858,7 @@ _selfQuery_vf_warp(const int*      _bodyID,
         {
             const NodeMeta m = _meta[cur];
             if((my_pinned && (m.flags & 1u))
+               || (my_env >= 0 && node_env && node_env[cur] >= 0 && node_env[cur] != my_env)
                || _cull_subtree_body(my_body, m.uniform_body, _body_id_to_is_fem,
                                      _collision_skip_matrix, _collision_body_count)
                || !overlap(my_bv, _bvs[cur], gapl))
@@ -2931,7 +2963,8 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
                        int             _collision_body_count,
                        const int*      _body_id_to_is_fem,
                        const double*   alpha_dev,
-                       double          gapl_override)
+                       double          gapl_override,
+                       const int*      node_env)
 {
     __shared__ VfWarpShared smem[4];
     const int               warp_id = threadIdx.x >> 5;
@@ -2944,12 +2977,14 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
     bool      valid = (q_idx < number);
     uint32_t  vid   = 0u;
     int32_t   qbody = -1;
+    int32_t   qenv  = -1;
     uint32_t  qpin  = 0u;
     AABB      qbv;
     if(valid)
     {
         vid   = _surfVerts[q_idx];
         qbody = _bodyID ? _bodyID[vid] : -1;
+        qenv  = (g_bvh_envpart && node_env) ? _vertex_env((int)vid) : -1;
         if(_collision_skip_matrix && _collision_body_count > 0 && qbody >= 0
            && qbody < _collision_body_count
            && _collision_skip_matrix[qbody * _collision_body_count + qbody] != 0)
@@ -2958,17 +2993,19 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
         }
         else
         {
-            const double3 p   = _vertexes[vid];
-            const double3 mvD = moveDir[vid];
-            qbv.upper         = p;
-            qbv.lower         = p;
-            qbv.combines(p.x - mvD.x * alpha, p.y - mvD.y * alpha, p.z - mvD.z * alpha);
+            const double  q_alpha = _resolve_ccd_alpha((int)vid, alpha);
+            const double3 p       = _vertexes[vid];
+            const double3 mvD     = moveDir[vid];
+            qbv.upper             = p;
+            qbv.lower             = p;
+            qbv.combines(p.x - mvD.x * q_alpha, p.y - mvD.y * q_alpha, p.z - mvD.z * q_alpha);
             qpin = (_btype && _btype[vid] >= 2 && _btype[vid] != 4) ? 1u : 0u;
         }
     }
     s.q_bv[lane]     = qbv;
     s.q_vid[lane]    = vid;
     s.q_body[lane]   = qbody;
+    s.q_env[lane]    = qenv;
     s.q_pinned[lane] = qpin;
     if(lane == 0)
     {
@@ -2983,6 +3020,7 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
     uint32_t     qslot     = (uint32_t)lane;
     AABB         my_bv     = qbv;
     int32_t      my_body   = qbody;
+    int32_t      my_env    = qenv;
     uint32_t     my_pinned = qpin;
 
     auto eval_leaf = [&](uint32_t qs, uint32_t obj_idx) {
@@ -3025,6 +3063,7 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
                 qslot         = s.pool_slot[src];
                 my_bv         = s.q_bv[qslot];
                 my_body       = s.q_body[qslot];
+                my_env        = s.q_env[qslot];
                 my_pinned     = s.q_pinned[qslot];
             }
             __syncwarp();
@@ -3042,6 +3081,7 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
         {
             const NodeMeta m = _meta[cur];
             if((my_pinned && (m.flags & 1u))
+               || (my_env >= 0 && node_env && node_env[cur] >= 0 && node_env[cur] != my_env)
                || _cull_subtree_body(my_body, m.uniform_body, _body_id_to_is_fem,
                                      _collision_skip_matrix, _collision_body_count)
                || !overlap(my_bv, _bvs[cur], gapl))
@@ -4044,6 +4084,7 @@ void selfQuery_vf(const int*      _bodyID,
                   const int*      _collision_skip_matrix,
                   int             _collision_body_count,
                   const int*      _body_id_to_is_fem,
+                  const int*      node_env,
                   cudaStream_t    stream = 0)
 {
     int numbers = number;
@@ -4069,7 +4110,8 @@ void selfQuery_vf(const int*      _bodyID,
                                                                numbers,
                                                                _collision_skip_matrix,
                                                                _collision_body_count,
-                                                               _body_id_to_is_fem);
+                                                               _body_id_to_is_fem,
+                                                               node_env);
         return;
     }
     const unsigned int threadNum = 256;
@@ -4090,7 +4132,8 @@ void selfQuery_vf(const int*      _bodyID,
                                            numbers,
                                            _collision_skip_matrix,
                                            _collision_body_count,
-                                           _body_id_to_is_fem);
+                                           _body_id_to_is_fem,
+                                           node_env);
 }
 
 void fullCCDselfQuery_vf(const int*      _bodyID,
@@ -4110,6 +4153,7 @@ void fullCCDselfQuery_vf(const int*      _bodyID,
                          const int*      _collision_skip_matrix,
                          int             _collision_body_count,
                          const int*      _body_id_to_is_fem,
+                         const int*      node_env,
                          cudaStream_t    stream = 0,
                          const double*   alpha_dev = nullptr,
                          double          gapl_override = 0.0)
@@ -4125,7 +4169,7 @@ void fullCCDselfQuery_vf(const int*      _bodyID,
             _bodyID, _btype, _vertexes, moveDir, alpha, _faces, _surfVerts, _bvs, _nodes, _meta,
             _ccd_collisonPairs, _cpNum, dHat, numbers,
             _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, alpha_dev,
-            gapl_override);
+            gapl_override, node_env);
         return;
     }
     const unsigned int threadNum = 256;
@@ -4133,7 +4177,7 @@ void fullCCDselfQuery_vf(const int*      _bodyID,
 
     _selfQuery_vf_ccd<<<blockNum, threadNum, 0, stream>>>(
         _bodyID, _btype, _vertexes, moveDir, alpha, _faces, _surfVerts, _bvs, _nodes, _ccd_collisonPairs, _cpNum, dHat, numbers,
-        _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, alpha_dev, gapl_override);
+        _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, alpha_dev, gapl_override, node_env);
 }
 
 void lbvh::FREE_DEVICE_MEM()
@@ -4515,6 +4559,7 @@ void lbvh_f::SelfCollitionDetect(double dHat, cudaStream_t stream)
                  _collision_skip_matrix,
                  _collision_body_count,
                  _body_id_to_is_fem,
+                 m_node_env,
                  stream);
 }
 
@@ -4553,7 +4598,7 @@ void lbvh_f::SelfCollitionFullDetect(double dHat, const double3* moveDir, const 
     fullCCDselfQuery_vf(
         _bodyId, _btype, _vertexes, moveDir, alpha, _faces, _surfVerts, _bvs, _nodes, _meta,
         _ccd_collisionPair, _cpNum, dHat, vert_number,
-        _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, stream, alpha_dev,
+        _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, m_node_env, stream, alpha_dev,
         gapl_override);
 }
 

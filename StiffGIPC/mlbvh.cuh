@@ -29,6 +29,7 @@ void set_self_p2g(const int* p);  // [perenv-par] per-vertex env id; cross-env s
 // [multi-env subscene, v0.6.7 API] alias of set_self_p2g — points the broad-phase
 // env filter at a device array of per-vertex env ids. nullptr disables.
 void mlbvh_set_vertex_env_id(const int* d_vertex_env_id);
+void mlbvh_set_perenv_ccd_ta(const double* d_perenv_ta);
 struct Node;
 void computeNodeEnv(int* node_env, const Node* _nodes, const int* prim_env, uint32_t* flags, int number, cudaStream_t stream = 0);
 void reset_max_stack();

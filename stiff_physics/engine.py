@@ -191,22 +191,20 @@ class BodyView:
 # per-feature debug overrides). An explicitly-set STIFF_* env var always wins
 # (setdefault). STIFF_MULTIENV_MODE overrides the Config field.
 _MULTIENV_ISOLATED_FLAGS = [
-    "STIFF_BVH_ENVDET",     # env-id collision isolation (no cross-env contact)
-    "STIFF_PERENV_BVH",     # per-env broad-phase BVH
+    "STIFF_BVH_ENVDET",       # env-major LBVH + env-id subtree & emission isolation
     "STIFF_DECOUPLE_THRESH",  # absolute dHat + per-group κ gating (+ N-invariant meanMass)
     "STIFF_PERGROUP_KAPPA",   # per-env barrier/friction/init κ
-    "STIFF_SEGMENTED_PCG",  # block-diagonal per-env PCG (own α/β/convergence)
-    "STIFF_PERENV_ALPHA",   # per-env line-search α
-    # K-stream concurrent per-env BVH build+query (perenv-parallel #2). QUALIFIED FOR STRICT
-    # 2026-07-04: run-to-run + cross-env + batch-size N=2/4/8 all 0.000 with PAR on (the
-    # canon/order-free stack absorbs the stream-interleaved pair emission). =0 opts out.
-    "STIFF_PERENV_PAR",
+    "STIFF_SEGMENTED_PCG",    # block-diagonal per-env PCG (own α/β/convergence)
+    "STIFF_PERENV_ALPHA",     # per-env line-search α
+    "STIFF_PERENV_MASK_DEV",  # zero-D2H device active-env masking for converged envs
 ]
 _MULTIENV_STRICT_EXTRA = [
-    "STIFF_EE_CANON",       # canonical edge-edge emission order
-    "STIFF_EE_DETGATE",     # deterministic EE dedup gate
-    "STIFF_CCD_CANON",      # canonical CCD emission order
-    "STIFF_SPMV_DET",       # deterministic (order-independent) SpMV
+    "STIFF_PERENV_BVH",       # per-env broad-phase BVH (strict cross-batch bit-identity)
+    "STIFF_PERENV_PAR",       # K-stream concurrent per-env BVH build+query
+    "STIFF_EE_CANON",         # canonical edge-edge emission order
+    "STIFF_EE_DETGATE",       # deterministic EE dedup gate
+    "STIFF_CCD_CANON",        # canonical CCD emission order
+    "STIFF_SPMV_DET",         # deterministic (order-independent) SpMV
 ]
 _MULTIENV_ISOLATED_ONLY = []   # (empty: PAR qualified for strict and moved into the base list)
 _MULTIENV_MODE_ALIASES = {
@@ -472,11 +470,9 @@ class Engine:
             # retracts these instead of silently inheriting them.
             _setdefault_tracked(_PEE_FLAGS_SET_BY_US, "STIFF_DECOUPLE_THRESH", "1")
             _setdefault_tracked(_PEE_FLAGS_SET_BY_US, "STIFF_PERENV_ALPHA", "1")
-            _setdefault_tracked(_PEE_FLAGS_SET_BY_US, "STIFF_PERENV_MASK", "1")
-            # telemetry (per-env iters/status, NaN quarantine) lives in the host
-            # S1 path — make it part of the productized switch. Set
-            # STIFF_PERENV_TELEM=0 explicitly to opt back into the zero-D2H
-            # device fast path (no telemetry).
+            _setdefault_tracked(_PEE_FLAGS_SET_BY_US, "STIFF_PERENV_MASK_DEV", "1")
+            # telemetry (per-env iters/status, NaN quarantine) now runs on the
+            # zero-D2H device fast path and copies status/iters once per frame.
             _setdefault_tracked(_PEE_FLAGS_SET_BY_US, "STIFF_PERENV_TELEM", "1")
         else:
             # per_env_exit=False: retract only flags WE set for a previous

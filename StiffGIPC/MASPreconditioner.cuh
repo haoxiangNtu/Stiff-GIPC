@@ -118,7 +118,19 @@ class MASPreconditioner
                              int              offset,
                              int              triplet_number);
 
-    void preconditioning(const double3* R, double3* Z, double* rz_partials = nullptr);
+    void preconditioning(const double3* R,
+                         double3*       Z,
+                         double*        rz_partials  = nullptr,
+                         const int*     d2g          = nullptr,
+                         int            ng           = -1,
+                         bool           subtract_old = false);
+    void set_active_env_mask(const int* d_env_active, int num_envs)
+    {
+        m_d_env_active    = d_env_active;
+        m_active_mask_ng  = num_envs;
+    }
+    const int* m_d_env_active   = nullptr;
+    int        m_active_mask_ng = 0;
     void BuildMultiLevelR(const double3* R, bool direct_mR = false);  // called in preconditioning
     void SchwarzLocalXSym();                  // called in preconditioning
     void SchwarzLocalXSym_block3();                  // called in preconditioning

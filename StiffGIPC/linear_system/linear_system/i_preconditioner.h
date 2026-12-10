@@ -20,7 +20,7 @@ class IPreconditioner
     friend class GlobalLinearSystem;
     friend class LocalPreconditioner;
     friend class GlobalPreconditioner;
-    GlobalLinearSystem* m_system;
+    GlobalLinearSystem* m_system = nullptr;
   public:
     IPreconditioner() = default;
 
@@ -32,7 +32,7 @@ class IPreconditioner
     // its z-write (one-shot arm; the ABD local uses the read-old-z correction so the sum equals
     // r·z of the FINAL z). seg_pcg fuses only when the global AND all locals are capable.
     virtual bool seg_dot_capable() const { return false; }
-    virtual void arm_seg_dot(double* /*partials*/, const int* /*d2g*/, int /*ng*/) {}
+    virtual void arm_seg_dot(double* /*partials*/, const int* /*d2g*/, int /*ng*/, bool /*subtract_old*/ = true) {}
     virtual bool scalar_dot_capable() const { return false; }
     virtual void arm_scalar_dot(double* /*partials*/, bool /*subtract_old*/) {}
     virtual uint64_t graph_hash() const { return 0ULL; }
@@ -50,6 +50,7 @@ class IPreconditioner
 
   protected:
     muda::LinearSystemContext& ctx() const;
+    GlobalLinearSystem*        system_ptr() const { return m_system; }
 
   private:
     void system(GlobalLinearSystem& system) { m_system = &system; }

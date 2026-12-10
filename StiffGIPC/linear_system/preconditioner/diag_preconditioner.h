@@ -21,7 +21,7 @@ class DiagPreconditioner : public GlobalPreconditioner
     bool scalar_dot_capable() const override { return true; }
     bool graph_capturable() const override { return true; }
     bool prefix_capable() const override { return true; }   // block-local z_i = D_i^-1 r_i
-    void arm_seg_dot(double* partials, const int* d2g, int ng) override
+    void arm_seg_dot(double* partials, const int* d2g, int ng, bool /*subtract_old*/ = false) override
     { m_sd_partials = partials; m_sd_d2g = d2g; m_sd_ng = ng; }
     void arm_scalar_dot(double* partials, bool /*subtract_old*/) override
     { m_sd_partials = partials; m_sd_d2g = nullptr; m_sd_ng = -1; }

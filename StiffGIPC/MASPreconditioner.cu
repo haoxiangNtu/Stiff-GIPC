@@ -998,11 +998,15 @@ __global__ void __collectFinalZ_new(double3*                  _Z,
                                     int*                      _real_map_partId,
                                     int                       levelnum,
                                     int                       number,
-                                    const double3*            _R = nullptr,
-                                    double*                   _rz_partials = nullptr)
+                                    const double3*            _R            = nullptr,
+                                    double*                   _rz_partials  = nullptr,
+                                    const int*                _d2g          = nullptr,
+                                    int                       _ng           = -1,
+                                    bool                      _subtract_old = false)
 {
     int    idx   = blockIdx.x * blockDim.x + threadIdx.x;
     double dot_i = 0.0;
+    int    g     = -1;
     if(idx < number)
     {
         Precision_T3 cz;
@@ -1023,22 +1027,51 @@ __global__ void __collectFinalZ_new(double3*                  _Z,
         double zx = (double)cz.x;
         double zy = (double)cz.y;
         double zz = (double)cz.z;
-        _Z[idx].x = zx;
-        _Z[idx].y = zy;
-        _Z[idx].z = zz;
         if(_rz_partials)
         {
             double3 rv = _R[idx];
-            dot_i      = rv.x * zx + rv.y * zy + rv.z * zz;
+            if(_subtract_old)
+            {
+                double3 zold = _Z[idx];
+                dot_i = rv.x * (zx - zold.x) + rv.y * (zy - zold.y) + rv.z * (zz - zold.z);
+            }
+            else
+            {
+                dot_i = rv.x * zx + rv.y * zy + rv.z * zz;
+            }
+            if(_ng > 0 && _d2g)
+                g = _d2g[idx];
         }
+        _Z[idx].x = zx;
+        _Z[idx].y = zy;
+        _Z[idx].z = zz;
     }
     if(_rz_partials)
     {
+        if(_ng < 0)
+        {
 #pragma unroll
-        for(int off = 16; off > 0; off >>= 1)
-            dot_i += __shfl_down_sync(0xffffffffu, dot_i, off);
-        if((threadIdx.x & 31) == 0 && dot_i != 0.0)
-            atomicAdd(&_rz_partials[blockIdx.x & 255], dot_i);
+            for(int off = 16; off > 0; off >>= 1)
+                dot_i += __shfl_down_sync(0xffffffffu, dot_i, off);
+            if((threadIdx.x & 31) == 0 && dot_i != 0.0)
+                atomicAdd(&_rz_partials[blockIdx.x & 255], dot_i);
+        }
+        else
+        {
+            int g0 = __shfl_sync(0xffffffffu, g, 0);
+            if(g0 >= 0 && g0 < _ng && __all_sync(0xffffffffu, g == g0))
+            {
+#pragma unroll
+                for(int off = 16; off > 0; off >>= 1)
+                    dot_i += __shfl_down_sync(0xffffffffu, dot_i, off);
+                if((threadIdx.x & 31) == 0 && dot_i != 0.0)
+                    atomicAdd(&_rz_partials[(size_t)g0 * 256 + (blockIdx.x & 255)], dot_i);
+            }
+            else if(g >= 0 && g < _ng && dot_i != 0.0)
+            {
+                atomicAdd(&_rz_partials[(size_t)g * 256 + (idx & 255)], dot_i);
+            }
+        }
     }
 }
 
@@ -2683,9 +2716,16 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
         __inverse6_P96x96<<<numBlocks2, blockSize2>>>(d_precondMatMas, d_inverseMatMas, number2);
     else
     {
-        const int nmat = totalNumberClusters / BANKSIZE;
+        const int nmat    = totalNumberClusters / BANKSIZE;
+        const int l0_mats = totalMapNodes / BANKSIZE;
+        const int seg_n   = (m_d_env_active && m_active_mask_ng > 1)
+                                ? _mas_envSegN(l0_mats, m_numEnvs)
+                                : 1;
+        const int l0_wpe  = (seg_n > 1) ? (l0_mats / seg_n) : 0;
         if(nmat > 0)
-            _mas_inverse_sweep48<<<nmat, MAS_SWEEP_THREADS>>>(d_precondMatMas, d_inverseMatMas, nmat);
+            _mas_inverse_sweep48<<<nmat, MAS_SWEEP_THREADS>>>(
+                d_precondMatMas, d_inverseMatMas, nmat,
+                (seg_n > 1) ? m_d_env_active : nullptr, l0_mats, l0_wpe, seg_n);
         // [nv-port 2] STIFF_MAS_INV_CHECK=1: for the first 5 assemblies also run the old kernel on the
         // same input and print max |sweep - GJ| and max |entry| over every stored float.
         static const bool s_check   = getenv("STIFF_MAS_INV_CHECK") != nullptr;
@@ -2906,7 +2946,12 @@ static void _mas_ksum(const char* name, const void* dptr, size_t nbytes)
     printf("[masksum] %-14s %016llx\n", name, (unsigned long long)acc);
 }
 
-void MASPreconditioner::preconditioning(const double3* R, double3* Z, double* rz_partials)
+void MASPreconditioner::preconditioning(const double3* R,
+                                        double3*       Z,
+                                        double*        rz_partials,
+                                        const int*     d2g,
+                                        int            ng,
+                                        bool           subtract_old)
 {
     if(totalNodes < 1)
         return;
@@ -2931,7 +2976,7 @@ void MASPreconditioner::preconditioning(const double3* R, double3* Z, double* rz
     const bool  dumpThisCall  = dumpDir && !dumped;
     const bool  validateFuse  = fuse && !fuseValidated
                                && getenv("STIFF_MAS_FUSE_VALIDATE");
-    static const bool s_mas_strict =
+    const bool s_mas_strict =
         getenv("STIFF_SPMV_DET") != nullptr
         || getenv("STIFF_DIAG_BINNED_GRAD") != nullptr
         || getenv("STIFF_NO_MAS_DIRECT") != nullptr;
@@ -2967,7 +3012,10 @@ void MASPreconditioner::preconditioning(const double3* R, double3* Z, double* rz
             levelnum,
             totalNodes,
             rz_partials ? R : nullptr,
-            rz_partials);
+            rz_partials,
+            d2g,
+            ng,
+            subtract_old);
         return;
     }
 
@@ -3234,6 +3282,8 @@ void MASPreconditioner::initPreconditioner_Matrix()
 
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_precondMatMas,
                               totalCluster / BANKSIZE * sizeof(__GEIGEN__::MasMatrixSymf)));
+    CUDA_SAFE_CALL(cudaMemset(d_precondMatMas, 0,
+                              (size_t)(totalCluster / BANKSIZE) * sizeof(__GEIGEN__::MasMatrixSymf)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_multiLevelR, totalCluster * sizeof(Eigen::Vector3f)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_multiLevelZ, totalCluster * sizeof(Precision_T3)));
     // [4.3] binned reproducible-FP accumulators (double, K bins per scalar) for MAS determinism
@@ -3279,6 +3329,8 @@ void MASPreconditioner::ensureOutputClusterCapacity(int need)
     CUDA_SAFE_CALL(cudaFree(d_precondMatMas));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_precondMatMas,
                               (size_t)(newCap / BANKSIZE) * sizeof(__GEIGEN__::MasMatrixSymf)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(d_precondMatMas, 0,
+                              (size_t)(newCap / BANKSIZE) * sizeof(__GEIGEN__::MasMatrixSymf), 0));
     CUDA_SAFE_CALL(cudaFree(d_multiLevelR));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_multiLevelR, (size_t)newCap * sizeof(Eigen::Vector3f)));
     CUDA_SAFE_CALL(cudaFree(d_multiLevelZ));
