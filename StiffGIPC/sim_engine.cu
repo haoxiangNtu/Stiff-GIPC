@@ -36,6 +36,13 @@
 #include "batched/batched_template_host.h"
 #include <memory>
 #include <Eigen/Geometry>
+#ifdef _WIN32
+#include <process.h>
+#define STIFFGIPC_GETPID() static_cast<long>(_getpid())
+#else
+#include <unistd.h>
+#define STIFFGIPC_GETPID() static_cast<long>(getpid())
+#endif
 
 // Defined at GLOBAL scope in GIPC.cu (GIPC class is not in namespace gipc).
 extern int g_gipc_log_level;
@@ -4450,7 +4457,7 @@ void SimEngine::load_mesh_from_data(const double*          vertices,
 
     // Write vertices and faces to a temporary file, then load via SimpleSceneImporter.
     // This reuses the existing loading pipeline including tetrahedralization for 3D.
-    std::string tmp_dir = "/tmp/stiffgipc_mesh_data/";
+    std::string tmp_dir = "/tmp/stiffgipc_mesh_data_" + std::to_string(STIFFGIPC_GETPID()) + "/";
     std::filesystem::create_directories(tmp_dir);
     std::string tmp_path;
 
@@ -4560,7 +4567,7 @@ std::string SimEngine::Impl::write_temp_mesh(
     int verts_per_face, int dimensions,
     const std::string& suffix)
 {
-    std::string tmp_dir = "/tmp/stiffgipc_mesh_data/";
+    std::string tmp_dir = "/tmp/stiffgipc_mesh_data_" + std::to_string(STIFFGIPC_GETPID()) + "/";
     std::filesystem::create_directories(tmp_dir);
 
     if(dimensions == 2 || verts_per_face == 3)
@@ -5308,6 +5315,19 @@ void extract_scene_template_from_sim_engine(const SimEngine& eng,
         if(dtm.ground_skip_body)
             CUDA_SAFE_CALL(cudaMemcpy(out.ground_skip_body.data(), dtm.ground_skip_body,
                                       out.collision_body_num * sizeof(int), cudaMemcpyDeviceToHost));
+    }
+
+    if(out.num_verts > 0 && ipc.d_vert_mu)
+    {
+        out.vert_mu.resize(out.num_verts);
+        CUDA_SAFE_CALL(cudaMemcpy(out.vert_mu.data(), ipc.d_vert_mu,
+                                  out.num_verts * sizeof(double), cudaMemcpyDeviceToHost));
+    }
+    if(out.num_verts > 0 && ipc.d_vert_mu_gd)
+    {
+        out.vert_mu_gd.resize(out.num_verts);
+        CUDA_SAFE_CALL(cudaMemcpy(out.vert_mu_gd.data(), ipc.d_vert_mu_gd,
+                                  out.num_verts * sizeof(double), cudaMemcpyDeviceToHost));
     }
 
     // Volumetric FEM tets

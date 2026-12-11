@@ -8,9 +8,11 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 #include <cuda_runtime.h>
 #include <Eigen/Dense>
@@ -580,6 +582,9 @@ struct DeviceSceneTemplate
     const int*     body_id_to_is_fem;
     const int*     collision_skip_matrix;
     const int*     ground_skip_body;
+    const double*  vert_mu;          // [num_verts], nullptr if global friction_rate
+    const double*  vert_mu_gd;       // [num_verts], nullptr if global gd_friction_rate
+    const int*     input_to_metis;   // [num_verts], inverse of vertex_metis_to_input
 
     // Volumetric FEM tets
     int                           num_fem_tets;
@@ -590,6 +595,10 @@ struct DeviceSceneTemplate
     const double*                 fem_vol_rate;
     const int*                    tet_bsr_slots;  // [num_fem_tets * 16] -> FEM BSR block slot
     const int*                    tet_color_order;
+    const int*                    tet_vert_row_ptr;     // [fem_vert_num + 1]
+    const uint32_t*               tet_vert_ref;         // [(tid << 2) | corner_a]
+    const int*                    tet_bsr_gather_ptr;   // [fem_bsr_nnz + 1]
+    const uint32_t*               tet_bsr_gather_ref;   // [(tid << 5) | (ublk10 << 1) | trans]
 
     // Cloth triangles & hinges
     int                           num_tris;
@@ -600,9 +609,12 @@ struct DeviceSceneTemplate
     const int*                    tri_color_order;
 
     int                           num_hinges;
+    int                           use_dihedral_bending;
     const uint2*                  tri_edges;
     const uint2*                  tri_edge_adj;
     const Eigen::Matrix4d*        quad_bending_Q;
+    const double*                 hinge_rest_theta;
+    const double*                 hinge_ds_weight;
     const int*                    hinge_bsr_slots;  // [num_hinges * 16]
     const int*                    hinge_color_order;
 
@@ -645,6 +657,12 @@ struct DeviceSceneTemplate
     const int* abd_bsr_col_idx;    // [abd_bsr_nnz]
     const int* abd_bsr_diag_slot;  // [abd_body_num]
 
+    int        abd_is_forest;
+    const int* abd_tree_order;     // [abd_body_num] leaves -> roots (fixed bodies at end)
+    const int* abd_tree_parent;    // [abd_body_num] parent body id for abd_tree_order[idx], or -1
+    const int* abd_tree_slot_bp;   // [abd_body_num] BSR slot (b, parent), or -1
+    const int* abd_tree_slot_pb;   // [abd_body_num] BSR slot (parent, b), or -1
+
     int                            num_joints;
     const JointConstraintGPUData*  joints;
     const int4*                    joint_bsr_slots;  // (pp, pc, cp, cc)
@@ -666,6 +684,18 @@ struct DeviceSceneTemplate
     const double*                  pris_ctrl_sr;
     const int4*                    pris_d_bsr_slots;
     const int*                     pris_d_color_order;
+
+    // Physical SI implicit PD + rotor armature drive parameters [num_rev_drives + num_pris_drives]
+    int           use_physical_pd;
+    const double* drive_kp;
+    const double* drive_kd;
+    const double* drive_armature;
+
+    // ABD link reference frames for RL zero-copy pose/velocity views & FK reset [abd_body_num]
+    const double3* abd_ref_xbar;   // material-frame point of link origin: A0^{-1}*(t_ref0 - p0)
+    const double*  abd_ref_R0;     // [abd_body_num * 9] row-major load-time link rotation R_load
+    const double*  abd_A0_inv;     // [abd_body_num * 9] row-major A0^{-1}
+    const double3* abd_t_ref0;     // [abd_body_num] load-time link origin t_load in world frame
 
     // Surface mesh & shared LBVH topology
     int             num_surf_verts;
@@ -728,6 +758,8 @@ struct DeviceWorldState
 
     // Control targets: single-step [num_total_drives * B_stride] and window [window_cap * num_total_drives * B_stride]
     double* ctrl_current;
+    double* ctrl_qd_target;
+    double* ctrl_torque_bias;
     double* ctrl_window;
     int     ctrl_window_steps;
 
@@ -747,9 +779,19 @@ struct DeviceWorldState
     float*  mas_l0_inv;        // [num_l0_clusters * 136 * 9 * B_stride]
     float*  mas_l1_inv;        // [num_l1_clusters * 136 * 9 * B_stride]
     float*  mas_l2_inv;        // [num_l2_clusters * 136 * 9 * B_stride]
+    double* mas_l1_mat;        // [num_l1_clusters * 136 * 9 * B_stride]
+    double* mas_l2_mat;        // [num_l2_clusters * 136 * 9 * B_stride]
     float*  mas_l1_r;          // [max(1, num_l0_clusters) * 3 * B_stride]
     float*  mas_l1_z;          // [max(1, num_l0_clusters) * 3 * B_stride]
     double* abd_precond_inv;   // [abd_body_num * 144 * B_stride]
+
+    // Precomputed parallel FEM tet element scratch (nullptr if disabled)
+    double* tet_elem_grad;     // [num_fem_tets * 12 * B_stride]
+    double* tet_elem_hess;     // [num_fem_tets * 90 * B_stride]
+
+    // 16-chunk multi-SM energy & max-move reduction scratch
+    double* energy_part;       // [32 * B_stride] ([0..15]=esum, [16..31]=md2/max_move)
+    int*    energy_inf;        // [16 * B_stride]
 
     // Solver & PCG vectors [total_dofs * B_stride] + 16-chunk reduction scratch
     double* rhs_grad;
@@ -759,6 +801,22 @@ struct DeviceWorldState
     double* cg_p;
     double* cg_Ap;
     double* cg_red_part;       // [16 * B_stride]
+
+    // Optional FP32 mixed-precision PCG inner-loop buffers & CUDA Graph device count
+    float*  fem_bsr_val_f32;     // [fem_bsr_nnz * 9 * B_stride]
+    float*  abd_bsr_val_f32;     // [abd_bsr_nnz * 144 * B_stride]
+    float*  abd_precond_inv_f32; // [abd_body_num * 144 * B_stride]
+    float*  lr_u_f32;            // [lr_cap * 12 * B_stride]
+    float*  lr_dot_f32;        // [lr_cap * B_stride]
+    float*  lr_abd_w0_f32;     // [lr_cap * 12 * B_stride]
+    float*  lr_abd_w1_f32;     // [lr_cap * 12 * B_stride]
+    float*  cg_x_f32;          // [total_dofs * B_stride]
+    float*  cg_r_f32;
+    float*  cg_z_f32;
+    float*  cg_p_f32;
+    float*  cg_Ap_f32;
+    double* cg_rr_part;        // [16 * B_stride] r.r chunks for SPD safeguard
+    const int* d_n_pcg_envs;   // device-resident active PCG world count for CUDA Graph capture
 
     // Per-world FP32 conservative BVH AABB forests
     AABBf*    f_bvs;       // [(2*f_bvh_leaf_num - 1) * B_stride]
@@ -838,7 +896,76 @@ struct DeviceWorldState
 
     int*    active_envs;    // [B_stride] compact active world indices
     int*    ls_envs;        // [B_stride] compact still-backtracking worlds
+    int*    any_overflow;   // [1] device/mapped atomic overflow flag
 };
+
+struct ArticulationFKStep
+{
+    int     child_body;
+    int     parent_body;
+    int     drive_idx;      // index in [0, num_rev_drives + num_pris_drives), -1 for fixed joint
+    int     is_prismatic;   // 0 = revolute / fixed, 1 = prismatic
+    double3 anchor_w0;      // rest-pose world joint anchor
+    double3 axis_w0;        // rest-pose world unit joint axis
+    double  init_offset;    // URDF/MJCF initial_angle_offset (0 for prismatic/fixed)
+};
+
+__device__ __forceinline__ bool has_surf_friction(const DeviceSceneTemplate& T)
+{
+    return (T.friction_rate > 0.0) || (T.vert_mu != nullptr);
+}
+
+__device__ __forceinline__ bool has_gd_friction(const DeviceSceneTemplate& T)
+{
+    return (T.gd_friction_rate > 0.0) || (T.vert_mu_gd != nullptr);
+}
+
+__device__ __forceinline__ double get_pair_mu(const DeviceSceneTemplate& T, const int4& M)
+{
+    if(!T.vert_mu) return T.friction_rate;
+    const int va = (M.x >= 0) ? M.x : (-M.x - 1);
+    const int vb = (M.x >= 0) ? M.z : M.y;
+    const double ma = (va >= 0 && va < T.num_verts) ? T.vert_mu[va] : T.friction_rate;
+    const double mb = (vb >= 0 && vb < T.num_verts) ? T.vert_mu[vb] : T.friction_rate;
+    return (ma > 0.0 && mb > 0.0) ? sqrt(ma * mb) : 0.0;
+}
+
+__device__ __forceinline__ double get_vert_gd_mu(const DeviceSceneTemplate& T, uint32_t vid)
+{
+    if(!T.vert_mu_gd) return T.gd_friction_rate;
+    return (static_cast<int>(vid) < T.num_verts) ? T.vert_mu_gd[vid] : T.gd_friction_rate;
+}
+
+__device__ __forceinline__ void eval_rev_angle_and_rate(const RevoluteDrivingGPUData& drv,
+                                                        const Vector12&               q1,
+                                                        const Vector12&               q2,
+                                                        const Vector12&               qv1,
+                                                        const Vector12&               qv2,
+                                                        double&                       theta_rel,
+                                                        double&                       theta_dot)
+{
+    const Matrix3x3 A1  = extract_A(q1);
+    const Matrix3x3 A2  = extract_A(q2);
+    const Matrix3x3 dA1 = extract_A(qv1);
+    const Matrix3x3 dA2 = extract_A(qv2);
+
+    const Vector3 p   = A1 * drv.p_bar;
+    const Vector3 pN  = A1 * drv.pN_bar;
+    const Vector3 q   = A2 * drv.q_bar;
+    const Vector3 qN  = A2 * drv.qN_bar;
+    const Vector3 dp  = dA1 * drv.p_bar;
+    const Vector3 dpN = dA1 * drv.pN_bar;
+    const Vector3 dq  = dA2 * drv.q_bar;
+    const Vector3 dqN = dA2 * drv.qN_bar;
+
+    const double c   = 0.5 * (p.dot(q) + pN.dot(qN));
+    const double s   = 0.5 * (q.dot(pN) - qN.dot(p));
+    const double dc  = 0.5 * (dp.dot(q) + p.dot(dq) + dpN.dot(qN) + pN.dot(dqN));
+    const double ds  = 0.5 * (dq.dot(pN) + q.dot(dpN) - dqN.dot(p) - qN.dot(dp));
+    const double r2  = fmax(c * c + s * s, 1.0e-24);
+    theta_rel        = atan2(s, c);
+    theta_dot        = (c * ds - s * dc) / r2;
+}
 
 // ============================================================================
 // Device state load/store helpers (all 64-bit indexed, 32-world coalesced)
@@ -1103,76 +1230,80 @@ __global__ void k_step_init_snapshot_ctrl_tilde(DeviceSceneTemplate T,
                                                 const int*          init_envs,
                                                 int                 n_init)
 {
-    const int ai = blockIdx.x * 32 + threadIdx.x;
-    if(ai >= n_init) return;
-    const int e  = init_envs[ai];
-    const int ty = threadIdx.y;
-    const int Bs = W.B_stride;
+    const int  ai    = blockIdx.x * 32 + threadIdx.x;
+    const bool valid = (ai < n_init);
+    const int  e     = valid ? init_envs[ai] : 0;
+    const int  ty    = threadIdx.y;
+    const int  Bs    = W.B_stride;
 
     const double dt   = T.dt;
     const double dt2  = dt * dt;
     const double damp = (T.velocity_damping > 0.0) ? (1.0 - T.velocity_damping) : 1.0;
 
-    // 1. Snapshot FEM state + compute fem_x_tilde
-    for(int lv = ty; lv < T.fem_vert_num; lv += blockDim.y)
+    if(valid)
     {
-        const int     gv = T.fem_vert_offset + lv;
-        const double3 x  = ld_vec3(W.fem_x, lv, e, Bs);
-        const double3 xp = ld_vec3(W.fem_x_prev, lv, e, Bs);
-        double3       v  = ld_vec3(W.fem_v, lv, e, Bs);
-
-        st_vec3(W.fem_x_step_start, lv, e, Bs, x);
-        st_vec3(W.fem_x_prev_step_start, lv, e, Bs, xp);
-        st_vec3(W.fem_v_step_start, lv, e, Bs, v);
-
-        if(T.boundary_type[gv] != 0)
+        // 1. Snapshot FEM state + compute fem_x_tilde
+        for(int lv = ty; lv < T.fem_vert_num; lv += blockDim.y)
         {
-            st_vec3(W.fem_x_tilde, lv, e, Bs, xp);
+            const int     gv = T.fem_vert_offset + lv;
+            const double3 x  = ld_vec3(W.fem_x, lv, e, Bs);
+            const double3 xp = ld_vec3(W.fem_x_prev, lv, e, Bs);
+            double3       v  = ld_vec3(W.fem_v, lv, e, Bs);
+
+            st_vec3(W.fem_x_step_start, lv, e, Bs, x);
+            st_vec3(W.fem_x_prev_step_start, lv, e, Bs, xp);
+            st_vec3(W.fem_v_step_start, lv, e, Bs, v);
+
+            if(T.boundary_type[gv] != 0)
+            {
+                st_vec3(W.fem_x_tilde, lv, e, Bs, xp);
+            }
+            else
+            {
+                v.x *= damp;
+                v.y *= damp;
+                v.z *= damp;
+                st_vec3(W.fem_v, lv, e, Bs, v);
+                const bool    ag = (T.apply_gravity[gv] != 0);
+                const double3 xt = make_double3(xp.x + v.x * dt + (ag ? T.gravity.x * dt2 : 0.0),
+                                                xp.y + v.y * dt + (ag ? T.gravity.y * dt2 : 0.0),
+                                                xp.z + v.z * dt + (ag ? T.gravity.z * dt2 : 0.0));
+                st_vec3(W.fem_x_tilde, lv, e, Bs, xt);
+            }
         }
-        else
-        {
-            v.x *= damp;
-            v.y *= damp;
-            v.z *= damp;
-            st_vec3(W.fem_v, lv, e, Bs, v);
-            const bool    ag = (T.apply_gravity[gv] != 0);
-            const double3 xt = make_double3(xp.x + v.x * dt + (ag ? T.gravity.x * dt2 : 0.0),
-                                            xp.y + v.y * dt + (ag ? T.gravity.y * dt2 : 0.0),
-                                            xp.z + v.z * dt + (ag ? T.gravity.z * dt2 : 0.0));
-            st_vec3(W.fem_x_tilde, lv, e, Bs, xt);
-        }
-    }
 
-    // 2. Snapshot ABD state + compute abd_q_tilde
-    for(int b = ty; b < T.abd_body_num; b += blockDim.y)
-    {
-        const Vector12 q  = ld_q12(W.abd_q, b, e, Bs);
-        const Vector12 qp = ld_q12(W.abd_q_prev, b, e, Bs);
-        Vector12       qv = ld_q12(W.abd_q_v, b, e, Bs);
-
-        st_q12(W.abd_q_step_start, b, e, Bs, q);
-        st_q12(W.abd_q_prev_step_start, b, e, Bs, qp);
-        st_q12(W.abd_q_v_step_start, b, e, Bs, qv);
-
-        if(T.abd_is_fixed[b])
+        // 2. Snapshot ABD state + compute abd_q_tilde
+        for(int b = ty; b < T.abd_body_num; b += blockDim.y)
         {
-            st_q12(W.abd_q_tilde, b, e, Bs, qp);
-        }
-        else
-        {
-            qv *= damp;
-            st_q12(W.abd_q_v, b, e, Bs, qv);
-            Vector12 ga;
+            const Vector12 q  = ld_q12(W.abd_q, b, e, Bs);
+            const Vector12 qp = ld_q12(W.abd_q_prev, b, e, Bs);
+            Vector12       qv = ld_q12(W.abd_q_v, b, e, Bs);
+
+            st_q12(W.abd_q_step_start, b, e, Bs, q);
+            st_q12(W.abd_q_prev_step_start, b, e, Bs, qp);
+            st_q12(W.abd_q_v_step_start, b, e, Bs, qv);
+
+            if(T.abd_is_fixed[b])
+            {
+                st_q12(W.abd_q_tilde, b, e, Bs, qp);
+            }
+            else
+            {
+                qv *= damp;
+                st_q12(W.abd_q_v, b, e, Bs, qv);
+                Vector12 ga;
 #pragma unroll
-            for(int d = 0; d < 12; ++d)
-                ga(d) = T.abd_gravity_acc[b * 12 + d];
-            const Vector12 qt = qp + qv * dt + ga * dt2;
-            st_q12(W.abd_q_tilde, b, e, Bs, qt);
+                for(int d = 0; d < 12; ++d)
+                    ga(d) = T.abd_gravity_acc[b * 12 + d];
+                const Vector12 qt = qp + qv * dt + ga * dt2;
+                st_q12(W.abd_q_tilde, b, e, Bs, qt);
+            }
         }
     }
+    __syncthreads();
 
-    // 3. Snapshot drives + slew-update revolute/prismatic targets on ty == 0
-    if(ty == 0)
+    // 3. Snapshot drives + slew/PD-update revolute/prismatic targets on ty == 0
+    if(valid && ty == 0)
     {
         W.kappa_step_start[e] = W.kappa[e];
         const int k_step      = W.step_k[e];
@@ -1190,17 +1321,6 @@ __global__ void k_step_init_snapshot_ctrl_tilde(DeviceSceneTemplate T,
 
             const Vector12 q1 = ld_q12(W.abd_q_prev, pid, e, Bs);
             const Vector12 q2 = ld_q12(W.abd_q_prev, cid, e, Bs);
-            const Matrix3x3 A1 = extract_A(q1);
-            const Matrix3x3 A2 = extract_A(q2);
-
-            const Vector3 p  = A1 * drv.p_bar;
-            const Vector3 pN = A1 * drv.pN_bar;
-            const Vector3 q  = A2 * drv.q_bar;
-            const Vector3 qN = A2 * drv.qN_bar;
-
-            const double cos_prev   = 0.5 * (p.dot(q) + pN.dot(qN));
-            const double sin_prev   = 0.5 * (q.dot(pN) - qN.dot(p));
-            const double theta_prev = atan2(sin_prev, cos_prev);
 
             double cmd_angle = 0.0;
             if(W.ctrl_window && k_step < W.ctrl_window_steps)
@@ -1208,18 +1328,70 @@ __global__ void k_step_init_snapshot_ctrl_tilde(DeviceSceneTemplate T,
             else if(W.ctrl_current)
                 cmd_angle = W.ctrl_current[bidx(i, e, Bs)];
 
-            const double desired = cmd_angle - drv.initial_angle_offset;
-            double       diff    = desired - theta_prev;
             constexpr double TWO_PI = 2.0 * 3.14159265358979323846;
-            diff = diff - TWO_PI * round(diff / TWO_PI);
-            const double max_s = T.max_revolute_step_per_frame;
-            if(diff > max_s) diff = max_s;
-            if(diff < -max_s) diff = -max_s;
+            double           theta_prev = 0.0;
 
-            W.rev_target_angle[bidx(i, e, Bs)] = theta_prev + diff;
-            const double msum = T.abd_scalar_mass[pid] + T.abd_scalar_mass[cid];
-            W.rev_stiffness[bidx(i, e, Bs)] =
-                T.revolute_driving_strength_ratio * T.rev_ctrl_sr[i] * msum;
+            if(T.use_physical_pd && T.drive_kp && T.drive_kd && T.drive_armature)
+            {
+                const Vector12 qv1 = ld_q12(W.abd_q_v, pid, e, Bs);
+                const Vector12 qv2 = ld_q12(W.abd_q_v, cid, e, Bs);
+                double         theta_dot_prev = 0.0;
+                eval_rev_angle_and_rate(drv, q1, q2, qv1, qv2, theta_prev, theta_dot_prev);
+
+                const double kp   = T.drive_kp[i];
+                const double kd   = T.drive_kd[i];
+                const double arm  = T.drive_armature[i];
+                const double qd_t = W.ctrl_qd_target ? W.ctrl_qd_target[bidx(i, e, Bs)] : 0.0;
+                const double tau  = W.ctrl_torque_bias ? W.ctrl_torque_bias[bidx(i, e, Bs)] : 0.0;
+
+                const double desired = cmd_angle - drv.initial_angle_offset;
+                double       err_kp  = desired - theta_prev;
+                err_kp               = err_kp - TWO_PI * round(err_kp / TWO_PI);
+
+                const double w_kp  = kp * dt2;
+                const double w_kd  = kd * dt;
+                const double K_eff = w_kp + w_kd + arm;
+
+                if(K_eff > 1.0e-15)
+                {
+                    double eff_delta = (w_kp * err_kp + tau * dt2 + w_kd * (qd_t * dt)
+                                        + arm * (theta_dot_prev * dt))
+                                     / K_eff;
+                    if(eff_delta > 1.35)  eff_delta = 1.35;
+                    if(eff_delta < -1.35) eff_delta = -1.35;
+                    W.rev_target_angle[bidx(i, e, Bs)] = theta_prev + eff_delta;
+                    W.rev_stiffness[bidx(i, e, Bs)]    = K_eff;
+                }
+                else
+                {
+                    W.rev_target_angle[bidx(i, e, Bs)] = theta_prev;
+                    W.rev_stiffness[bidx(i, e, Bs)]    = 0.0;
+                }
+            }
+            else
+            {
+                const Matrix3x3 A1 = extract_A(q1);
+                const Matrix3x3 A2 = extract_A(q2);
+                const Vector3   p  = A1 * drv.p_bar;
+                const Vector3   pN = A1 * drv.pN_bar;
+                const Vector3   q  = A2 * drv.q_bar;
+                const Vector3   qN = A2 * drv.qN_bar;
+                const double    cos_prev = 0.5 * (p.dot(q) + pN.dot(qN));
+                const double    sin_prev = 0.5 * (q.dot(pN) - qN.dot(p));
+                theta_prev               = atan2(sin_prev, cos_prev);
+
+                const double desired = cmd_angle - drv.initial_angle_offset;
+                double       diff    = desired - theta_prev;
+                diff                 = diff - TWO_PI * round(diff / TWO_PI);
+                const double max_s   = T.max_revolute_step_per_frame;
+                if(diff > max_s) diff = max_s;
+                if(diff < -max_s) diff = -max_s;
+
+                W.rev_target_angle[bidx(i, e, Bs)] = theta_prev + diff;
+                const double msum = T.abd_scalar_mass[pid] + T.abd_scalar_mass[cid];
+                W.rev_stiffness[bidx(i, e, Bs)] =
+                    T.revolute_driving_strength_ratio * T.rev_ctrl_sr[i] * msum;
+            }
 
             int lim_act = W.rev_limit_active[bidx(i, e, Bs)];
             if(drv.limit_stiffness > 0.0)
@@ -1264,15 +1436,49 @@ __global__ void k_step_init_snapshot_ctrl_tilde(DeviceSceneTemplate T,
             else if(W.ctrl_current)
                 cmd_dist = W.ctrl_current[bidx(d_slot, e, Bs)];
 
-            double diff        = cmd_dist - d_prev;
-            const double max_s = T.max_prismatic_step_per_frame;
-            if(diff > max_s) diff = max_s;
-            if(diff < -max_s) diff = -max_s;
+            if(T.use_physical_pd && T.drive_kp && T.drive_kd && T.drive_armature)
+            {
+                const Vector12 qv1 = ld_q12(W.abd_q_v, pid, e, Bs);
+                const Vector12 qv2 = ld_q12(W.abd_q_v, cid, e, Bs);
+                const Vector3  dCp = ABDJacobi(drv.Cp_bar) * qv1;
+                const Vector3  dCq = ABDJacobi(drv.Cq_bar) * qv2;
+                const Vector3  dtq = extract_A(qv2) * drv.tq_bar;
+                const double   d_dot_prev = (dCq - dCp).dot(tq) + (Cq - Cp).dot(dtq);
 
-            W.pris_target_dist[bidx(i, e, Bs)] = d_prev + diff;
-            const double msum = T.abd_scalar_mass[pid] + T.abd_scalar_mass[cid];
-            W.pris_stiffness[bidx(i, e, Bs)] =
-                T.prismatic_driving_strength_ratio * T.pris_ctrl_sr[i] * msum;
+                const double kp    = T.drive_kp[d_slot];
+                const double kd    = T.drive_kd[d_slot];
+                const double arm   = T.drive_armature[d_slot];
+                const double qd_t  = W.ctrl_qd_target ? W.ctrl_qd_target[bidx(d_slot, e, Bs)] : 0.0;
+                const double fbias = W.ctrl_torque_bias ? W.ctrl_torque_bias[bidx(d_slot, e, Bs)] : 0.0;
+                const double w_kp  = kp * dt2;
+                const double w_kd  = kd * dt;
+                const double K_eff = w_kp + w_kd + arm;
+                if(K_eff > 1.0e-15)
+                {
+                    const double eff_delta = (w_kp * (cmd_dist - d_prev) + fbias * dt2
+                                              + w_kd * (qd_t * dt) + arm * (d_dot_prev * dt))
+                                           / K_eff;
+                    W.pris_target_dist[bidx(i, e, Bs)] = d_prev + eff_delta;
+                    W.pris_stiffness[bidx(i, e, Bs)]   = K_eff;
+                }
+                else
+                {
+                    W.pris_target_dist[bidx(i, e, Bs)] = d_prev;
+                    W.pris_stiffness[bidx(i, e, Bs)]   = 0.0;
+                }
+            }
+            else
+            {
+                double diff        = cmd_dist - d_prev;
+                const double max_s = T.max_prismatic_step_per_frame;
+                if(diff > max_s) diff = max_s;
+                if(diff < -max_s) diff = -max_s;
+
+                W.pris_target_dist[bidx(i, e, Bs)] = d_prev + diff;
+                const double msum = T.abd_scalar_mass[pid] + T.abd_scalar_mass[cid];
+                W.pris_stiffness[bidx(i, e, Bs)] =
+                    T.prismatic_driving_strength_ratio * T.pris_ctrl_sr[i] * msum;
+            }
         }
 
         W.need_step_init[e] = 0;
@@ -1480,7 +1686,10 @@ __device__ __forceinline__ void emit_dcd_pair(DeviceWorldState& W, int e, const 
     if(slot < W.dcd_cap)
         W.dcd_pairs[bidx(slot, e, W.B_stride)] = pair;
     else
+    {
         atomicOr(&W.overflow_mask[e], 1);
+        if(W.any_overflow) atomicOr(W.any_overflow, 1);
+    }
 }
 
 __device__ __forceinline__ void emit_ccd_pair(DeviceWorldState& W, int e, const int4& pair)
@@ -1489,7 +1698,10 @@ __device__ __forceinline__ void emit_ccd_pair(DeviceWorldState& W, int e, const 
     if(slot < W.ccd_cap)
         W.ccd_pairs[bidx(slot, e, W.B_stride)] = pair;
     else
+    {
         atomicOr(&W.overflow_mask[e], 2);
+        if(W.any_overflow) atomicOr(W.any_overflow, 2);
+    }
 }
 
 __global__ void k_reset_dcd_counts(DeviceWorldState W, const int* envs, int n_envs)
@@ -1861,17 +2073,20 @@ __global__ void k_build_friction_sets(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int    e  = envs[ai];
+    if((W.overflow_mask[e] & 1) != 0) return;
     const int    Bs = W.B_stride;
     const double Kp = W.kappa[e];
 
     const int n_dcd = W.dcd_count[e];
+    const bool do_sf = has_surf_friction(T);
+    const bool do_gf = has_gd_friction(T);
     if(threadIdx.y == 0)
     {
-        W.fric_count[e]    = (T.friction_rate > 0.0) ? n_dcd : 0;
-        W.fric_gd_count[e] = (T.gd_friction_rate > 0.0) ? W.gp_count[e] : 0;
+        W.fric_count[e]    = do_sf ? n_dcd : 0;
+        W.fric_gd_count[e] = do_gf ? W.gp_count[e] : 0;
     }
 
-    if(T.friction_rate > 0.0)
+    if(do_sf)
     {
         for(int idx = blockIdx.y * blockDim.y + threadIdx.y;
             idx < n_dcd;
@@ -1938,7 +2153,7 @@ __global__ void k_build_friction_sets(DeviceSceneTemplate T,
         }
     }
 
-    if(T.gd_friction_rate > 0.0)
+    if(do_gf)
     {
         const int ng = W.gp_count[e];
         for(int idx = blockIdx.y * blockDim.y + threadIdx.y;
@@ -2008,7 +2223,7 @@ __global__ void k_assemble_kinetic_and_abd_shape(DeviceSceneTemplate T,
                                                  int                 n_envs,
                                                  bool                grad_only_to_cgr)
 {
-    const int ai = blockIdx.x * 32 + threadIdx.x;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e       = envs[ai];
     const int Bs      = W.B_stride;
@@ -2203,6 +2418,232 @@ __global__ void k_assemble_fem_tets_color(DeviceSceneTemplate T,
     }
 }
 
+__host__ __device__ __forceinline__ int tet_upper_blk10(int ii, int jj)
+{
+    return (ii == 0) ? jj : ((ii == 1) ? (3 + jj) : ((ii == 2) ? (5 + jj) : 9));
+}
+
+// Full-SM parallel evaluation of ALL volumetric SNK1 FEM tets in a single wave (STACK: 0!)
+__global__ void k_eval_fem_tets_all(DeviceSceneTemplate T,
+                                    DeviceWorldState    W,
+                                    const int*          envs,
+                                    int                 n_envs,
+                                    bool                grad_only)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_envs || T.num_fem_tets <= 0) return;
+    const int e  = envs[ai];
+    const int Bs = W.B_stride;
+
+    for(int tid = blockIdx.y * blockDim.y + threadIdx.y;
+        tid < T.num_fem_tets;
+        tid += gridDim.y * blockDim.y)
+    {
+        const uint4    tet   = T.fem_tets[tid];
+        const uint32_t gv[4] = {tet.x, tet.y, tet.z, tet.w};
+
+        const double3 p0 = ld_vec3(W.x_all, gv[0], e, Bs);
+        const double3 p1 = ld_vec3(W.x_all, gv[1], e, Bs);
+        const double3 p2 = ld_vec3(W.x_all, gv[2], e, Bs);
+        const double3 p3 = ld_vec3(W.x_all, gv[3], e, Bs);
+
+        const __GEIGEN__::Matrix3x3d Dm = T.fem_dm_inv[tid];
+        double Dc[4][3];
+#pragma unroll
+        for(int c = 0; c < 3; ++c)
+        {
+            Dc[0][c] = -(Dm.m[0][c] + Dm.m[1][c] + Dm.m[2][c]);
+            Dc[1][c] = Dm.m[0][c];
+            Dc[2][c] = Dm.m[1][c];
+            Dc[3][c] = Dm.m[2][c];
+        }
+
+        __GEIGEN__::Matrix3x3d Ds;
+        Ds.m[0][0] = p1.x - p0.x; Ds.m[0][1] = p2.x - p0.x; Ds.m[0][2] = p3.x - p0.x;
+        Ds.m[1][0] = p1.y - p0.y; Ds.m[1][1] = p2.y - p0.y; Ds.m[1][2] = p3.y - p0.y;
+        Ds.m[2][0] = p1.z - p0.z; Ds.m[2][1] = p2.z - p0.z; Ds.m[2][2] = p3.z - p0.z;
+
+        __GEIGEN__::Matrix3x3d F;
+        __GEIGEN__::__M_Mat_multiply(Ds, Dm, F);
+        const double I2 = __GEIGEN__::__squaredNorm(F);
+        const double I3 = __GEIGEN__::__Determiant(F);
+        const double lr = T.fem_len_rate[tid];
+        const double vr = T.fem_vol_rate[tid];
+        const double sH = T.fem_vol[tid] * T.dt * T.dt;
+
+        const __GEIGEN__::Matrix3x3d PEPF =
+            __computePEPF_StableNHK3D1_double(F, I2, I3, lr, vr);
+        double pepf[9];
+#pragma unroll
+        for(int c = 0; c < 3; ++c)
+#pragma unroll
+            for(int r = 0; r < 3; ++r)
+                pepf[3 * c + r] = PEPF.m[r][c];
+
+        const size_t gbase = static_cast<size_t>(tid) * 12;
+#pragma unroll
+        for(int a = 0; a < 4; ++a)
+        {
+#pragma unroll
+            for(int d = 0; d < 3; ++d)
+            {
+                double acc = 0.0;
+#pragma unroll
+                for(int c = 0; c < 3; ++c)
+                    acc += Dc[a][c] * pepf[3 * c + d];
+                W.tet_elem_grad[bidx(gbase + a * 3 + d, e, Bs)] = sH * acc;
+            }
+        }
+
+        if(grad_only) continue;
+
+        Eigen::Matrix<double, 9, 9> Hq;
+        __project_StabbleNHK_H_3D1_makePD(Hq, I3, lr, vr, F);
+
+        const size_t hbase = static_cast<size_t>(tid) * 90;
+        for(int ii = 0; ii < 4; ++ii)
+        {
+            double G[3][3][3];
+            for(int cp = 0; cp < 3; ++cp)
+                for(int d = 0; d < 3; ++d)
+                    for(int ed = 0; ed < 3; ++ed)
+                    {
+                        double acc = 0.0;
+                        for(int c = 0; c < 3; ++c)
+                            acc += Dc[ii][c] * Hq(3 * c + d, 3 * cp + ed);
+                        G[cp][d][ed] = acc;
+                    }
+
+            for(int jj = ii; jj < 4; ++jj)
+            {
+                const int    ub   = tet_upper_blk10(ii, jj);
+                const size_t b_ij = hbase + static_cast<size_t>(ub) * 9;
+                for(int d = 0; d < 3; ++d)
+                    for(int ed = 0; ed < 3; ++ed)
+                    {
+                        double acc = 0.0;
+                        for(int cp = 0; cp < 3; ++cp)
+                            acc += G[cp][d][ed] * Dc[jj][cp];
+                        W.tet_elem_hess[bidx(b_ij + d * 3 + ed, e, Bs)] = sH * acc;
+                    }
+            }
+        }
+    }
+}
+
+// Deterministic zero-atomic vertex gradient gather from tet_elem_grad (0-ULP C1!)
+__global__ void k_gather_fem_tet_grad(DeviceSceneTemplate T,
+                                      DeviceWorldState    W,
+                                      const int*          envs,
+                                      int                 n_envs,
+                                      bool                grad_only_to_cgr)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_envs || T.fem_vert_num <= 0) return;
+    const int e       = envs[ai];
+    const int Bs      = W.B_stride;
+    const int abd_off = 12 * T.abd_body_num;
+    double*   g_dst   = grad_only_to_cgr ? W.cg_r : W.rhs_grad;
+
+    for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
+        lv < T.fem_vert_num;
+        lv += gridDim.y * blockDim.y)
+    {
+        if(T.boundary_type[T.fem_vert_offset + lv] != 0) continue;
+        const int r_beg = T.tet_vert_row_ptr[lv];
+        const int r_end = T.tet_vert_row_ptr[lv + 1];
+        if(r_beg >= r_end) continue;
+
+        double gx = g_dst[bidx(abd_off + lv * 3 + 0, e, Bs)];
+        double gy = g_dst[bidx(abd_off + lv * 3 + 1, e, Bs)];
+        double gz = g_dst[bidx(abd_off + lv * 3 + 2, e, Bs)];
+        for(int k = r_beg; k < r_end; ++k)
+        {
+            const uint32_t packed = T.tet_vert_ref[k];
+            const size_t   base   = static_cast<size_t>(packed >> 2) * 12 + static_cast<size_t>(packed & 3u) * 3;
+            gx += W.tet_elem_grad[bidx(base + 0, e, Bs)];
+            gy += W.tet_elem_grad[bidx(base + 1, e, Bs)];
+            gz += W.tet_elem_grad[bidx(base + 2, e, Bs)];
+        }
+        g_dst[bidx(abd_off + lv * 3 + 0, e, Bs)] = gx;
+        g_dst[bidx(abd_off + lv * 3 + 1, e, Bs)] = gy;
+        g_dst[bidx(abd_off + lv * 3 + 2, e, Bs)] = gz;
+    }
+}
+
+// Deterministic zero-atomic BSR block gather from tet_elem_hess (0-ULP C1!)
+__global__ void k_gather_fem_tet_hess(DeviceSceneTemplate T,
+                                      DeviceWorldState    W,
+                                      const int*          envs,
+                                      int                 n_envs)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_envs || T.fem_bsr_nnz <= 0) return;
+    const int e  = envs[ai];
+    const int Bs = W.B_stride;
+
+    for(int s = blockIdx.y * blockDim.y + threadIdx.y;
+        s < T.fem_bsr_nnz;
+        s += gridDim.y * blockDim.y)
+    {
+        const int r_beg = T.tet_bsr_gather_ptr[s];
+        const int r_end = T.tet_bsr_gather_ptr[s + 1];
+        if(r_beg >= r_end) continue;
+
+        const size_t sbase = static_cast<size_t>(s) * 9;
+        double b0 = W.fem_bsr_val[bidx(sbase + 0, e, Bs)];
+        double b1 = W.fem_bsr_val[bidx(sbase + 1, e, Bs)];
+        double b2 = W.fem_bsr_val[bidx(sbase + 2, e, Bs)];
+        double b3 = W.fem_bsr_val[bidx(sbase + 3, e, Bs)];
+        double b4 = W.fem_bsr_val[bidx(sbase + 4, e, Bs)];
+        double b5 = W.fem_bsr_val[bidx(sbase + 5, e, Bs)];
+        double b6 = W.fem_bsr_val[bidx(sbase + 6, e, Bs)];
+        double b7 = W.fem_bsr_val[bidx(sbase + 7, e, Bs)];
+        double b8 = W.fem_bsr_val[bidx(sbase + 8, e, Bs)];
+        for(int k = r_beg; k < r_end; ++k)
+        {
+            const uint32_t packed = T.tet_bsr_gather_ref[k];
+            const uint32_t tid    = packed >> 5;
+            const uint32_t ub     = (packed >> 1) & 15u;
+            const bool     trans  = ((packed & 1u) != 0u);
+            const size_t   hbase  = static_cast<size_t>(tid) * 90 + static_cast<size_t>(ub) * 9;
+            if(!trans)
+            {
+                b0 += W.tet_elem_hess[bidx(hbase + 0, e, Bs)];
+                b1 += W.tet_elem_hess[bidx(hbase + 1, e, Bs)];
+                b2 += W.tet_elem_hess[bidx(hbase + 2, e, Bs)];
+                b3 += W.tet_elem_hess[bidx(hbase + 3, e, Bs)];
+                b4 += W.tet_elem_hess[bidx(hbase + 4, e, Bs)];
+                b5 += W.tet_elem_hess[bidx(hbase + 5, e, Bs)];
+                b6 += W.tet_elem_hess[bidx(hbase + 6, e, Bs)];
+                b7 += W.tet_elem_hess[bidx(hbase + 7, e, Bs)];
+                b8 += W.tet_elem_hess[bidx(hbase + 8, e, Bs)];
+            }
+            else
+            {
+                b0 += W.tet_elem_hess[bidx(hbase + 0, e, Bs)];
+                b1 += W.tet_elem_hess[bidx(hbase + 3, e, Bs)];
+                b2 += W.tet_elem_hess[bidx(hbase + 6, e, Bs)];
+                b3 += W.tet_elem_hess[bidx(hbase + 1, e, Bs)];
+                b4 += W.tet_elem_hess[bidx(hbase + 4, e, Bs)];
+                b5 += W.tet_elem_hess[bidx(hbase + 7, e, Bs)];
+                b6 += W.tet_elem_hess[bidx(hbase + 2, e, Bs)];
+                b7 += W.tet_elem_hess[bidx(hbase + 5, e, Bs)];
+                b8 += W.tet_elem_hess[bidx(hbase + 8, e, Bs)];
+            }
+        }
+        W.fem_bsr_val[bidx(sbase + 0, e, Bs)] = b0;
+        W.fem_bsr_val[bidx(sbase + 1, e, Bs)] = b1;
+        W.fem_bsr_val[bidx(sbase + 2, e, Bs)] = b2;
+        W.fem_bsr_val[bidx(sbase + 3, e, Bs)] = b3;
+        W.fem_bsr_val[bidx(sbase + 4, e, Bs)] = b4;
+        W.fem_bsr_val[bidx(sbase + 5, e, Bs)] = b5;
+        W.fem_bsr_val[bidx(sbase + 6, e, Bs)] = b6;
+        W.fem_bsr_val[bidx(sbase + 7, e, Bs)] = b7;
+        W.fem_bsr_val[bidx(sbase + 8, e, Bs)] = b8;
+    }
+}
+
 // Conflict-free colored Baraff-Witkin Cloth Triangle assembly
 __global__ void k_assemble_cloth_tris_color(DeviceSceneTemplate T,
                                             DeviceWorldState    W,
@@ -2212,7 +2653,7 @@ __global__ void k_assemble_cloth_tris_color(DeviceSceneTemplate T,
                                             int                 c_end,
                                             bool                grad_only_to_cgr)
 {
-    const int ai = blockIdx.x * 32 + threadIdx.x;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e       = envs[ai];
     const int Bs      = W.B_stride;
@@ -2283,7 +2724,83 @@ __global__ void k_assemble_cloth_tris_color(DeviceSceneTemplate T,
     }
 }
 
-// Conflict-free colored Quadratic Bending Hinge assembly
+// Exact Bridson-Grinspun discrete dihedral angle & analytical gradient (register-only, STACK: 0!)
+__host__ __device__ __forceinline__ bool eval_dihedral_angle_and_grad(const double3& p0,
+                                                                      const double3& p1,
+                                                                      const double3& p2,
+                                                                      const double3& p3,
+                                                                      double&        theta_out,
+                                                                      bool           want_grad,
+                                                                      double3&       g0_out,
+                                                                      double3&       g1_out,
+                                                                      double3&       g2_out,
+                                                                      double3&       g3_out)
+{
+    const double3 e  = make_double3(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z);
+    const double  L2 = e.x * e.x + e.y * e.y + e.z * e.z;
+    if(!(L2 > 1.0e-24))
+    {
+        theta_out = 0.0;
+        return false;
+    }
+    const double L    = sqrt(L2);
+    const double invL = 1.0 / L;
+
+    const double3 u2 = make_double3(p2.x - p0.x, p2.y - p0.y, p2.z - p0.z);
+    const double3 u3 = make_double3(p3.x - p0.x, p3.y - p0.y, p3.z - p0.z);
+
+    const double3 n1 = make_double3(e.y * u2.z - e.z * u2.y,
+                                    e.z * u2.x - e.x * u2.z,
+                                    e.x * u2.y - e.y * u2.x);
+    const double3 n2 = make_double3(u3.y * e.z - u3.z * e.y,
+                                    u3.z * e.x - u3.x * e.z,
+                                    u3.x * e.y - u3.y * e.x);
+
+    const double n1_sq = n1.x * n1.x + n1.y * n1.y + n1.z * n1.z;
+    const double n2_sq = n2.x * n2.x + n2.y * n2.y + n2.z * n2.z;
+    if(!(n1_sq > 1.0e-28) || !(n2_sq > 1.0e-28))
+    {
+        theta_out = 0.0;
+        return false;
+    }
+
+    const double  inv_n1 = 1.0 / sqrt(n1_sq);
+    const double  inv_n2 = 1.0 / sqrt(n2_sq);
+    const double3 nh1    = make_double3(n1.x * inv_n1, n1.y * inv_n1, n1.z * inv_n1);
+    const double3 nh2    = make_double3(n2.x * inv_n2, n2.y * inv_n2, n2.z * inv_n2);
+
+    const double3 c12    = make_double3(nh1.y * nh2.z - nh1.z * nh2.y,
+                                        nh1.z * nh2.x - nh1.x * nh2.z,
+                                        nh1.x * nh2.y - nh1.y * nh2.x);
+    const double  sin_th = (c12.x * e.x + c12.y * e.y + c12.z * e.z) * invL;
+    const double  cos_th = nh1.x * nh2.x + nh1.y * nh2.y + nh1.z * nh2.z;
+    theta_out            = atan2(sin_th, cos_th);
+
+    if(want_grad)
+    {
+        const double  s1    = -L / n1_sq;
+        const double  s2    = -L / n2_sq;
+        const double3 g2    = make_double3(s1 * n1.x, s1 * n1.y, s1 * n1.z);
+        const double3 g3    = make_double3(s2 * n2.x, s2 * n2.y, s2 * n2.z);
+        const double  invL2 = 1.0 / L2;
+        const double  w2_0  = ((p2.x - p1.x) * e.x + (p2.y - p1.y) * e.y + (p2.z - p1.z) * e.z) * invL2;
+        const double  w3_0  = ((p3.x - p1.x) * e.x + (p3.y - p1.y) * e.y + (p3.z - p1.z) * e.z) * invL2;
+        const double  w2_1  = -(u2.x * e.x + u2.y * e.y + u2.z * e.z) * invL2;
+        const double  w3_1  = -(u3.x * e.x + u3.y * e.y + u3.z * e.z) * invL2;
+
+        g0_out = make_double3(w2_0 * g2.x + w3_0 * g3.x,
+                              w2_0 * g2.y + w3_0 * g3.y,
+                              w2_0 * g2.z + w3_0 * g3.z);
+        g1_out = make_double3(w2_1 * g2.x + w3_1 * g3.x,
+                              w2_1 * g2.y + w3_1 * g3.y,
+                              w2_1 * g2.z + w3_1 * g3.z);
+        g2_out = g2;
+        g3_out = g3;
+    }
+    return true;
+}
+
+// Conflict-free colored Cloth/Shell Bending Hinge assembly (Quadratic flat-rest OR Discrete-Shells 3D rest-angle)
 __global__ void k_assemble_cloth_hinges_color(DeviceSceneTemplate T,
                                               DeviceWorldState    W,
                                               const int*          envs,
@@ -2292,8 +2809,8 @@ __global__ void k_assemble_cloth_hinges_color(DeviceSceneTemplate T,
                                               int                 c_end,
                                               bool                grad_only_to_cgr)
 {
-    if(!T.quad_bending_Q || T.bend_stiff <= 0.0) return;
-    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(T.bend_stiff <= 0.0 || (!T.quad_bending_Q && !T.use_dihedral_bending)) return;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e       = envs[ai];
     const int Bs      = W.B_stride;
@@ -2309,14 +2826,64 @@ __global__ void k_assemble_cloth_hinges_color(DeviceSceneTemplate T,
         const uint2 adj  = T.tri_edge_adj[hid];
         if(adj.y == static_cast<uint32_t>(-1)) continue;
 
-        const uint32_t gv[4] = {edge.x, edge.y, adj.x, adj.y};
-        const Eigen::Matrix4d Q = T.quad_bending_Q[hid];
+        const uint32_t gv0 = edge.x, gv1 = edge.y, gv2 = adj.x, gv3 = adj.y;
+        const double3  p0  = ld_vec3(W.x_all, gv0, e, Bs);
+        const double3  p1  = ld_vec3(W.x_all, gv1, e, Bs);
+        const double3  p2  = ld_vec3(W.x_all, gv2, e, Bs);
+        const double3  p3  = ld_vec3(W.x_all, gv3, e, Bs);
 
-        double3 p[4];
+        if(T.use_dihedral_bending && T.hinge_rest_theta && T.hinge_ds_weight)
+        {
+            double  th = 0.0;
+            double3 g0, g1, g2, g3;
+            if(!eval_dihedral_angle_and_grad(p0, p1, p2, p3, th, true, g0, g1, g2, g3))
+                continue;
+            constexpr double TWO_PI = 2.0 * 3.14159265358979323846;
+            double           dth    = th - T.hinge_rest_theta[hid];
+            dth                     = dth - TWO_PI * round(dth / TWO_PI);
+            const double k_gn       = 2.0 * T.hinge_ds_weight[hid] * T.bend_stiff * T.dt * T.dt;
+
+            auto pick_gv = [&](int k) -> uint32_t { return k == 0 ? gv0 : (k == 1 ? gv1 : (k == 2 ? gv2 : gv3)); };
+            auto pick_g  = [&](int k) -> double3  { return k == 0 ? g0  : (k == 1 ? g1  : (k == 2 ? g2  : g3));  };
+
 #pragma unroll
-        for(int a = 0; a < 4; ++a)
-            p[a] = ld_vec3(W.x_all, gv[a], e, Bs);
+            for(int ii = 0; ii < 4; ++ii)
+            {
+                const uint32_t gvi = pick_gv(ii);
+                if(T.boundary_type[gvi] != 0) continue;
+                const double3 gi = pick_g(ii);
+                const int     lv = static_cast<int>(gvi) - T.fem_vert_offset;
+                g_dst[bidx(abd_off + lv * 3 + 0, e, Bs)] += k_gn * dth * gi.x;
+                g_dst[bidx(abd_off + lv * 3 + 1, e, Bs)] += k_gn * dth * gi.y;
+                g_dst[bidx(abd_off + lv * 3 + 2, e, Bs)] += k_gn * dth * gi.z;
 
+                if(grad_only_to_cgr) continue;
+
+#pragma unroll
+                for(int jj = 0; jj < 4; ++jj)
+                {
+                    const uint32_t gvj = pick_gv(jj);
+                    if(T.boundary_type[gvj] != 0) continue;
+                    const double3 gj   = pick_g(jj);
+                    const int     slot = T.hinge_bsr_slots[hid * 16 + ii * 4 + jj];
+                    const size_t  sb   = static_cast<size_t>(slot) * 9;
+                    W.fem_bsr_val[bidx(sb + 0, e, Bs)] += k_gn * gi.x * gj.x;
+                    W.fem_bsr_val[bidx(sb + 1, e, Bs)] += k_gn * gi.x * gj.y;
+                    W.fem_bsr_val[bidx(sb + 2, e, Bs)] += k_gn * gi.x * gj.z;
+                    W.fem_bsr_val[bidx(sb + 3, e, Bs)] += k_gn * gi.y * gj.x;
+                    W.fem_bsr_val[bidx(sb + 4, e, Bs)] += k_gn * gi.y * gj.y;
+                    W.fem_bsr_val[bidx(sb + 5, e, Bs)] += k_gn * gi.y * gj.z;
+                    W.fem_bsr_val[bidx(sb + 6, e, Bs)] += k_gn * gi.z * gj.x;
+                    W.fem_bsr_val[bidx(sb + 7, e, Bs)] += k_gn * gi.z * gj.y;
+                    W.fem_bsr_val[bidx(sb + 8, e, Bs)] += k_gn * gi.z * gj.z;
+                }
+            }
+            continue;
+        }
+
+        const uint32_t        gv[4] = {gv0, gv1, gv2, gv3};
+        const double3         p[4]  = {p0, p1, p2, p3};
+        const Eigen::Matrix4d Q     = T.quad_bending_Q[hid];
         const double3 r0   = T.rest_vertices[edge.x];
         const double3 r1   = T.rest_vertices[edge.y];
         const double  len  = __GEIGEN__::__norm(__GEIGEN__::__minus(r0, r1));
@@ -2385,7 +2952,7 @@ __global__ void k_assemble_abd_couplings_color(DeviceSceneTemplate T,
                                                int                 c_end,
                                                bool                grad_only_to_cgr)
 {
-    const int ai = blockIdx.x * 32 + threadIdx.x;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e     = envs[ai];
     const int Bs    = W.B_stride;
@@ -2510,9 +3077,10 @@ __global__ void k_compute_barrier_lowrank(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int    e      = envs[ai];
+    if((W.overflow_mask[e] & 1) != 0) return;
     const int    Bs     = W.B_stride;
     const int    n_dcd  = W.dcd_count[e];
-    const int    n_fric = (!grad_only && T.friction_rate > 0.0) ? W.fric_count[e] : 0;
+    const int    n_fric = (!grad_only && has_surf_friction(T)) ? W.fric_count[e] : 0;
     const int    need_lr = n_dcd + 2 * n_fric;
 
     if(blockIdx.y == 0 && threadIdx.y == 0)
@@ -2525,6 +3093,7 @@ __global__ void k_compute_barrier_lowrank(DeviceSceneTemplate T,
             {
                 W.lr_count[e] = 0;
                 atomicOr(&W.overflow_mask[e], 4);
+                if(W.any_overflow) atomicOr(W.any_overflow, 4);
             }
         }
     }
@@ -2616,7 +3185,7 @@ __global__ void k_compute_friction_lowrank(DeviceSceneTemplate T,
                                            const int*          envs,
                                            int                 n_envs)
 {
-    if(T.friction_rate <= 0.0) return;
+    if(!has_surf_friction(T)) return;
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e      = envs[ai];
@@ -2626,13 +3195,13 @@ __global__ void k_compute_friction_lowrank(DeviceSceneTemplate T,
     const int need_lr = n_dcd + 2 * n_fric;
     const double eps2 = T.fDhat * T.dt * T.dt;
     const double eps  = sqrt(eps2);
-    const double mu   = T.friction_rate;
 
     for(int idx = blockIdx.y * blockDim.y + threadIdx.y;
         idx < n_fric;
         idx += gridDim.y * blockDim.y)
     {
         const int4                   M     = W.fric_pairs[bidx(idx, e, Bs)];
+        const double                 mu    = get_pair_mu(T, M);
         const double                 lastH = W.fric_lastH[bidx(idx, e, Bs)];
         const double2                dc    = W.fric_distCoord[bidx(idx, e, Bs)];
         const __GEIGEN__::Matrix3x2d tb    = W.fric_tanBasis[bidx(idx, e, Bs)];
@@ -2840,7 +3409,7 @@ __global__ void k_scatter_contacts_deterministic(DeviceSceneTemplate T,
     }
 
     // 2. Lagged ground friction (only during full Newton assembly, not initKappa)
-    if(!grad_only_to_cgz && T.gd_friction_rate > 0.0)
+    if(!grad_only_to_cgz && has_gd_friction(T))
     {
         const int    ngf  = W.fric_gd_count[e];
         const double eps2 = T.fDhat * T.dt * T.dt;
@@ -2858,7 +3427,7 @@ __global__ void k_scatter_contacts_deterministic(DeviceSceneTemplate T,
         for(int i = 0; i < ngf; ++i)
         {
             const uint32_t vid  = W.fric_gd_verts[bidx(i, e, Bs)];
-            const double   mult = T.gd_friction_rate * W.fric_gd_lastH[bidx(i, e, Bs)];
+            const double   mult = get_vert_gd_mu(T, vid) * W.fric_gd_lastH[bidx(i, e, Bs)];
             if(mult <= 0.0) continue;
 
             const double3 vd = __GEIGEN__::__minus(ld_vec3(W.x_all, vid, e, Bs),
@@ -2949,7 +3518,7 @@ __global__ void k_scatter_contacts_deterministic(DeviceSceneTemplate T,
         }
     }
 
-    if(!grad_only_to_cgz && T.friction_rate > 0.0)
+    if(!grad_only_to_cgz && has_surf_friction(T))
     {
         const int n_fric = W.fric_count[e];
         for(int idx = 0; idx < n_fric; ++idx)
@@ -3037,7 +3606,7 @@ __global__ void k_build_lowrank_block_csr(DeviceSceneTemplate T,
 {
     const int tx         = threadIdx.x;
     const int ty         = threadIdx.y;  // 0..7
-    const int ai         = blockIdx.x * 32 + tx;
+    const int ai         = blockIdx.x * blockDim.x + tx;
     const int e          = (ai < n_envs) ? envs[ai] : -1;
     const int Bs         = W.B_stride;
     const int num_blocks = T.abd_body_num + T.fem_vert_num;
@@ -3121,49 +3690,92 @@ __global__ void k_build_lowrank_block_csr(DeviceSceneTemplate T,
     }
 }
 
-// Parallel 144-thread/body + per-FEM-vert low-rank contact diagonal assembly (REG ~24, STACK: 0!)
+// Cooperative 16-lane strided ABD low-rank contact diagonal assembly (16x parallelism + 12x fewer index loads, 0-ULP C1, STACK: 0!)
+__global__ void k_accumulate_abd_contact_diag_coop(DeviceSceneTemplate T,
+                                                   DeviceWorldState    W,
+                                                   const int*          envs,
+                                                   int                 n_envs)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_d[16][12][9];
+
+    const int tx = threadIdx.x;  // 0..7 (world lane)
+    const int ty = threadIdx.y;  // 0..15 (strided entry lane)
+    const int br = blockIdx.y;
+    if(br >= T.abd_body_num * 12) return;
+    const int b = br / 12;
+    const int r = br % 12;
+
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const int  Bs     = W.B_stride;
+    const bool active = (e >= 0 && (W.overflow_mask[e] & 4) == 0 && W.lr_count[e] > 0 && !T.abd_is_fixed[b]);
+
+    int beg = 0, end = 0;
+    if(active)
+    {
+        beg = W.lr_blk_ptr[bidx(b, e, Bs)];
+        end = W.lr_blk_ptr[bidx(b + 1, e, Bs)];
+    }
+
+    double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0, d5 = 0.0;
+    double d6 = 0.0, d7 = 0.0, d8 = 0.0, d9 = 0.0, d10 = 0.0, d11 = 0.0;
+
+    for(int p = beg + ty; p < end; p += 16)
+    {
+        const uint32_t packed = W.lr_blk_entries[bidx(p, e, Bs)];
+        const uint32_t k      = packed >> 2;
+        const double*  wbuf   = ((packed & 3u) == 0u) ? W.lr_abd_w0 : W.lr_abd_w1;
+        const size_t   wb     = static_cast<size_t>(k) * 12;
+        const double   wr     = wbuf[bidx(wb + r, e, Bs)];
+        d0  += wr * wbuf[bidx(wb + 0,  e, Bs)];
+        d1  += wr * wbuf[bidx(wb + 1,  e, Bs)];
+        d2  += wr * wbuf[bidx(wb + 2,  e, Bs)];
+        d3  += wr * wbuf[bidx(wb + 3,  e, Bs)];
+        d4  += wr * wbuf[bidx(wb + 4,  e, Bs)];
+        d5  += wr * wbuf[bidx(wb + 5,  e, Bs)];
+        d6  += wr * wbuf[bidx(wb + 6,  e, Bs)];
+        d7  += wr * wbuf[bidx(wb + 7,  e, Bs)];
+        d8  += wr * wbuf[bidx(wb + 8,  e, Bs)];
+        d9  += wr * wbuf[bidx(wb + 9,  e, Bs)];
+        d10 += wr * wbuf[bidx(wb + 10, e, Bs)];
+        d11 += wr * wbuf[bidx(wb + 11, e, Bs)];
+    }
+
+    s_d[ty][0][tx]  = d0;  s_d[ty][1][tx]  = d1;  s_d[ty][2][tx]  = d2;  s_d[ty][3][tx]  = d3;
+    s_d[ty][4][tx]  = d4;  s_d[ty][5][tx]  = d5;  s_d[ty][6][tx]  = d6;  s_d[ty][7][tx]  = d7;
+    s_d[ty][8][tx]  = d8;  s_d[ty][9][tx]  = d9;  s_d[ty][10][tx] = d10; s_d[ty][11][tx] = d11;
+    __syncthreads();
+
+    if(ty < 12 && end > beg)
+    {
+        double sum = 0.0;
+#pragma unroll
+        for(int lane = 0; lane < 16; ++lane)
+            sum = __dadd_rn(sum, s_d[lane][ty][tx]);
+        W.abd_contact_diag[bidx(static_cast<size_t>(b) * 144 + r * 12 + ty, e, Bs)] += sum;
+    }
+}
+
+// Per-FEM-vert low-rank contact diagonal assembly (REG ~24, STACK: 0!)
 __global__ void k_accumulate_lowrank_contact_diag(DeviceSceneTemplate T,
                                                   DeviceWorldState    W,
                                                   const int*          envs,
                                                   int                 n_envs)
 {
+    if(T.fem_vert_num <= 0) return;
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
     if((W.overflow_mask[e] & 4) != 0 || W.lr_count[e] <= 0) return;
 
-    const int Bs        = W.B_stride;
-    const int n_abd_144 = 144 * T.abd_body_num;
-    const int total_it  = n_abd_144 + T.fem_vert_num;
+    const int Bs = W.B_stride;
 
-    for(int it = blockIdx.y * blockDim.y + threadIdx.y;
-        it < total_it;
-        it += gridDim.y * blockDim.y)
+    for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
+        lv < T.fem_vert_num;
+        lv += gridDim.y * blockDim.y)
     {
-        if(it < n_abd_144)
         {
-            const int b   = it / 144;
-            const int rc  = it % 144;
-            const int r   = rc / 12;
-            const int c   = rc % 12;
-            const int beg = W.lr_blk_ptr[bidx(b, e, Bs)];
-            const int end = W.lr_blk_ptr[bidx(b + 1, e, Bs)];
-            if(beg >= end) continue;
-
-            double acc = 0.0;
-            for(int p = beg; p < end; ++p)
-            {
-                const uint32_t packed = W.lr_blk_entries[bidx(p, e, Bs)];
-                const uint32_t k      = packed >> 2;
-                const double*  wbuf   = ((packed & 3u) == 0u) ? W.lr_abd_w0 : W.lr_abd_w1;
-                const size_t   wbase  = static_cast<size_t>(k) * 12;
-                acc += wbuf[bidx(wbase + r, e, Bs)] * wbuf[bidx(wbase + c, e, Bs)];
-            }
-            W.abd_contact_diag[bidx(static_cast<size_t>(b) * 144 + rc, e, Bs)] += acc;
-        }
-        else
-        {
-            const int lv  = it - n_abd_144;
             const int blk = T.abd_body_num + lv;
             const int beg = W.lr_blk_ptr[bidx(blk, e, Bs)];
             const int end = W.lr_blk_ptr[bidx(blk + 1, e, Bs)];
@@ -3200,14 +3812,84 @@ __global__ void k_accumulate_lowrank_contact_diag(DeviceSceneTemplate T,
     }
 }
 
-// Parallel 2D pullback of y_all contact forces into ABD & FEM solver DOFs
-__global__ void k_pullback_contact_rhs(DeviceSceneTemplate T,
-                                       DeviceWorldState    W,
-                                       const int*          envs,
-                                       int                 n_envs,
-                                       bool                grad_only_to_cgz)
+// Cooperative 16-thread-per-body ABD contact RHS pullback (eliminates 1474-vert serial loop, STACK: 0!)
+__global__ void k_pullback_abd_contact_rhs(DeviceSceneTemplate T,
+                                           DeviceWorldState    W,
+                                           const int*          envs,
+                                           int                 n_envs,
+                                           bool                grad_only_to_cgz)
 {
-    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_gb[16][12][9];
+
+    const int tx = threadIdx.x;  // 0..7
+    const int ty = threadIdx.y;  // 0..15
+    const int b  = blockIdx.y;
+    if(b >= T.abd_body_num) return;
+
+    const int ai     = blockIdx.x * 8 + tx;
+    const int e      = (ai < n_envs) ? envs[ai] : -1;
+    const int Bs     = W.B_stride;
+    double*   dst    = grad_only_to_cgz ? W.cg_z : W.rhs_grad;
+    const bool valid = (e >= 0 && (grad_only_to_cgz || (W.overflow_mask[e] & 4) == 0));
+
+    if(T.abd_is_fixed[b])
+    {
+        if(valid)
+        {
+            if(grad_only_to_cgz)
+            {
+                if(ty < 12) dst[bidx(b * 12 + ty, e, Bs)] = 0.0;
+            }
+            else
+            {
+                const int dslot = T.abd_bsr_diag_slot[b];
+                for(int idx = ty; idx < 144; idx += 16)
+                    W.abd_bsr_val[bidx(static_cast<size_t>(dslot) * 144 + idx, e, Bs)] =
+                        ((idx / 12) == (idx % 12)) ? 1.0 : 0.0;
+            }
+        }
+        return;
+    }
+
+    Vector12 gb = Vector12::Zero();
+    if(valid)
+    {
+        const int v_beg = T.abd_body_v_off[b];
+        const int v_end = T.abd_body_v_off[b + 1];
+        for(int v = v_beg + ty; v < v_end; v += 16)
+        {
+            const double3 fv = ld_vec3(W.y_all, v, e, Bs);
+            if(fv.x == 0.0 && fv.y == 0.0 && fv.z == 0.0) continue;
+            const double3 xb = T.abd_point_xbar[v];
+            gb += ABDJacobi(Vector3(xb.x, xb.y, xb.z)).T() * Vector3(fv.x, fv.y, fv.z);
+        }
+    }
+#pragma unroll
+    for(int d = 0; d < 12; ++d)
+        s_gb[ty][d][tx] = gb(d);
+    __syncthreads();
+
+    if(valid && ty < 12)
+    {
+        double sum_d = 0.0;
+#pragma unroll
+        for(int k = 0; k < 16; ++k)
+            sum_d = __dadd_rn(sum_d, s_gb[k][ty][tx]);
+        if(grad_only_to_cgz) dst[bidx(b * 12 + ty, e, Bs)] = sum_d;
+        else                 dst[bidx(b * 12 + ty, e, Bs)] += sum_d;
+    }
+}
+
+// Parallel 2D pullback of y_all contact forces into FEM solver DOFs
+__global__ void k_pullback_fem_contact_rhs(DeviceSceneTemplate T,
+                                           DeviceWorldState    W,
+                                           const int*          envs,
+                                           int                 n_envs,
+                                           bool                grad_only_to_cgz)
+{
+    if(T.fem_vert_num <= 0) return;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
     if(!grad_only_to_cgz && (W.overflow_mask[e] & 4) != 0) return;
@@ -3215,44 +3897,6 @@ __global__ void k_pullback_contact_rhs(DeviceSceneTemplate T,
     const int Bs      = W.B_stride;
     const int abd_off = 12 * T.abd_body_num;
     double*   dst     = grad_only_to_cgz ? W.cg_z : W.rhs_grad;
-
-    for(int b = blockIdx.y * blockDim.y + threadIdx.y;
-        b < T.abd_body_num;
-        b += gridDim.y * blockDim.y)
-    {
-        if(T.abd_is_fixed[b])
-        {
-            if(grad_only_to_cgz)
-            {
-                for(int d = 0; d < 12; ++d)
-                    dst[bidx(b * 12 + d, e, Bs)] = 0.0;
-            }
-            else
-            {
-                const int dslot = T.abd_bsr_diag_slot[b];
-                for(int r = 0; r < 12; ++r)
-                    for(int c = 0; c < 12; ++c)
-                        W.abd_bsr_val[bidx(static_cast<size_t>(dslot) * 144 + r * 12 + c, e, Bs)] =
-                            (r == c) ? 1.0 : 0.0;
-            }
-            continue;
-        }
-        Vector12  gb    = Vector12::Zero();
-        const int v_beg = T.abd_body_v_off[b];
-        const int v_end = T.abd_body_v_off[b + 1];
-        for(int v = v_beg; v < v_end; ++v)
-        {
-            const double3 fv = ld_vec3(W.y_all, v, e, Bs);
-            if(fv.x == 0.0 && fv.y == 0.0 && fv.z == 0.0) continue;
-            const double3 xb = T.abd_point_xbar[v];
-            gb += ABDJacobi(Vector3(xb.x, xb.y, xb.z)).T() * Vector3(fv.x, fv.y, fv.z);
-        }
-        for(int d = 0; d < 12; ++d)
-        {
-            if(grad_only_to_cgz) dst[bidx(b * 12 + d, e, Bs)] = gb(d);
-            else                 dst[bidx(b * 12 + d, e, Bs)] += gb(d);
-        }
-    }
 
     for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
         lv < T.fem_vert_num;
@@ -3348,6 +3992,126 @@ __global__ void k_init_kappa_reduce(DeviceSceneTemplate T,
 //    & Fused Matrix-Free Hybrid Segmented PCG
 // ============================================================================
 
+// Parallel full-SM coarse L1/L2 48x48 MAS matrix pre-aggregation (eliminates 1.92 ms serial sweep load, STACK: 0!)
+template <int LEVEL>
+__global__ void k_assemble_coarse_mas_mat(DeviceSceneTemplate T,
+                                          DeviceWorldState    W,
+                                          const int*          envs,
+                                          int                 n_envs)
+{
+    static_assert(LEVEL == 1 || LEVEL == 2, "k_assemble_coarse_mas_mat supports LEVEL 1 and 2");
+    __shared__ double s_m[16][9][9];
+
+    const int n_clusters = (LEVEL == 1) ? T.num_l1_clusters : T.num_l2_clusters;
+    const int cs         = blockIdx.y;
+    if(cs >= n_clusters * 136) return;
+
+    const int tx  = threadIdx.x;  // 0..7
+    const int ty  = threadIdx.y;  // 0..15
+    const int ai  = blockIdx.x * 8 + tx;
+    const int e   = (ai < n_envs) ? envs[ai] : -1;
+    const int Bs  = W.B_stride;
+    const int c   = cs / 136;
+    const int sym = cs % 136;
+
+    int br = 0, bc = 0, rem = sym;
+    for(int r = 0; r < 16; ++r)
+    {
+        if(rem < 16 - r) { br = r; bc = r + rem; break; }
+        rem -= (16 - r);
+    }
+
+    double m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0, m4 = 0.0, m5 = 0.0, m6 = 0.0, m7 = 0.0, m8 = 0.0;
+    if(e >= 0)
+    {
+        const int* row_ptr = (LEVEL == 1) ? T.l1_agg_row_ptr : T.l2_agg_row_ptr;
+        const int* slots   = (LEVEL == 1) ? T.l1_agg_bsr_slots : T.l2_agg_bsr_slots;
+        const int  r_beg   = row_ptr[cs];
+        const int  r_end   = row_ptr[cs + 1];
+        for(int k = r_beg + ty; k < r_end; k += 16)
+        {
+            const size_t base = static_cast<size_t>(slots[k]) * 9;
+            m0 += W.fem_bsr_val[bidx(base + 0, e, Bs)];
+            m1 += W.fem_bsr_val[bidx(base + 1, e, Bs)];
+            m2 += W.fem_bsr_val[bidx(base + 2, e, Bs)];
+            m3 += W.fem_bsr_val[bidx(base + 3, e, Bs)];
+            m4 += W.fem_bsr_val[bidx(base + 4, e, Bs)];
+            m5 += W.fem_bsr_val[bidx(base + 5, e, Bs)];
+            m6 += W.fem_bsr_val[bidx(base + 6, e, Bs)];
+            m7 += W.fem_bsr_val[bidx(base + 7, e, Bs)];
+            m8 += W.fem_bsr_val[bidx(base + 8, e, Bs)];
+        }
+
+        if(br == bc)
+        {
+            if constexpr(LEVEL == 1)
+            {
+                const int c0 = T.l1_diag_l0_cluster[c * 16 + br];
+                if(c0 >= 0)
+                {
+                    const int lv = T.l0_slot_to_fem_vert[c0 * 16 + ty];
+                    if(lv >= 0 && T.boundary_type[T.fem_vert_offset + lv] == 0)
+                    {
+                        const size_t dbase = static_cast<size_t>(lv) * 9;
+                        m0 += W.fem_contact_diag[bidx(dbase + 0, e, Bs)];
+                        m1 += W.fem_contact_diag[bidx(dbase + 1, e, Bs)];
+                        m2 += W.fem_contact_diag[bidx(dbase + 2, e, Bs)];
+                        m3 += W.fem_contact_diag[bidx(dbase + 3, e, Bs)];
+                        m4 += W.fem_contact_diag[bidx(dbase + 4, e, Bs)];
+                        m5 += W.fem_contact_diag[bidx(dbase + 5, e, Bs)];
+                        m6 += W.fem_contact_diag[bidx(dbase + 6, e, Bs)];
+                        m7 += W.fem_contact_diag[bidx(dbase + 7, e, Bs)];
+                        m8 += W.fem_contact_diag[bidx(dbase + 8, e, Bs)];
+                    }
+                }
+            }
+            else
+            {
+                const int c1 = T.l2_diag_l1_cluster[c * 16 + br];
+                if(c1 >= 0)
+                {
+                    const int c0 = T.l1_diag_l0_cluster[c1 * 16 + ty];
+                    if(c0 >= 0)
+                    {
+                        for(int s0i = 0; s0i < 16; ++s0i)
+                        {
+                            const int lv = T.l0_slot_to_fem_vert[c0 * 16 + s0i];
+                            if(lv >= 0 && T.boundary_type[T.fem_vert_offset + lv] == 0)
+                            {
+                                const size_t dbase = static_cast<size_t>(lv) * 9;
+                                m0 += W.fem_contact_diag[bidx(dbase + 0, e, Bs)];
+                                m1 += W.fem_contact_diag[bidx(dbase + 1, e, Bs)];
+                                m2 += W.fem_contact_diag[bidx(dbase + 2, e, Bs)];
+                                m3 += W.fem_contact_diag[bidx(dbase + 3, e, Bs)];
+                                m4 += W.fem_contact_diag[bidx(dbase + 4, e, Bs)];
+                                m5 += W.fem_contact_diag[bidx(dbase + 5, e, Bs)];
+                                m6 += W.fem_contact_diag[bidx(dbase + 6, e, Bs)];
+                                m7 += W.fem_contact_diag[bidx(dbase + 7, e, Bs)];
+                                m8 += W.fem_contact_diag[bidx(dbase + 8, e, Bs)];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    s_m[ty][0][tx] = m0; s_m[ty][1][tx] = m1; s_m[ty][2][tx] = m2;
+    s_m[ty][3][tx] = m3; s_m[ty][4][tx] = m4; s_m[ty][5][tx] = m5;
+    s_m[ty][6][tx] = m6; s_m[ty][7][tx] = m7; s_m[ty][8][tx] = m8;
+    __syncthreads();
+
+    if(e >= 0 && ty < 9)
+    {
+        double sum_m = 0.0;
+#pragma unroll
+        for(int k = 0; k < 16; ++k)
+            sum_m = __dadd_rn(sum_m, s_m[k][ty][tx]);
+        double* dst = (LEVEL == 1) ? W.mas_l1_mat : W.mas_l2_mat;
+        dst[bidx(static_cast<size_t>(cs) * 9 + ty, e, Bs)] = sum_m;
+    }
+}
+
 // Register-level 48x48 Goodnight sweep inversion (NV PR #516) directly from interleaved BSR!
 // LEVEL: 0 = L0 fine clusters, 1 = L1 coarse clusters, 2 = L2 global coarse clusters.
 template <int LEVEL>
@@ -3410,56 +4174,11 @@ __global__ void __launch_bounds__(96, 6)
             }
             else if constexpr(LEVEL == 1)
             {
-                const int r_beg = T.l1_agg_row_ptr[c * 136 + sym];
-                const int r_end = T.l1_agg_row_ptr[c * 136 + sym + 1];
-                for(int k = r_beg; k < r_end; ++k)
-                {
-                    const int bsr_s = T.l1_agg_bsr_slots[k];
-                    v += W.fem_bsr_val[bidx(static_cast<size_t>(bsr_s) * 9 + sr * 3 + sc, e, Bs)];
-                }
-                if(br == bc)
-                {
-                    const int c0 = T.l1_diag_l0_cluster[c * 16 + br];
-                    if(c0 >= 0)
-                    {
-                        for(int sub = 0; sub < 16; ++sub)
-                        {
-                            const int lv = T.l0_slot_to_fem_vert[c0 * 16 + sub];
-                            if(lv >= 0 && T.boundary_type[T.fem_vert_offset + lv] == 0)
-                                v += W.fem_contact_diag[bidx(static_cast<size_t>(lv) * 9 + sr * 3 + sc, e, Bs)];
-                        }
-                    }
-                }
+                v = W.mas_l1_mat[bidx((static_cast<size_t>(c) * 136 + sym) * 9 + sr * 3 + sc, e, Bs)];
             }
             else
             {
-                const int r_beg = T.l2_agg_row_ptr[c * 136 + sym];
-                const int r_end = T.l2_agg_row_ptr[c * 136 + sym + 1];
-                for(int k = r_beg; k < r_end; ++k)
-                {
-                    const int bsr_s = T.l2_agg_bsr_slots[k];
-                    v += W.fem_bsr_val[bidx(static_cast<size_t>(bsr_s) * 9 + sr * 3 + sc, e, Bs)];
-                }
-                if(br == bc)
-                {
-                    const int c1 = T.l2_diag_l1_cluster[c * 16 + br];
-                    if(c1 >= 0)
-                    {
-                        for(int s1 = 0; s1 < 16; ++s1)
-                        {
-                            const int c0 = T.l1_diag_l0_cluster[c1 * 16 + s1];
-                            if(c0 >= 0)
-                            {
-                                for(int s0i = 0; s0i < 16; ++s0i)
-                                {
-                                    const int lv = T.l0_slot_to_fem_vert[c0 * 16 + s0i];
-                                    if(lv >= 0 && T.boundary_type[T.fem_vert_offset + lv] == 0)
-                                        v += W.fem_contact_diag[bidx(static_cast<size_t>(lv) * 9 + sr * 3 + sc, e, Bs)];
-                                }
-                            }
-                        }
-                    }
-                }
+                v = W.mas_l2_mat[bidx((static_cast<size_t>(c) * 136 + sym) * 9 + sr * 3 + sc, e, Bs)];
             }
 
             if(row == col && fabs(v) < 1.0e-18)
@@ -3633,6 +4352,400 @@ __device__ __forceinline__ void apply_mas48_row_coop(const float* inv_buf,
     }
 }
 
+static constexpr int MAX_SMEM_ABD_BODIES = 40;
+
+// Exact Zero-Fill Sparse Tree Block-Schur ABD Factorization (leaves -> roots, dim3(8, 12), STACK: 0!)
+__global__ void k_batched_abd_tree_factor(DeviceSceneTemplate T,
+                                          DeviceWorldState    W,
+                                          const int*          envs,
+                                          int                 n_envs)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_M[8][12][25];
+    __shared__ double s_dmax[8][12];
+
+    const int  tx     = threadIdx.x;  // 0..7 (world lane)
+    const int  ty     = threadIdx.y;  // 0..11 (row inside 12x12 block)
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const bool active = (e >= 0);
+    const int  Bs     = W.B_stride;
+
+    if(active)
+    {
+        for(int b = 0; b < T.abd_body_num; ++b)
+        {
+            const size_t out_row = static_cast<size_t>(b) * 144 + ty * 12;
+            if(T.abd_is_fixed[b])
+            {
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    W.abd_precond_inv[bidx(out_row + c, e, Bs)] = 0.0;
+            }
+            else
+            {
+                const size_t d_row = static_cast<size_t>(T.abd_bsr_diag_slot[b]) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                {
+                    W.abd_precond_inv[bidx(out_row + c, e, Bs)] =
+                        W.abd_bsr_val[bidx(d_row + c, e, Bs)]
+                        + W.abd_contact_diag[bidx(out_row + c, e, Bs)];
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for(int idx = 0; idx < T.abd_body_num; ++idx)
+    {
+        const int b = T.abd_tree_order[idx];
+        if(T.abd_is_fixed[b]) continue;
+
+        const size_t b_base = static_cast<size_t>(b) * 144;
+        if(active)
+        {
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                s_M[tx][ty][c] = W.abd_precond_inv[bidx(b_base + ty * 12 + c, e, Bs)];
+        }
+        else
+        {
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                s_M[tx][ty][c] = (ty == c) ? 1.0 : 0.0;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for(int c = 0; c < 12; ++c)
+        {
+            if(c > ty)
+            {
+                const double avg = 0.5 * (s_M[tx][ty][c] + s_M[tx][c][ty]);
+                s_M[tx][ty][c]   = avg;
+                s_M[tx][c][ty]   = avg;
+            }
+            s_M[tx][ty][12 + c] = (ty == c) ? 1.0 : 0.0;
+        }
+        s_dmax[tx][ty] = fabs(s_M[tx][ty][ty]);
+        __syncthreads();
+
+        if(ty == 0)
+        {
+            double dm = 1.0e-12;
+#pragma unroll
+            for(int r = 0; r < 12; ++r)
+                if(s_dmax[tx][r] > dm) dm = s_dmax[tx][r];
+            s_dmax[tx][0] = dm;
+        }
+        __syncthreads();
+        const double eps_piv = 1.0e-11 * s_dmax[tx][0];
+
+        for(int k = 0; k < 12; ++k)
+        {
+            if(ty == k)
+            {
+                double pv = s_M[tx][k][k];
+                if(!(pv > eps_piv)) pv = eps_piv;
+                const double inv_pv = 1.0 / pv;
+                s_M[tx][k][k]       = 1.0;
+                for(int j = k + 1; j < 24; ++j)
+                    s_M[tx][k][j] *= inv_pv;
+            }
+            __syncthreads();
+            if(ty != k)
+            {
+                const double f = s_M[tx][ty][k];
+                s_M[tx][ty][k] = 0.0;
+                if(f != 0.0)
+                {
+                    for(int j = k + 1; j < 24; ++j)
+                        s_M[tx][ty][j] -= f * s_M[tx][k][j];
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for(int c = 0; c < 12; ++c)
+        {
+            if(c > ty)
+            {
+                const double avg    = 0.5 * (s_M[tx][ty][12 + c] + s_M[tx][c][12 + ty]);
+                s_M[tx][ty][12 + c] = avg;
+                s_M[tx][c][12 + ty] = avg;
+            }
+        }
+        __syncthreads();
+
+        if(active)
+        {
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                W.abd_precond_inv[bidx(b_base + ty * 12 + c, e, Bs)] = s_M[tx][ty][12 + c];
+        }
+
+        const int p = T.abd_tree_parent[idx];
+        if(p >= 0 && !T.abd_is_fixed[p])
+        {
+            const int slot_bp = T.abd_tree_slot_bp[idx];
+            const int slot_pb = T.abd_tree_slot_pb[idx];
+            if(active)
+            {
+                const size_t bp_base = static_cast<size_t>(slot_bp) * 144;
+                for(int j = 0; j < 12; ++j)
+                {
+                    double u_ij = 0.0;
+#pragma unroll
+                    for(int k = 0; k < 12; ++k)
+                        u_ij += s_M[tx][ty][12 + k] * W.abd_bsr_val[bidx(bp_base + k * 12 + j, e, Bs)];
+                    s_M[tx][ty][j] = u_ij;
+                }
+            }
+            __syncthreads();
+
+            if(active)
+            {
+                const size_t pb_row = static_cast<size_t>(slot_pb) * 144 + ty * 12;
+                const size_t p_row  = static_cast<size_t>(p) * 144 + ty * 12;
+#pragma unroll
+                for(int k = 0; k < 12; ++k)
+                    s_M[tx][ty][12 + k] = W.abd_bsr_val[bidx(pb_row + k, e, Bs)];
+                for(int j = 0; j < 12; ++j)
+                {
+                    double sub = 0.0;
+#pragma unroll
+                    for(int k = 0; k < 12; ++k)
+                        sub += s_M[tx][ty][12 + k] * s_M[tx][k][j];
+                    W.abd_precond_inv[bidx(p_row + j, e, Bs)] -= sub;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Exact Zero-Fill Sparse Tree Block-Schur ABD Solve (<= 40 bodies, FP64, dim3(8, 12), STACK: 0!)
+__global__ void k_pcg_apply_abd_tree_smem(DeviceSceneTemplate T,
+                                          DeviceWorldState    W,
+                                          const int*          envs,
+                                          int                 n_envs,
+                                          bool                is_init)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_z[MAX_SMEM_ABD_BODIES][12][9];
+    __shared__ double s_v[12][9];
+
+    const int  tx     = threadIdx.x;  // 0..7
+    const int  ty     = threadIdx.y;  // 0..11
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const bool active = (e >= 0 && (is_init || !W.cg_converged[e]));
+    const int  Bs     = W.B_stride;
+
+    for(int b = 0; b < T.abd_body_num; ++b)
+    {
+        double val = 0.0;
+        if(active)
+        {
+            val = is_init ? W.rhs_grad[bidx(b * 12 + ty, e, Bs)]
+                          : W.cg_r[bidx(b * 12 + ty, e, Bs)];
+            if(is_init)
+            {
+                W.cg_x[bidx(b * 12 + ty, e, Bs)] = 0.0;
+                W.cg_r[bidx(b * 12 + ty, e, Bs)] = val;
+            }
+            if(T.abd_is_fixed[b])
+                val = 0.0;
+        }
+        s_z[b][ty][tx] = val;
+    }
+    __syncthreads();
+
+    // Upward sweep (leaves -> roots): u_b = S_b * r_tilde_b; r_tilde_p -= H_{p,b} * u_b
+    for(int idx = 0; idx < T.abd_body_num; ++idx)
+    {
+        const int b = T.abd_tree_order[idx];
+        if(T.abd_is_fixed[b]) continue;
+
+        double u_b = 0.0;
+        if(active)
+        {
+            const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                u_b += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_z[b][c][tx];
+        }
+        __syncthreads();
+        s_z[b][ty][tx] = u_b;
+        __syncthreads();
+
+        const int p = T.abd_tree_parent[idx];
+        if(p >= 0 && !T.abd_is_fixed[p])
+        {
+            if(active)
+            {
+                const size_t pb_base = static_cast<size_t>(T.abd_tree_slot_pb[idx]) * 144 + ty * 12;
+                double       sub     = 0.0;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    sub += W.abd_bsr_val[bidx(pb_base + c, e, Bs)] * s_z[b][c][tx];
+                s_z[p][ty][tx] -= sub;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Downward sweep (roots -> leaves): z_b = u_b - S_b * (H_{b,p} * z_p)
+    for(int idx = T.abd_body_num - 1; idx >= 0; --idx)
+    {
+        const int b = T.abd_tree_order[idx];
+        if(T.abd_is_fixed[b]) continue;
+        const int p = T.abd_tree_parent[idx];
+        if(p < 0 || T.abd_is_fixed[p]) continue;
+
+        double w_b = 0.0;
+        if(active)
+        {
+            const size_t bp_base = static_cast<size_t>(T.abd_tree_slot_bp[idx]) * 144 + ty * 12;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                w_b += W.abd_bsr_val[bidx(bp_base + c, e, Bs)] * s_z[p][c][tx];
+        }
+        s_v[ty][tx] = w_b;
+        __syncthreads();
+
+        if(active)
+        {
+            const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+            double       corr  = 0.0;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                corr += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+            s_z[b][ty][tx] -= corr;
+        }
+        __syncthreads();
+    }
+
+    if(active)
+    {
+        for(int b = 0; b < T.abd_body_num; ++b)
+            W.cg_z[bidx(b * 12 + ty, e, Bs)] = s_z[b][ty][tx];
+    }
+}
+
+// Fast Shared-Memory Resident dim3(8, 12) ABD SBSGS Preconditioner for articulated robots (<= 40 bodies, STACK: 0!)
+__global__ void k_pcg_apply_abd_sbsgs_smem(DeviceSceneTemplate T,
+                                           DeviceWorldState    W,
+                                           const int*          envs,
+                                           int                 n_envs,
+                                           bool                is_init)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_z[MAX_SMEM_ABD_BODIES][12][9];
+    __shared__ double s_v[12][9];
+
+    const int  tx     = threadIdx.x;  // 0..7 (8 worlds per block -> 64-byte FP64 coalesced, 4x more SMs!)
+    const int  ty     = threadIdx.y;  // 0..11 (DOF row inside 12x12 ABD block)
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const bool active = (e >= 0 && (is_init || !W.cg_converged[e]));
+    const int  Bs     = W.B_stride;
+
+    // Forward sweep: (D + L) u = r (entirely resident in s_z with zero inner __syncthreads()!)
+    for(int b = 0; b < T.abd_body_num; ++b)
+    {
+        const bool fixed_b = (T.abd_is_fixed[b] != 0);
+        double     val     = 0.0;
+        if(active)
+        {
+            val = is_init ? W.rhs_grad[bidx(b * 12 + ty, e, Bs)]
+                          : W.cg_r[bidx(b * 12 + ty, e, Bs)];
+            if(is_init)
+            {
+                W.cg_x[bidx(b * 12 + ty, e, Bs)] = 0.0;
+                W.cg_r[bidx(b * 12 + ty, e, Bs)] = val;
+            }
+            if(!fixed_b)
+            {
+                const int r_beg = T.abd_bsr_row_ptr[b];
+                const int r_end = T.abd_bsr_row_ptr[b + 1];
+                for(int s = r_beg; s < r_end; ++s)
+                {
+                    const int col_b = T.abd_bsr_col_idx[s];
+                    if(col_b >= b) break;
+                    if(T.abd_is_fixed[col_b]) continue;
+                    double       sub  = 0.0;
+                    const size_t base = static_cast<size_t>(s) * 144 + ty * 12;
+#pragma unroll
+                    for(int c = 0; c < 12; ++c)
+                        sub += W.abd_bsr_val[bidx(base + c, e, Bs)] * s_z[col_b][c][tx];
+                    val -= sub;
+                }
+            }
+        }
+
+        s_v[ty][tx] = val;
+        __syncthreads();
+
+        double z_b = 0.0;
+        if(active && !fixed_b)
+        {
+            const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                z_b += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+        }
+        s_z[b][ty][tx] = z_b;
+        __syncthreads();
+    }
+
+    // Backward sweep: z_b = u_b - D_b^{-1} sum_{col_b > b} A_{b, col_b} z_{col_b}
+    for(int b = T.abd_body_num - 1; b >= 0; --b)
+    {
+        if(T.abd_is_fixed[b]) continue;
+        double    sum_u     = 0.0;
+        bool      has_upper = false;
+        const int r_beg     = T.abd_bsr_row_ptr[b];
+        const int r_end     = T.abd_bsr_row_ptr[b + 1];
+        for(int s = r_beg; s < r_end; ++s)
+        {
+            const int col_b = T.abd_bsr_col_idx[s];
+            if(col_b <= b || T.abd_is_fixed[col_b]) continue;
+            has_upper = true;
+            if(active)
+            {
+                const size_t base = static_cast<size_t>(s) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    sum_u += W.abd_bsr_val[bidx(base + c, e, Bs)] * s_z[col_b][c][tx];
+            }
+        }
+        if(has_upper)
+        {
+            s_v[ty][tx] = sum_u;
+            __syncthreads();
+            if(active)
+            {
+                double       corr  = 0.0;
+                const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    corr += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+                s_z[b][ty][tx] -= corr;
+            }
+            __syncthreads();
+        }
+    }
+
+    if(active)
+    {
+        for(int b = 0; b < T.abd_body_num; ++b)
+            W.cg_z[bidx(b * 12 + ty, e, Bs)] = s_z[b][ty][tx];
+    }
+}
+
 // Cooperative 12-warp dim3(32, 12) ABD Symmetric Block Gauss-Seidel preconditioner (STACK: 0!)
 __global__ void k_pcg_apply_abd_sbsgs(DeviceSceneTemplate T,
                                       DeviceWorldState    W,
@@ -3772,7 +4885,7 @@ __global__ void k_pcg_apply_abd_diag(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
-    if(!is_init && W.cg_converged[e]) return;
+    if(e < 0 || (!is_init && W.cg_converged[e])) return;
     const int Bs = W.B_stride;
 
     for(int b = blockIdx.y * blockDim.y + threadIdx.y;
@@ -4007,7 +5120,7 @@ __global__ void k_pcg_prolong_coarse_mas(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
-    if(!is_init && W.cg_converged[e]) return;
+    if(e < 0 || (!is_init && W.cg_converged[e])) return;
     const int Bs      = W.B_stride;
     const int abd_off = 12 * T.abd_body_num;
 
@@ -4073,6 +5186,7 @@ __global__ void k_pcg_rz_finalize(DeviceSceneTemplate T,
     const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e  = envs[ai];
+    if(e < 0) return;
     const int Bs = W.B_stride;
 
     double rz = 0.0;
@@ -4117,7 +5231,7 @@ __global__ void k_pcg_update_p(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
-    if(W.cg_converged[e]) return;
+    if(e < 0 || W.cg_converged[e]) return;
     const int Bs = W.B_stride;
 
     if(is_init)
@@ -4142,7 +5256,7 @@ __global__ void k_pcg_bsr_spmv_and_lift(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
-    if(W.cg_converged[e]) return;
+    if(e < 0 || W.cg_converged[e]) return;
     const int Bs      = W.B_stride;
     const int abd_off = 12 * T.abd_body_num;
 
@@ -4245,7 +5359,7 @@ __global__ void k_pcg_lowrank_dots(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
-    if(W.cg_converged[e]) return;
+    if(e < 0 || W.cg_converged[e]) return;
     const int n_lr = W.lr_count[e];
     if(n_lr <= 0) return;
     const int Bs = W.B_stride;
@@ -4291,47 +5405,92 @@ __global__ void k_pcg_lowrank_dots(DeviceSceneTemplate T,
 }
 
 // Matrix-free Hybrid SpMV Part B2: Per-ABD-DOF + per-FEM-vert pre-folded Block-CSR gather (STACK: 0!)
+// Cooperative 32-lane strided ABD low-rank contact SpMV pullback (32x parallelism + 12x fewer index/dot loads, 0-ULP C1, STACK: 0!)
+__global__ void k_pcg_lowrank_abd_pullback(DeviceSceneTemplate T,
+                                           DeviceWorldState    W,
+                                           const int*          envs,
+                                           int                 n_envs)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_acc[32][12][9];
+
+    const int tx = threadIdx.x;  // 0..7
+    const int ty = threadIdx.y;  // 0..31
+    const int b  = blockIdx.y;
+    if(b >= T.abd_body_num) return;
+
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const int  Bs     = W.B_stride;
+    const bool active = (e >= 0 && !W.cg_converged[e] && W.lr_count[e] > 0 && !T.abd_is_fixed[b]);
+
+    int beg = 0, end = 0;
+    if(active)
+    {
+        beg = W.lr_blk_ptr[bidx(b, e, Bs)];
+        end = W.lr_blk_ptr[bidx(b + 1, e, Bs)];
+    }
+
+    double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0;
+    double a6 = 0.0, a7 = 0.0, a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0;
+
+    for(int p = beg + ty; p < end; p += 32)
+    {
+        const uint32_t packed = W.lr_blk_entries[bidx(p, e, Bs)];
+        const uint32_t k      = packed >> 2;
+        const double   dot    = W.lr_dot[bidx(k, e, Bs)];
+        if(dot == 0.0) continue;
+        const double*  wbuf   = ((packed & 3u) == 0u) ? W.lr_abd_w0 : W.lr_abd_w1;
+        const size_t   wb     = static_cast<size_t>(k) * 12;
+        a0  += dot * wbuf[bidx(wb + 0,  e, Bs)];
+        a1  += dot * wbuf[bidx(wb + 1,  e, Bs)];
+        a2  += dot * wbuf[bidx(wb + 2,  e, Bs)];
+        a3  += dot * wbuf[bidx(wb + 3,  e, Bs)];
+        a4  += dot * wbuf[bidx(wb + 4,  e, Bs)];
+        a5  += dot * wbuf[bidx(wb + 5,  e, Bs)];
+        a6  += dot * wbuf[bidx(wb + 6,  e, Bs)];
+        a7  += dot * wbuf[bidx(wb + 7,  e, Bs)];
+        a8  += dot * wbuf[bidx(wb + 8,  e, Bs)];
+        a9  += dot * wbuf[bidx(wb + 9,  e, Bs)];
+        a10 += dot * wbuf[bidx(wb + 10, e, Bs)];
+        a11 += dot * wbuf[bidx(wb + 11, e, Bs)];
+    }
+
+    s_acc[ty][0][tx]  = a0;  s_acc[ty][1][tx]  = a1;  s_acc[ty][2][tx]  = a2;  s_acc[ty][3][tx]  = a3;
+    s_acc[ty][4][tx]  = a4;  s_acc[ty][5][tx]  = a5;  s_acc[ty][6][tx]  = a6;  s_acc[ty][7][tx]  = a7;
+    s_acc[ty][8][tx]  = a8;  s_acc[ty][9][tx]  = a9;  s_acc[ty][10][tx] = a10; s_acc[ty][11][tx] = a11;
+    __syncthreads();
+
+    if(ty < 12 && end > beg)
+    {
+        double sum = 0.0;
+#pragma unroll
+        for(int lane = 0; lane < 32; ++lane)
+            sum = __dadd_rn(sum, s_acc[lane][ty][tx]);
+        W.cg_Ap[bidx(b * 12 + ty, e, Bs)] += sum;
+    }
+}
+
+// Per-FEM-vertex deterministic low-rank contact SpMV pullback (STACK: 0!)
 __global__ void k_pcg_lowrank_gather_pullback(DeviceSceneTemplate T,
                                               DeviceWorldState    W,
                                               const int*          envs,
                                               int                 n_envs)
 {
+    if(T.fem_vert_num <= 0) return;
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
-    if(W.cg_converged[e] || W.lr_count[e] <= 0) return;
+    if(e < 0 || W.cg_converged[e] || W.lr_count[e] <= 0) return;
 
-    const int Bs       = W.B_stride;
-    const int abd_off  = 12 * T.abd_body_num;
-    const int total_it = abd_off + T.fem_vert_num;
+    const int Bs      = W.B_stride;
+    const int abd_off = 12 * T.abd_body_num;
 
-    for(int it = blockIdx.y * blockDim.y + threadIdx.y;
-        it < total_it;
-        it += gridDim.y * blockDim.y)
+    for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
+        lv < T.fem_vert_num;
+        lv += gridDim.y * blockDim.y)
     {
-        if(it < abd_off)
         {
-            const int b   = it / 12;
-            const int d   = it % 12;
-            const int beg = W.lr_blk_ptr[bidx(b, e, Bs)];
-            const int end = W.lr_blk_ptr[bidx(b + 1, e, Bs)];
-            if(beg >= end) continue;
-
-            double acc = 0.0;
-            for(int p = beg; p < end; ++p)
-            {
-                const uint32_t packed = W.lr_blk_entries[bidx(p, e, Bs)];
-                const uint32_t k      = packed >> 2;
-                const double   dot    = W.lr_dot[bidx(k, e, Bs)];
-                if(dot == 0.0) continue;
-                const double* wbuf = ((packed & 3u) == 0u) ? W.lr_abd_w0 : W.lr_abd_w1;
-                acc += dot * wbuf[bidx(static_cast<size_t>(k) * 12 + d, e, Bs)];
-            }
-            W.cg_Ap[bidx(it, e, Bs)] += acc;
-        }
-        else
-        {
-            const int lv  = it - abd_off;
             const int blk = T.abd_body_num + lv;
             const int beg = W.lr_blk_ptr[bidx(blk, e, Bs)];
             const int end = W.lr_blk_ptr[bidx(blk + 1, e, Bs)];
@@ -4365,6 +5524,7 @@ __global__ void k_pcg_pAp_finalize(DeviceWorldState W,
     const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
+    if(e < 0) return;
     if(W.cg_converged[e])
     {
         W.cg_pAp[e] = 0.0;
@@ -4396,7 +5556,7 @@ __global__ void k_pcg_update_xr(DeviceSceneTemplate T,
     const int ai = blockIdx.x * 32 + threadIdx.x;
     if(ai >= n_envs) return;
     const int e = envs[ai];
-    if(W.cg_converged[e]) return;
+    if(e < 0 || W.cg_converged[e]) return;
     const int    Bs = W.B_stride;
     const double a  = W.cg_pAp[e];
 
@@ -4475,18 +5635,20 @@ __global__ void k_quarantine_nonfinite_worlds(DeviceSceneTemplate T,
     }
 }
 
-// Reconstruct dx_all from cg_x, quarantine non-finite directions, and check Newton max_move convergence
-__global__ void k_scan_dir_and_max_move(DeviceSceneTemplate T,
-                                        DeviceWorldState    W,
-                                        const int*          envs,
-                                        int                 n_envs)
+// 16-chunk multi-SM parallel dx_all reconstruction, non-finite check, and max_move reduction: Part 1
+__global__ void k_scan_dir_and_max_move_chunks(DeviceSceneTemplate T,
+                                               DeviceWorldState    W,
+                                               const int*          envs,
+                                               int                 n_envs)
 {
-    __shared__ double s_max[8][32];
-    __shared__ int    s_bad[8][32];
+    __shared__ double s_max[16][9];
+    __shared__ int    s_bad[16][9];
 
-    const int tx      = threadIdx.x;
-    const int ty      = threadIdx.y;
-    const int ai      = blockIdx.x * 32 + tx;
+    const int tx      = threadIdx.x;  // 0..7
+    const int ty      = threadIdx.y;  // 0..15
+    const int chunk   = blockIdx.y;   // 0..15
+    const int lane    = chunk * 16 + ty;
+    const int ai      = blockIdx.x * 8 + tx;
     const int e       = (ai < n_envs) ? envs[ai] : -1;
     const int Bs      = W.B_stride;
     const int abd_off = 12 * T.abd_body_num;
@@ -4496,13 +5658,13 @@ __global__ void k_scan_dir_and_max_move(DeviceSceneTemplate T,
 
     if(e >= 0)
     {
-        for(int i = ty; i < T.total_dofs; i += 8)
+        for(int i = lane; i < T.total_dofs; i += 256)
         {
             if(!isfinite(W.cg_x[bidx(i, e, Bs)]))
                 bad = 1;
         }
 
-        for(int v = ty; v < T.num_verts; v += 8)
+        for(int v = lane; v < T.num_verts; v += 256)
         {
             double3 dv = make_double3(0.0, 0.0, 0.0);
             if(v < T.abd_vert_num)
@@ -4546,27 +5708,52 @@ __global__ void k_scan_dir_and_max_move(DeviceSceneTemplate T,
         int    any_bad = 0;
         double gmax2   = 0.0;
 #pragma unroll
-        for(int k = 0; k < 8; ++k)
+        for(int k = 0; k < 16; ++k)
         {
             any_bad |= s_bad[k][tx];
             if(s_max[k][tx] > gmax2) gmax2 = s_max[k][tx];
         }
-        if(any_bad)
-        {
-            W.dir_nonfinite[e] = 1;
-            W.quarantined[e]   = 1;
-            W.status[e]        = 3;
-            W.step_done_now[e] = 0;
-        }
+        W.energy_part[bidx(16 + chunk, e, Bs)] = gmax2;
+        W.energy_inf[bidx(chunk, e, Bs)]       = any_bad;
+    }
+}
+
+// Part 2: finalize max_move and quarantine check across 16 chunks
+__global__ void k_scan_dir_and_max_move_finalize(DeviceSceneTemplate T,
+                                                 DeviceWorldState    W,
+                                                 const int*          envs,
+                                                 int                 n_envs)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e  = envs[ai];
+    const int Bs = W.B_stride;
+
+    int    any_bad = 0;
+    double gmax2   = 0.0;
+#pragma unroll
+    for(int c = 0; c < 16; ++c)
+    {
+        any_bad |= W.energy_inf[bidx(c, e, Bs)];
+        const double v = W.energy_part[bidx(16 + c, e, Bs)];
+        if(v > gmax2) gmax2 = v;
+    }
+
+    if(any_bad)
+    {
+        W.dir_nonfinite[e] = 1;
+        W.quarantined[e]   = 1;
+        W.status[e]        = 3;
+        W.step_done_now[e] = 0;
+    }
+    else
+    {
+        const double mm = sqrt(gmax2);
+        W.max_move[e]   = mm;
+        if(W.newton_iter[e] >= 1 && mm <= T.newton_disp_tol)
+            W.step_done_now[e] = 1;
         else
-        {
-            const double mm = sqrt(gmax2);
-            W.max_move[e]   = mm;
-            if(W.newton_iter[e] >= 1 && mm <= T.newton_disp_tol)
-                W.step_done_now[e] = 1;
-            else
-                W.step_done_now[e] = 0;
-        }
+            W.step_done_now[e] = 0;
     }
 }
 
@@ -4901,13 +6088,13 @@ __global__ void k_ccd_finalize_alpha(DeviceWorldState W,
     }
 }
 
-// Apply trial step x = x_temp - alpha * cg_x and reconstruct x_all for trial DCD + E1
+// Apply trial step x = x_temp - alpha * cg_x (x_all reconstructed in parallel via k_reconstruct_x_all!)
 __global__ void k_apply_trial_step(DeviceSceneTemplate T,
                                    DeviceWorldState    W,
                                    const int*          envs,
                                    int                 n_envs)
 {
-    const int ai = blockIdx.x * 32 + threadIdx.x;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int    e       = envs[ai];
     const int    Bs      = W.B_stride;
@@ -4928,7 +6115,6 @@ __global__ void k_apply_trial_step(DeviceSceneTemplate T,
             xn.z -= a * W.cg_x[bidx(abd_off + lv * 3 + 2, e, Bs)];
         }
         st_vec3(W.fem_x, lv, e, Bs, xn);
-        st_vec3(W.x_all, gv, e, Bs, xn);
     }
 
     for(int b = blockIdx.y * blockDim.y + threadIdx.y;
@@ -4943,15 +6129,6 @@ __global__ void k_apply_trial_step(DeviceSceneTemplate T,
             qn                = qt - a * dq;
         }
         st_q12(W.abd_q, b, e, Bs, qn);
-
-        const int v_beg = T.abd_body_v_off[b];
-        const int v_end = T.abd_body_v_off[b + 1];
-        for(int v = v_beg; v < v_end; ++v)
-        {
-            const double3 xb = T.abd_point_xbar[v];
-            const Vector3 pw = ABDJacobi(Vector3(xb.x, xb.y, xb.z)) * qn;
-            st_vec3(W.x_all, v, e, Bs, make_double3(pw.x(), pw.y(), pw.z()));
-        }
     }
 }
 
@@ -4961,7 +6138,7 @@ __global__ void k_revert_to_ls_temp(DeviceSceneTemplate T,
                                     const int*          envs,
                                     int                 n_envs)
 {
-    const int ai = blockIdx.x * 32 + threadIdx.x;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if(ai >= n_envs) return;
     const int e  = envs[ai];
     const int Bs = W.B_stride;
@@ -4970,25 +6147,13 @@ __global__ void k_revert_to_ls_temp(DeviceSceneTemplate T,
         lv < T.fem_vert_num;
         lv += gridDim.y * blockDim.y)
     {
-        const int     gv = T.fem_vert_offset + lv;
-        const double3 xt = ld_vec3(W.fem_x_temp, lv, e, Bs);
-        st_vec3(W.fem_x, lv, e, Bs, xt);
-        st_vec3(W.x_all, gv, e, Bs, xt);
+        st_vec3(W.fem_x, lv, e, Bs, ld_vec3(W.fem_x_temp, lv, e, Bs));
     }
     for(int b = blockIdx.y * blockDim.y + threadIdx.y;
         b < T.abd_body_num;
         b += gridDim.y * blockDim.y)
     {
-        const Vector12 qt = ld_q12(W.abd_q_temp, b, e, Bs);
-        st_q12(W.abd_q, b, e, Bs, qt);
-        const int v_beg = T.abd_body_v_off[b];
-        const int v_end = T.abd_body_v_off[b + 1];
-        for(int v = v_beg; v < v_end; ++v)
-        {
-            const double3 xb = T.abd_point_xbar[v];
-            const Vector3 pw = ABDJacobi(Vector3(xb.x, xb.y, xb.z)) * qt;
-            st_vec3(W.x_all, v, e, Bs, make_double3(pw.x(), pw.y(), pw.z()));
-        }
+        st_q12(W.abd_q, b, e, Bs, ld_q12(W.abd_q_temp, b, e, Bs));
     }
     if(blockIdx.y == 0 && threadIdx.y == 0)
     {
@@ -4998,22 +6163,24 @@ __global__ void k_revert_to_ls_temp(DeviceSceneTemplate T,
     }
 }
 
-// Deterministic dim3(32, 8) per-world total Incremental Potential evaluation (E0 or E1)
-__global__ void k_eval_total_energy(DeviceSceneTemplate T,
-                                    DeviceWorldState    W,
-                                    const int*          envs,
-                                    int                 n_envs,
-                                    bool                is_trial)
+// 16-chunk multi-SM deterministic Incremental Potential evaluation (256 threads/world across 16..256 SMs, STACK: 0!)
+__global__ void k_eval_total_energy_chunks(DeviceSceneTemplate T,
+                                           DeviceWorldState    W,
+                                           const int*          envs,
+                                           int                 n_envs,
+                                           bool                is_trial)
 {
-    __shared__ double s_e[8][32];
-    __shared__ double s_d2[8][32];
-    __shared__ int    s_inf[8][32];
+    __shared__ double s_e[16][9];
+    __shared__ double s_d2[16][9];
+    __shared__ int    s_inf[16][9];
 
-    const int tx = threadIdx.x;
-    const int ty = threadIdx.y;
-    const int ai = blockIdx.x * 32 + tx;
-    const int e  = (ai < n_envs) ? envs[ai] : -1;
-    const int Bs = W.B_stride;
+    const int tx    = threadIdx.x;  // 0..7
+    const int ty    = threadIdx.y;  // 0..15
+    const int chunk = blockIdx.y;   // 0..15
+    const int lane  = chunk * 16 + ty;
+    const int ai    = blockIdx.x * 8 + tx;
+    const int e     = (ai < n_envs) ? envs[ai] : -1;
+    const int Bs    = W.B_stride;
 
     double esum = 0.0;
     double md2  = 1.0e30;
@@ -5028,7 +6195,7 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
         if(is_trial && T.has_ground)
         {
             const double3 nrm = T.ground_normal;
-            for(int sv_i = ty; sv_i < T.num_surf_verts; sv_i += 8)
+            for(int sv_i = lane; sv_i < T.num_surf_verts; sv_i += 256)
             {
                 const uint32_t vid = T.surf_verts[sv_i];
                 const int      bid = T.point_id_to_body_id[vid];
@@ -5046,7 +6213,7 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
         }
 
         // 2. FEM kinetic energy
-        for(int lv = ty; lv < T.fem_vert_num; lv += 8)
+        for(int lv = lane; lv < T.fem_vert_num; lv += 256)
         {
             const int gv = T.fem_vert_offset + lv;
             if(T.boundary_type[gv] != 0) continue;
@@ -5058,7 +6225,7 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
         }
 
         // 3. ABD kinetic + orthogonality shape energy
-        for(int b = ty; b < T.abd_body_num; b += 8)
+        for(int b = lane; b < T.abd_body_num; b += 256)
         {
             if(T.abd_is_fixed[b]) continue;
             const Vector12            q    = ld_q12(W.abd_q, b, e, Bs);
@@ -5070,21 +6237,21 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
         }
 
         // 4. ABD joint constraints & drives
-        for(int jid = ty; jid < T.num_joints; jid += 8)
+        for(int jid = lane; jid < T.num_joints; jid += 256)
         {
             const JointConstraintGPUData jnt = T.joints[jid];
             const Vector12               qp  = ld_q12(W.abd_q, jnt.parent_body_id, e, Bs);
             const Vector12               qc  = ld_q12(W.abd_q, jnt.child_body_id, e, Bs);
             esum += joint_constraint_energy(jnt, qp, qc, T.joint_strength_ratio);
         }
-        for(int rid = ty; rid < T.num_rev_drives; rid += 8)
+        for(int rid = lane; rid < T.num_rev_drives; rid += 256)
         {
             const RevoluteDrivingGPUData drv = get_rev_drive_env(T, W, rid, e);
             const Vector12               qp  = ld_q12(W.abd_q, drv.parent_body_id, e, Bs);
             const Vector12               qc  = ld_q12(W.abd_q, drv.child_body_id, e, Bs);
             esum += revolute_driving_energy(drv, qp, qc) + revolute_limit_energy(drv, qp, qc);
         }
-        for(int pjid = ty; pjid < T.num_pris_joints; pjid += 8)
+        for(int pjid = lane; pjid < T.num_pris_joints; pjid += 256)
         {
             const PrismaticJointGPUData pj = get_pris_joint_env(T, W, pjid, e);
             const Vector12              qp = ld_q12(W.abd_q, pj.parent_body_id, e, Bs);
@@ -5094,7 +6261,7 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
                                  + T.abd_scalar_mass[pj.child_body_id]);
             esum += prismatic_constraint_energy(pj, qp, qc, K);
         }
-        for(int pdid = ty; pdid < T.num_pris_drives; pdid += 8)
+        for(int pdid = lane; pdid < T.num_pris_drives; pdid += 256)
         {
             const PrismaticDrivingGPUData drv = get_pris_drive_env(T, W, pdid, e);
             const Vector12                qp  = ld_q12(W.abd_q, drv.parent_body_id, e, Bs);
@@ -5104,7 +6271,7 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
 
         // 5. Volumetric SNK1 FEM tets (scaled by dt^2)
         double e_elas = 0.0;
-        for(int tid = ty; tid < T.num_fem_tets; tid += 8)
+        for(int tid = lane; tid < T.num_fem_tets; tid += 256)
         {
             const uint4   tet = T.fem_tets[tid];
             const double3 p0  = ld_vec3(W.x_all, tet.x, e, Bs);
@@ -5127,8 +6294,8 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
             e_elas += 0.5 * (lr * (I2 - 3.0) + vr * Jminus1 * Jminus1) * T.fem_vol[tid];
         }
 
-        // 6. Cloth Baraff-Witkin shell triangles & quadratic bending hinges (scaled by dt^2)
-        for(int tid = ty; tid < T.num_tris; tid += 8)
+        // 6. Cloth Baraff-Witkin shell triangles & bending hinges (scaled by dt^2)
+        for(int tid = lane; tid < T.num_tris; tid += 256)
         {
             const uint3   tri     = T.tris[tid];
             const double3 vloc[3] = {ld_vec3(W.x_all, tri.x, e, Bs),
@@ -5142,9 +6309,9 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
                                                        T.cloth_shear_stiff,
                                                        T.strain_rate);
         }
-        if(T.quad_bending_Q && T.bend_stiff > 0.0)
+        if(T.bend_stiff > 0.0 && (T.quad_bending_Q || T.use_dihedral_bending))
         {
-            for(int hid = ty; hid < T.num_hinges; hid += 8)
+            for(int hid = lane; hid < T.num_hinges; hid += 256)
             {
                 const uint2 adj = T.tri_edge_adj[hid];
                 if(adj.y == static_cast<uint32_t>(-1)) continue;
@@ -5153,21 +6320,36 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
                                       ld_vec3(W.x_all, ed.y, e, Bs),
                                       ld_vec3(W.x_all, adj.x, e, Bs),
                                       ld_vec3(W.x_all, adj.y, e, Bs)};
-                const double  len  = __GEIGEN__::__norm(
-                    __GEIGEN__::__minus(T.rest_vertices[ed.x], T.rest_vertices[ed.y]));
-                const Eigen::Matrix4d Q = T.quad_bending_Q[hid];
-                double                qsum = 0.0;
-                for(int i = 0; i < 4; ++i)
-                    for(int j = 0; j < 4; ++j)
-                        qsum += Q(i, j) * (x[i].x * x[j].x + x[i].y * x[j].y + x[i].z * x[j].z);
-                e_elas += 0.5 * T.bend_stiff * len * qsum;
+                if(T.use_dihedral_bending && T.hinge_rest_theta && T.hinge_ds_weight)
+                {
+                    double  th = 0.0;
+                    double3 dg0, dg1, dg2, dg3;
+                    if(eval_dihedral_angle_and_grad(x[0], x[1], x[2], x[3], th, false, dg0, dg1, dg2, dg3))
+                    {
+                        constexpr double TWO_PI = 2.0 * 3.14159265358979323846;
+                        double           dth    = th - T.hinge_rest_theta[hid];
+                        dth                     = dth - TWO_PI * round(dth / TWO_PI);
+                        e_elas += T.hinge_ds_weight[hid] * T.bend_stiff * dth * dth;
+                    }
+                }
+                else
+                {
+                    const double len = __GEIGEN__::__norm(
+                        __GEIGEN__::__minus(T.rest_vertices[ed.x], T.rest_vertices[ed.y]));
+                    const Eigen::Matrix4d Q    = T.quad_bending_Q[hid];
+                    double                qsum = 0.0;
+                    for(int i = 0; i < 4; ++i)
+                        for(int j = 0; j < 4; ++j)
+                            qsum += Q(i, j) * (x[i].x * x[j].x + x[i].y * x[j].y + x[i].z * x[j].z);
+                    e_elas += 0.5 * T.bend_stiff * len * qsum;
+                }
             }
         }
         esum += dt2 * e_elas;
 
         // 7. Surface-surface RANK=2 IPC barrier energy
         const int n_dcd = W.dcd_count[e];
-        for(int idx = ty; idx < n_dcd; idx += 8)
+        for(int idx = lane; idx < n_dcd; idx += 256)
         {
             const int4 M    = W.dcd_pairs[bidx(idx, e, Bs)];
             double     dis2 = T.dHat;
@@ -5204,7 +6386,7 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
         // 8. Ground RANK=1 IPC barrier energy
         const int     ng  = W.gp_count[e];
         const double3 nrm = T.ground_normal;
-        for(int i = ty; i < ng; i += 8)
+        for(int i = lane; i < ng; i += 256)
         {
             const uint32_t vid  = W.gp_verts[bidx(i, e, Bs)];
             const double3  p    = ld_vec3(W.x_all, vid, e, Bs);
@@ -5223,18 +6405,19 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
         // 9. Lagged surface-surface friction energy
         const double eps2 = T.fDhat * dt2;
         const double eps  = sqrt(eps2);
-        if(T.friction_rate > 0.0)
+        if(has_surf_friction(T))
         {
             const int n_fric = W.fric_count[e];
             auto      vdiff  = [&](uint32_t v) -> double3 {
                 return __GEIGEN__::__minus(ld_vec3(W.x_all, v, e, Bs),
                                            ld_vec3(W.x_prev_all, v, e, Bs));
             };
-            for(int idx = ty; idx < n_fric; idx += 8)
+            for(int idx = lane; idx < n_fric; idx += 256)
             {
                 const int4                   M     = W.fric_pairs[bidx(idx, e, Bs)];
                 const double                 lastH = W.fric_lastH[bidx(idx, e, Bs)];
-                if(lastH <= 0.0) continue;
+                const double                 mu    = get_pair_mu(T, M);
+                if(lastH <= 0.0 || mu <= 0.0) continue;
                 const double2                dc = W.fric_distCoord[bidx(idx, e, Bs)];
                 const __GEIGEN__::Matrix3x2d tb = W.fric_tanBasis[bidx(idx, e, Bs)];
                 double3                      relDX3D = make_double3(0.0, 0.0, 0.0);
@@ -5276,19 +6459,20 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
                     f0 = sqrt(r2);
                 else
                     bfric::f0_SF(r2, eps, f0);
-                esum += T.friction_rate * lastH * f0;
+                esum += mu * lastH * f0;
             }
         }
 
         // 10. Lagged ground friction energy
-        if(T.gd_friction_rate > 0.0)
+        if(has_gd_friction(T))
         {
             const int ngf = W.fric_gd_count[e];
-            for(int i = ty; i < ngf; i += 8)
+            for(int i = lane; i < ngf; i += 256)
             {
                 const uint32_t vid   = W.fric_gd_verts[bidx(i, e, Bs)];
                 const double   lastH = W.fric_gd_lastH[bidx(i, e, Bs)];
-                if(lastH <= 0.0) continue;
+                const double   mu_gd = get_vert_gd_mu(T, vid);
+                if(lastH <= 0.0 || mu_gd <= 0.0) continue;
                 const double3 vd = __GEIGEN__::__minus(ld_vec3(W.x_all, vid, e, Bs),
                                                        ld_vec3(W.x_prev_all, vid, e, Bs));
                 const double3 vp = __GEIGEN__::__minus(
@@ -5296,7 +6480,7 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
                 const double vp2 = __GEIGEN__::__squaredNorm(vp);
                 const double egf = (vp2 > eps2) ? (lastH * (sqrt(vp2) - 0.5 * eps))
                                                 : (lastH * 0.5 * vp2 / eps);
-                esum += T.gd_friction_rate * egf;
+                esum += mu_gd * egf;
             }
         }
 
@@ -5311,26 +6495,54 @@ __global__ void k_eval_total_energy(DeviceSceneTemplate T,
 
     if(ty == 0 && e >= 0 && (is_trial || !W.e0_valid[e]) && (W.overflow_mask[e] & 1) == 0)
     {
-        double tot_e  = 0.0;
-        double min_d2 = 1.0e30;
-        int    any_in = 0;
+        double c_e  = 0.0;
+        double c_d2 = 1.0e30;
+        int    c_in = 0;
 #pragma unroll
-        for(int k = 0; k < 8; ++k)
+        for(int k = 0; k < 16; ++k)
         {
-            tot_e = __dadd_rn(tot_e, s_e[k][tx]);
-            if(s_d2[k][tx] < min_d2) min_d2 = s_d2[k][tx];
-            any_in |= s_inf[k][tx];
+            c_e = __dadd_rn(c_e, s_e[k][tx]);
+            if(s_d2[k][tx] < c_d2) c_d2 = s_d2[k][tx];
+            c_in |= s_inf[k][tx];
         }
-        if(is_trial)
-        {
-            W.E1[e]        = (any_in || !isfinite(tot_e)) ? INFINITY : tot_e;
-            W.min_dist2[e] = min_d2;
-        }
-        else
-        {
-            W.E0[e]       = (any_in || !isfinite(tot_e)) ? INFINITY : tot_e;
-            W.e0_valid[e] = 1;
-        }
+        W.energy_part[bidx(chunk, e, Bs)]      = c_e;
+        W.energy_part[bidx(16 + chunk, e, Bs)] = c_d2;
+        W.energy_inf[bidx(chunk, e, Bs)]       = c_in;
+    }
+}
+
+// Deterministic c = 0..15 chunk reduction into E0 or E1 (0-ULP C1!)
+__global__ void k_eval_total_energy_finalize(DeviceWorldState W,
+                                             const int*       envs,
+                                             int              n_envs,
+                                             bool             is_trial)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(!(is_trial || !W.e0_valid[e]) || (W.overflow_mask[e] & 1) != 0) return;
+
+    const int Bs     = W.B_stride;
+    double    tot_e  = 0.0;
+    double    min_d2 = 1.0e30;
+    int       any_in = 0;
+#pragma unroll
+    for(int c = 0; c < 16; ++c)
+    {
+        tot_e = __dadd_rn(tot_e, W.energy_part[bidx(c, e, Bs)]);
+        const double d2 = W.energy_part[bidx(16 + c, e, Bs)];
+        if(d2 < min_d2) min_d2 = d2;
+        any_in |= W.energy_inf[bidx(c, e, Bs)];
+    }
+    if(is_trial)
+    {
+        W.E1[e]        = (any_in || !isfinite(tot_e)) ? INFINITY : tot_e;
+        W.min_dist2[e] = min_d2;
+    }
+    else
+    {
+        W.E0[e]       = (any_in || !isfinite(tot_e)) ? INFINITY : tot_e;
+        W.e0_valid[e] = 1;
     }
 }
 
@@ -5743,6 +6955,2217 @@ __global__ void k_import_single_env_abd_q(DeviceSceneTemplate T,
     }
 }
 
+// ============================================================================
+// 5b. v0.10.0 RL Zero-Copy Views, GPU Controls, FK State Takeover, & FP32 PCG
+// ============================================================================
+
+__device__ __forceinline__ int read_env_id(const void* d_ids, int idx, bool is_i64)
+{
+    if(!d_ids) return idx;
+    return is_i64 ? static_cast<int>(static_cast<const int64_t*>(d_ids)[idx])
+                  : static_cast<const int32_t*>(d_ids)[idx];
+}
+
+// Scalar-register 5-step Higham polar decomposition R = polar(F) in SO(3) (STACK: 0!)
+__device__ __forceinline__ void mat3_polar_higham5(double  f00, double  f01, double  f02,
+                                                   double  f10, double  f11, double  f12,
+                                                   double  f20, double  f21, double  f22,
+                                                   double& r00, double& r01, double& r02,
+                                                   double& r10, double& r11, double& r12,
+                                                   double& r20, double& r21, double& r22)
+{
+    r00 = f00; r01 = f01; r02 = f02;
+    r10 = f10; r11 = f11; r12 = f12;
+    r20 = f20; r21 = f21; r22 = f22;
+
+#pragma unroll
+    for(int it = 0; it < 5; ++it)
+    {
+        const double c00 = r11 * r22 - r12 * r21;
+        const double c01 = r12 * r20 - r10 * r22;
+        const double c02 = r10 * r21 - r11 * r20;
+        const double det = r00 * c00 + r01 * c01 + r02 * c02;
+        if(!isfinite(det) || fabs(det) < 1.0e-12)
+        {
+            r00 = 1.0; r01 = 0.0; r02 = 0.0;
+            r10 = 0.0; r11 = 1.0; r12 = 0.0;
+            r20 = 0.0; r21 = 0.0; r22 = 1.0;
+            return;
+        }
+        const double inv_det = 1.0 / det;
+        const double c10 = r02 * r21 - r01 * r22;
+        const double c11 = r00 * r22 - r02 * r20;
+        const double c12 = r01 * r20 - r00 * r21;
+        const double c20 = r01 * r12 - r02 * r11;
+        const double c21 = r02 * r10 - r00 * r12;
+        const double c22 = r00 * r11 - r01 * r10;
+
+        // Cofactor matrix / det IS R^{-T}!
+        r00 = 0.5 * (r00 + c00 * inv_det);
+        r01 = 0.5 * (r01 + c01 * inv_det);
+        r02 = 0.5 * (r02 + c02 * inv_det);
+        r10 = 0.5 * (r10 + c10 * inv_det);
+        r11 = 0.5 * (r11 + c11 * inv_det);
+        r12 = 0.5 * (r12 + c12 * inv_det);
+        r20 = 0.5 * (r20 + c20 * inv_det);
+        r21 = 0.5 * (r21 + c21 * inv_det);
+        r22 = 0.5 * (r22 + c22 * inv_det);
+    }
+    if(r00 * (r11 * r22 - r12 * r21) + r01 * (r12 * r20 - r10 * r22)
+       + r02 * (r10 * r21 - r11 * r20) < 0.0)
+    {
+        r02 = -r02; r12 = -r12; r22 = -r22;
+    }
+}
+
+__device__ __forceinline__ void mat3_to_quat_wxyz(double r00, double r01, double r02,
+                                                  double r10, double r11, double r12,
+                                                  double r20, double r21, double r22,
+                                                  float& qw, float& qx, float& qy, float& qz)
+{
+    double       w, x, y, z;
+    const double tr = r00 + r11 + r22;
+    if(tr > 0.0)
+    {
+        const double s = sqrt(tr + 1.0) * 2.0;
+        w = 0.25 * s;
+        x = (r21 - r12) / s;
+        y = (r02 - r20) / s;
+        z = (r10 - r01) / s;
+    }
+    else if(r00 > r11 && r00 > r22)
+    {
+        const double s = sqrt(1.0 + r00 - r11 - r22) * 2.0;
+        w = (r21 - r12) / s;
+        x = 0.25 * s;
+        y = (r01 + r10) / s;
+        z = (r02 + r20) / s;
+    }
+    else if(r11 > r22)
+    {
+        const double s = sqrt(1.0 + r11 - r00 - r22) * 2.0;
+        w = (r02 - r20) / s;
+        x = (r01 + r10) / s;
+        y = 0.25 * s;
+        z = (r12 + r21) / s;
+    }
+    else
+    {
+        const double s = sqrt(1.0 + r22 - r00 - r11) * 2.0;
+        w = (r10 - r01) / s;
+        x = (r02 + r20) / s;
+        y = (r12 + r21) / s;
+        z = 0.25 * s;
+    }
+    const double nrm = rsqrt(fmax(w * w + x * x + y * y + z * z, 1.0e-30));
+    const double sgn = (w < 0.0) ? -nrm : nrm;
+    qw = static_cast<float>(w * sgn);
+    qx = static_cast<float>(x * sgn);
+    qy = static_cast<float>(y * sgn);
+    qz = static_cast<float>(z * sgn);
+}
+
+__device__ __forceinline__ Matrix3x3 quat_wxyz_to_mat3(double w, double x, double y, double z)
+{
+    const double inv = rsqrt(fmax(w * w + x * x + y * y + z * z, 1.0e-30));
+    w *= inv; x *= inv; y *= inv; z *= inv;
+    Matrix3x3 R;
+    R(0, 0) = 1.0 - 2.0 * (y * y + z * z);
+    R(0, 1) = 2.0 * (x * y - z * w);
+    R(0, 2) = 2.0 * (x * z + y * w);
+    R(1, 0) = 2.0 * (x * y + z * w);
+    R(1, 1) = 1.0 - 2.0 * (x * x + z * z);
+    R(1, 2) = 2.0 * (y * z - x * w);
+    R(2, 0) = 2.0 * (x * z - y * w);
+    R(2, 1) = 2.0 * (y * z + x * w);
+    R(2, 2) = 1.0 - 2.0 * (x * x + y * y);
+    return R;
+}
+
+__device__ __forceinline__ Matrix3x3 rodrigues_axis_angle(const Vector3& u, double th)
+{
+    const double c  = cos(th);
+    const double s  = sin(th);
+    const double oc = 1.0 - c;
+    Matrix3x3    R;
+    R(0, 0) = c + u.x() * u.x() * oc;
+    R(0, 1) = u.x() * u.y() * oc - u.z() * s;
+    R(0, 2) = u.x() * u.z() * oc + u.y() * s;
+    R(1, 0) = u.y() * u.x() * oc + u.z() * s;
+    R(1, 1) = c + u.y() * u.y() * oc;
+    R(1, 2) = u.y() * u.z() * oc - u.x() * s;
+    R(2, 0) = u.z() * u.x() * oc - u.y() * s;
+    R(2, 1) = u.z() * u.y() * oc + u.x() * s;
+    R(2, 2) = c + u.z() * u.z() * oc;
+    return R;
+}
+
+__global__ void k_sync_rl_vertices_view(DeviceSceneTemplate T,
+                                        DeviceWorldState    W,
+                                        const int*          metis_to_input,
+                                        float*              out_BxVx3)
+{
+    const int e = blockIdx.x * 32 + threadIdx.x;
+    if(e >= W.B) return;
+    const int Bs = W.B_stride;
+    for(int mv = blockIdx.y * blockDim.y + threadIdx.y;
+        mv < T.num_verts;
+        mv += gridDim.y * blockDim.y)
+    {
+        const int     iv   = metis_to_input ? metis_to_input[mv] : mv;
+        const double3 p    = ld_vec3(W.x_all, mv, e, Bs);
+        const size_t  base = (static_cast<size_t>(e) * T.num_verts + iv) * 3;
+        out_BxVx3[base + 0] = static_cast<float>(p.x);
+        out_BxVx3[base + 1] = static_cast<float>(p.y);
+        out_BxVx3[base + 2] = static_cast<float>(p.z);
+    }
+}
+
+__global__ void k_sync_rl_fem_views(DeviceSceneTemplate T,
+                                    DeviceWorldState    W,
+                                    const int*          metis_to_input,
+                                    float*              out_pos_BxFvx3,
+                                    float*              out_vel_BxFvx3)
+{
+    if(T.fem_vert_num <= 0) return;
+    const int e = blockIdx.x * 32 + threadIdx.x;
+    if(e >= W.B) return;
+    const int Bs = W.B_stride;
+    for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
+        lv < T.fem_vert_num;
+        lv += gridDim.y * blockDim.y)
+    {
+        const int    mv  = T.fem_vert_offset + lv;
+        const int    iv  = metis_to_input ? metis_to_input[mv] : mv;
+        const int    u_l = iv - T.fem_vert_offset;
+        if(u_l < 0 || u_l >= T.fem_vert_num) continue;
+        const double3 p    = ld_vec3(W.fem_x, lv, e, Bs);
+        const double3 v    = ld_vec3(W.fem_v, lv, e, Bs);
+        const size_t  base = (static_cast<size_t>(e) * T.fem_vert_num + u_l) * 3;
+        out_pos_BxFvx3[base + 0] = static_cast<float>(p.x);
+        out_pos_BxFvx3[base + 1] = static_cast<float>(p.y);
+        out_pos_BxFvx3[base + 2] = static_cast<float>(p.z);
+        out_vel_BxFvx3[base + 0] = static_cast<float>(v.x);
+        out_vel_BxFvx3[base + 1] = static_cast<float>(v.y);
+        out_vel_BxFvx3[base + 2] = static_cast<float>(v.z);
+    }
+}
+
+__global__ void k_sync_rl_abd_views(DeviceSceneTemplate T,
+                                    DeviceWorldState    W,
+                                    float*              out_pose_BxNbx7,
+                                    float*              out_vel_BxNbx6)
+{
+    if(T.abd_body_num <= 0) return;
+    const int e = blockIdx.x * 32 + threadIdx.x;
+    if(e >= W.B) return;
+    const int Bs = W.B_stride;
+    for(int b = blockIdx.y * blockDim.y + threadIdx.y;
+        b < T.abd_body_num;
+        b += gridDim.y * blockDim.y)
+    {
+        const Vector12  q   = ld_q12(W.abd_q, b, e, Bs);
+        const Vector12  qv  = ld_q12(W.abd_q_v, b, e, Bs);
+        const Matrix3x3 A   = extract_A(q);
+        const Matrix3x3 dA  = extract_A(qv);
+        const double3   xbr = T.abd_ref_xbar ? T.abd_ref_xbar[b] : make_double3(0.0, 0.0, 0.0);
+        const Vector3   xb(xbr.x, xbr.y, xbr.z);
+
+        const Vector3 pos = q.head<3>() + A * xb;
+        const Vector3 vel = qv.head<3>() + dA * xb;
+
+        Matrix3x3 A0_inv = Matrix3x3::Identity();
+        Matrix3x3 R0     = Matrix3x3::Identity();
+        if(T.abd_A0_inv)
+        {
+            for(int r = 0; r < 3; ++r)
+                for(int c = 0; c < 3; ++c)
+                    A0_inv(r, c) = T.abd_A0_inv[b * 9 + r * 3 + c];
+        }
+        if(T.abd_ref_R0)
+        {
+            for(int r = 0; r < 3; ++r)
+                for(int c = 0; c < 3; ++c)
+                    R0(r, c) = T.abd_ref_R0[b * 9 + r * 3 + c];
+        }
+
+        const Matrix3x3 F  = A * A0_inv;
+        const Matrix3x3 dF = dA * A0_inv;
+        double r00, r01, r02, r10, r11, r12, r20, r21, r22;
+        mat3_polar_higham5(F(0,0), F(0,1), F(0,2),
+                           F(1,0), F(1,1), F(1,2),
+                           F(2,0), F(2,1), F(2,2),
+                           r00, r01, r02, r10, r11, r12, r20, r21, r22);
+        Matrix3x3 Rp;
+        Rp(0,0)=r00; Rp(0,1)=r01; Rp(0,2)=r02;
+        Rp(1,0)=r10; Rp(1,1)=r11; Rp(1,2)=r12;
+        Rp(2,0)=r20; Rp(2,1)=r21; Rp(2,2)=r22;
+
+        const Matrix3x3 Rw = Rp * R0;
+        float qw, qx, qy, qz;
+        mat3_to_quat_wxyz(Rw(0,0), Rw(0,1), Rw(0,2),
+                          Rw(1,0), Rw(1,1), Rw(1,2),
+                          Rw(2,0), Rw(2,1), Rw(2,2),
+                          qw, qx, qy, qz);
+
+        const Matrix3x3 Wmat = dF * Rp.transpose();
+        const double    wx   = 0.5 * (Wmat(2, 1) - Wmat(1, 2));
+        const double    wy   = 0.5 * (Wmat(0, 2) - Wmat(2, 0));
+        const double    wz   = 0.5 * (Wmat(1, 0) - Wmat(0, 1));
+
+        const size_t pbase = (static_cast<size_t>(e) * T.abd_body_num + b) * 7;
+        out_pose_BxNbx7[pbase + 0] = static_cast<float>(pos.x());
+        out_pose_BxNbx7[pbase + 1] = static_cast<float>(pos.y());
+        out_pose_BxNbx7[pbase + 2] = static_cast<float>(pos.z());
+        out_pose_BxNbx7[pbase + 3] = qw;
+        out_pose_BxNbx7[pbase + 4] = qx;
+        out_pose_BxNbx7[pbase + 5] = qy;
+        out_pose_BxNbx7[pbase + 6] = qz;
+
+        const size_t vbase = (static_cast<size_t>(e) * T.abd_body_num + b) * 6;
+        out_vel_BxNbx6[vbase + 0] = static_cast<float>(vel.x());
+        out_vel_BxNbx6[vbase + 1] = static_cast<float>(vel.y());
+        out_vel_BxNbx6[vbase + 2] = static_cast<float>(vel.z());
+        out_vel_BxNbx6[vbase + 3] = static_cast<float>(wx);
+        out_vel_BxNbx6[vbase + 4] = static_cast<float>(wy);
+        out_vel_BxNbx6[vbase + 5] = static_cast<float>(wz);
+    }
+}
+
+__global__ void k_sync_rl_dof_views(DeviceSceneTemplate T,
+                                    DeviceWorldState    W,
+                                    float*              out_pos_BxD,
+                                    float*              out_vel_BxD)
+{
+    const int n_drv = T.num_rev_drives + T.num_pris_drives;
+    if(n_drv <= 0) return;
+    const int e = blockIdx.x * 32 + threadIdx.x;
+    if(e >= W.B) return;
+    const int Bs = W.B_stride;
+
+    for(int d = blockIdx.y * blockDim.y + threadIdx.y;
+        d < n_drv;
+        d += gridDim.y * blockDim.y)
+    {
+        double pos = 0.0;
+        double vel = 0.0;
+        if(d < T.num_rev_drives)
+        {
+            const auto&    drv = T.rev_drives[d];
+            const Vector12 q1  = ld_q12(W.abd_q, drv.parent_body_id, e, Bs);
+            const Vector12 q2  = ld_q12(W.abd_q, drv.child_body_id, e, Bs);
+            const Vector12 qv1 = ld_q12(W.abd_q_v, drv.parent_body_id, e, Bs);
+            const Vector12 qv2 = ld_q12(W.abd_q_v, drv.child_body_id, e, Bs);
+            double         th_rel = 0.0;
+            eval_rev_angle_and_rate(drv, q1, q2, qv1, qv2, th_rel, vel);
+            pos = th_rel + drv.initial_angle_offset;
+        }
+        else
+        {
+            const int                     pi  = d - T.num_rev_drives;
+            const PrismaticDrivingGPUData drv = get_pris_drive_env(T, W, pi, e);
+            const Vector12 q1  = ld_q12(W.abd_q, drv.parent_body_id, e, Bs);
+            const Vector12 q2  = ld_q12(W.abd_q, drv.child_body_id, e, Bs);
+            const Vector12 qv1 = ld_q12(W.abd_q_v, drv.parent_body_id, e, Bs);
+            const Vector12 qv2 = ld_q12(W.abd_q_v, drv.child_body_id, e, Bs);
+            const Vector3  Cp  = ABDJacobi(drv.Cp_bar) * q1;
+            const Vector3  Cq  = ABDJacobi(drv.Cq_bar) * q2;
+            const Vector3  tq  = extract_A(q2) * drv.tq_bar;
+            const Vector3  dCp = ABDJacobi(drv.Cp_bar) * qv1;
+            const Vector3  dCq = ABDJacobi(drv.Cq_bar) * qv2;
+            const Vector3  dtq = extract_A(qv2) * drv.tq_bar;
+            pos = (Cq - Cp).dot(tq);
+            vel = (dCq - dCp).dot(tq) + (Cq - Cp).dot(dtq);
+        }
+        const size_t idx = static_cast<size_t>(e) * n_drv + d;
+        out_pos_BxD[idx] = static_cast<float>(pos);
+        out_vel_BxD[idx] = static_cast<float>(vel);
+    }
+}
+
+template <typename Scalar>
+__global__ void k_import_ctrl_current_gpu(int           B,
+                                          int           Bs,
+                                          int           n_drv,
+                                          const Scalar* src_BxD,
+                                          double*       dst_ctrl,
+                                          double*       dst_qd,
+                                          double*       dst_tau)
+{
+    const int e = blockIdx.x * 32 + threadIdx.x;
+    if(e >= B) return;
+    for(int d = blockIdx.y * blockDim.y + threadIdx.y;
+        d < n_drv;
+        d += gridDim.y * blockDim.y)
+    {
+        dst_ctrl[bidx(d, e, Bs)] = static_cast<double>(src_BxD[static_cast<size_t>(e) * n_drv + d]);
+        if(dst_qd)  dst_qd[bidx(d, e, Bs)]  = 0.0;
+        if(dst_tau) dst_tau[bidx(d, e, Bs)] = 0.0;
+    }
+}
+
+template <typename Scalar>
+__global__ void k_import_pd_targets_gpu(int           B,
+                                        int           Bs,
+                                        int           n_drv,
+                                        const Scalar* src_q_BxD,
+                                        const Scalar* src_qd_BxD,
+                                        const Scalar* src_tau_BxD,
+                                        double*       dst_ctrl,
+                                        double*       dst_qd,
+                                        double*       dst_tau)
+{
+    const int e = blockIdx.x * 32 + threadIdx.x;
+    if(e >= B) return;
+    for(int d = blockIdx.y * blockDim.y + threadIdx.y;
+        d < n_drv;
+        d += gridDim.y * blockDim.y)
+    {
+        const size_t sidx = static_cast<size_t>(e) * n_drv + d;
+        if(src_q_BxD) dst_ctrl[bidx(d, e, Bs)] = static_cast<double>(src_q_BxD[sidx]);
+        if(dst_qd)    dst_qd[bidx(d, e, Bs)]   = src_qd_BxD ? static_cast<double>(src_qd_BxD[sidx]) : 0.0;
+        if(dst_tau)   dst_tau[bidx(d, e, Bs)]  = src_tau_BxD ? static_cast<double>(src_tau_BxD[sidx]) : 0.0;
+    }
+}
+
+template <typename Scalar>
+__global__ void k_import_window_ctrl_gpu(int           K,
+                                         int           B,
+                                         int           Bs,
+                                         int           n_drv,
+                                         const Scalar* src_KxBxD,
+                                         double*       dst_window)
+{
+    const int e = blockIdx.x * 32 + threadIdx.x;
+    if(e >= B) return;
+    const int kd_tot = K * n_drv;
+    for(int kd = blockIdx.y * blockDim.y + threadIdx.y;
+        kd < kd_tot;
+        kd += gridDim.y * blockDim.y)
+    {
+        const int    k   = kd / n_drv;
+        const int    d   = kd % n_drv;
+        const size_t src = (static_cast<size_t>(k) * B + e) * n_drv + d;
+        dst_window[bidx(kd, e, Bs)] = static_cast<double>(src_KxBxD[src]);
+    }
+}
+
+__global__ void k_reset_selected_worlds(DeviceSceneTemplate T,
+                                        DeviceWorldState    W,
+                                        const void*         d_env_ids,
+                                        int                 n_ids,
+                                        bool                ids_are_i64)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_ids) return;
+    const int e = read_env_id(d_env_ids, ai, ids_are_i64);
+    if(e < 0 || e >= W.B) return;
+    const int ty = threadIdx.y;
+    const int Bs = W.B_stride;
+
+    for(int lv = ty; lv < T.fem_vert_num; lv += blockDim.y)
+    {
+        const double3 p = T.init_vertices[T.fem_vert_offset + lv];
+        st_vec3(W.fem_x, lv, e, Bs, p);
+        st_vec3(W.fem_x_prev, lv, e, Bs, p);
+        st_vec3(W.fem_x_tilde, lv, e, Bs, p);
+        st_vec3(W.fem_x_temp, lv, e, Bs, p);
+        st_vec3(W.fem_v, lv, e, Bs, make_double3(0.0, 0.0, 0.0));
+    }
+
+    for(int b = ty; b < T.abd_body_num; b += blockDim.y)
+    {
+        Vector12 q0;
+#pragma unroll
+        for(int d = 0; d < 12; ++d)
+            q0(d) = T.abd_init_q[b * 12 + d];
+        st_q12(W.abd_q, b, e, Bs, q0);
+        st_q12(W.abd_q_prev, b, e, Bs, q0);
+        st_q12(W.abd_q_tilde, b, e, Bs, q0);
+        st_q12(W.abd_q_temp, b, e, Bs, q0);
+        st_q12(W.abd_q_v, b, e, Bs, Vector12::Zero());
+    }
+
+    for(int v = ty; v < T.num_verts; v += blockDim.y)
+    {
+        const double3 p = T.init_vertices[v];
+        st_vec3(W.x_all, v, e, Bs, p);
+        st_vec3(W.x_prev_all, v, e, Bs, p);
+        st_vec3(W.dx_all, v, e, Bs, make_double3(0.0, 0.0, 0.0));
+    }
+
+    if(ty == 0)
+    {
+        for(int i = 0; i < T.num_rev_drives; ++i)
+        {
+            const auto& drv = T.rev_drives[i];
+            W.rev_target_angle[bidx(i, e, Bs)] = drv.target_angle;
+            W.rev_stiffness[bidx(i, e, Bs)]    = drv.stiffness;
+            W.rev_limit_active[bidx(i, e, Bs)] = drv.limit_active;
+        }
+        for(int i = 0; i < T.num_pris_drives; ++i)
+        {
+            const auto& drv = T.pris_drives[i];
+            W.pris_target_dist[bidx(i, e, Bs)] = drv.target_distance;
+            W.pris_stiffness[bidx(i, e, Bs)]   = drv.stiffness;
+        }
+        W.kappa[e]              = 0.0;
+        W.E0[e]                 = 0.0;
+        W.E1[e]                 = 0.0;
+        W.e0_valid[e]           = 0;
+        W.alpha[e]              = 1.0;
+        W.max_move[e]           = 0.0;
+        W.step_k[e]             = 0;
+        W.newton_iter[e]        = 0;
+        W.total_newton_iters[e] = 0;
+        W.need_step_init[e]     = 1;
+        W.step_done_now[e]      = 0;
+        W.status[e]             = 0;
+        W.quarantined[e]        = 0;
+        W.dir_nonfinite[e]      = 0;
+        W.overflow_mask[e]      = 0;
+        W.dcd_count[e]          = 0;
+        W.fric_count[e]         = 0;
+        W.ccd_count[e]          = 0;
+        W.lr_count[e]           = 0;
+        W.gp_count[e]           = 0;
+        W.fric_gd_count[e]      = 0;
+    }
+}
+
+// Stackless GPU kinematic-tree FK + exact Jacobian velocity takeover (uses abd_q_temp & abd_q_tilde as scratch -> STACK: 0!)
+template <typename Scalar>
+__global__ void k_set_articulation_state_fk(DeviceSceneTemplate       T,
+                                            DeviceWorldState          W,
+                                            const void*               d_env_ids,
+                                            int                       n_ids,
+                                            bool                      ids_are_i64,
+                                            bool                      indexed_by_env_id,
+                                            int                       root_body,
+                                            const int*                tree_bodies,
+                                            int                       n_tree_bodies,
+                                            const ArticulationFKStep* fk_steps,
+                                            int                       n_fk_steps,
+                                            const Scalar*             d_root_poses_7,
+                                            const Scalar*             d_root_vels_6,
+                                            const Scalar*             d_dof_pos,
+                                            const Scalar*             d_dof_vel)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_ids) return;
+    const int e = read_env_id(d_env_ids, ai, ids_are_i64);
+    if(e < 0 || e >= W.B || root_body < 0 || root_body >= T.abd_body_num) return;
+
+    const int    Bs    = W.B_stride;
+    const size_t row   = static_cast<size_t>(indexed_by_env_id ? e : ai);
+    const int    n_drv = T.num_rev_drives + T.num_pris_drives;
+
+    // Helper: pack/unpack (t_delta, R_delta) in W.abd_q_temp and (v_O, omega) in W.abd_q_tilde
+    auto store_delta = [&](int b, const Vector3& td, const Matrix3x3& Rd, const Vector3& vO, const Vector3& om) {
+        Vector12 qt;
+        qt(0) = td.x(); qt(1) = td.y(); qt(2) = td.z();
+        qt.segment<3>(3) = Rd.row(0).transpose();
+        qt.segment<3>(6) = Rd.row(1).transpose();
+        qt.segment<3>(9) = Rd.row(2).transpose();
+        st_q12(W.abd_q_temp, b, e, Bs, qt);
+
+        Vector12 qv = Vector12::Zero();
+        qv(0) = vO.x(); qv(1) = vO.y(); qv(2) = vO.z();
+        qv(3) = om.x(); qv(4) = om.y(); qv(5) = om.z();
+        st_q12(W.abd_q_tilde, b, e, Bs, qv);
+    };
+
+    auto load_delta = [&](int b, Vector3& td, Matrix3x3& Rd, Vector3& vO, Vector3& om) {
+        const Vector12 qt = ld_q12(W.abd_q_temp, b, e, Bs);
+        td = qt.head<3>();
+        Rd = extract_A(qt);
+        const Vector12 qv = ld_q12(W.abd_q_tilde, b, e, Bs);
+        vO = qv.head<3>();
+        om = qv.segment<3>(3);
+    };
+
+    // 1. Root body world delta transform & velocity
+    Matrix3x3 R_load = Matrix3x3::Identity();
+    Vector3   t_load = Vector3::Zero();
+    if(T.abd_ref_R0)
+    {
+        for(int r = 0; r < 3; ++r)
+            for(int c = 0; c < 3; ++c)
+                R_load(r, c) = T.abd_ref_R0[root_body * 9 + r * 3 + c];
+    }
+    if(T.abd_t_ref0)
+    {
+        const double3 tl = T.abd_t_ref0[root_body];
+        t_load = Vector3(tl.x, tl.y, tl.z);
+    }
+
+    Matrix3x3 R_delta_root = Matrix3x3::Identity();
+    Vector3   t_delta_root = Vector3::Zero();
+    Vector3   t_des_root   = t_load;
+    if(d_root_poses_7)
+    {
+        const Scalar* rp = d_root_poses_7 + row * 7;
+        t_des_root       = Vector3(static_cast<double>(rp[0]),
+                                   static_cast<double>(rp[1]),
+                                   static_cast<double>(rp[2]));
+        const Matrix3x3 R_des = quat_wxyz_to_mat3(static_cast<double>(rp[3]),
+                                                   static_cast<double>(rp[4]),
+                                                   static_cast<double>(rp[5]),
+                                                   static_cast<double>(rp[6]));
+        R_delta_root = R_des * R_load.transpose();
+        t_delta_root = t_des_root - R_delta_root * t_load;
+    }
+
+    Vector3 omega_root = Vector3::Zero();
+    Vector3 vO_root    = Vector3::Zero();
+    if(d_root_vels_6)
+    {
+        const Scalar* rv = d_root_vels_6 + row * 6;
+        const Vector3 v_ref(static_cast<double>(rv[0]),
+                            static_cast<double>(rv[1]),
+                            static_cast<double>(rv[2]));
+        omega_root = Vector3(static_cast<double>(rv[3]),
+                             static_cast<double>(rv[4]),
+                             static_cast<double>(rv[5]));
+        // v_ref = v_O + omega x (R_delta * t_load)  =>  v_O = v_ref - omega x (R_delta * t_load)
+        vO_root = v_ref - omega_root.cross(R_delta_root * t_load);
+    }
+    store_delta(root_body, t_delta_root, R_delta_root, vO_root, omega_root);
+
+    // 2. Topologically sorted kinematic-tree FK + velocity propagation
+    for(int s = 0; s < n_fk_steps; ++s)
+    {
+        const ArticulationFKStep st = fk_steps[s];
+        Vector3   td_P, vO_P, om_P;
+        Matrix3x3 Rd_P;
+        load_delta(st.parent_body, td_P, Rd_P, vO_P, om_P);
+
+        const Vector3 c0(st.anchor_w0.x, st.anchor_w0.y, st.anchor_w0.z);
+        const Vector3 u0(st.axis_w0.x, st.axis_w0.y, st.axis_w0.z);
+        const Vector3 u_w = Rd_P * u0;
+        const Vector3 c_w = Rd_P * c0 + td_P;
+
+        double q_j  = st.init_offset;
+        double qd_j = 0.0;
+        if(st.drive_idx >= 0 && st.drive_idx < n_drv)
+        {
+            if(d_dof_pos) q_j  = static_cast<double>(d_dof_pos[row * n_drv + st.drive_idx]);
+            if(d_dof_vel) qd_j = static_cast<double>(d_dof_vel[row * n_drv + st.drive_idx]);
+        }
+
+        Matrix3x3 Rd_C;
+        Vector3   td_C, om_C, vO_C;
+        if(st.drive_idx < 0)
+        {
+            // Fixed joint
+            Rd_C = Rd_P;
+            td_C = td_P;
+            om_C = om_P;
+            vO_C = vO_P;
+        }
+        else if(st.is_prismatic)
+        {
+            const double dq = q_j - st.init_offset;
+            Rd_C = Rd_P;
+            td_C = td_P + dq * u_w;
+            om_C = om_P;
+            vO_C = vO_P + qd_j * u_w;
+        }
+        else
+        {
+            const double    dth   = q_j - st.init_offset;
+            const Matrix3x3 R_rot = rodrigues_axis_angle(u_w, dth);
+            Rd_C = R_rot * Rd_P;
+            td_C = c_w - Rd_C * c0;
+            om_C = om_P + qd_j * u_w;
+            const Vector3 v_cj = vO_P + om_P.cross(Rd_P * c0);
+            vO_C               = v_cj - om_C.cross(Rd_C * c0);
+        }
+        store_delta(st.child_body, td_C, Rd_C, vO_C, om_C);
+    }
+
+    // 3. Commit ABD 12-DOF states & reconstruct world vertices x_all / x_prev_all for tree_bodies
+    for(int ti = 0; ti < n_tree_bodies; ++ti)
+    {
+        const int b = tree_bodies[ti];
+        if(b < 0 || b >= T.abd_body_num) continue;
+
+        Vector12 q0;
+#pragma unroll
+        for(int d = 0; d < 12; ++d)
+            q0(d) = T.abd_init_q[b * 12 + d];
+
+        if(T.abd_is_fixed[b])
+        {
+            st_q12(W.abd_q_tilde, b, e, Bs, q0);
+            st_q12(W.abd_q_temp, b, e, Bs, q0);
+            continue;
+        }
+
+        Vector3   td, vO, om;
+        Matrix3x3 Rd;
+        load_delta(b, td, Rd, vO, om);
+        const Vector3   p0 = q0.head<3>();
+        const Matrix3x3 A0 = extract_A(q0);
+
+        const Matrix3x3 A_new = Rd * A0;
+        const Vector3   p_new = Rd * p0 + td;
+
+        Matrix3x3 W_skew;
+        W_skew <<  0.0,    -om.z(),  om.y(),
+                  om.z(),   0.0,    -om.x(),
+                 -om.y(),  om.x(),   0.0;
+        const Matrix3x3 dA_new = W_skew * A_new;
+        const Vector3   dp_new = vO + om.cross(Rd * p0);
+
+        Vector12 q_new, qv_new;
+        q_new.head<3>()        = p_new;
+        q_new.segment<3>(3)    = A_new.row(0).transpose();
+        q_new.segment<3>(6)    = A_new.row(1).transpose();
+        q_new.segment<3>(9)    = A_new.row(2).transpose();
+        qv_new.head<3>()       = dp_new;
+        qv_new.segment<3>(3)   = dA_new.row(0).transpose();
+        qv_new.segment<3>(6)   = dA_new.row(1).transpose();
+        qv_new.segment<3>(9)   = dA_new.row(2).transpose();
+
+        st_q12(W.abd_q, b, e, Bs, q_new);
+        st_q12(W.abd_q_prev, b, e, Bs, q_new);
+        st_q12(W.abd_q_tilde, b, e, Bs, q_new);
+        st_q12(W.abd_q_temp, b, e, Bs, q_new);
+        st_q12(W.abd_q_v, b, e, Bs, qv_new);
+
+        const int v_beg = T.abd_body_v_off[b];
+        const int v_end = T.abd_body_v_off[b + 1];
+        for(int v = v_beg; v < v_end; ++v)
+        {
+            const double3 xb = T.abd_point_xbar[v];
+            const Vector3 pw = ABDJacobi(Vector3(xb.x, xb.y, xb.z)) * q_new;
+            const double3 p3 = make_double3(pw.x(), pw.y(), pw.z());
+            st_vec3(W.x_all, v, e, Bs, p3);
+            st_vec3(W.x_prev_all, v, e, Bs, p3);
+            st_vec3(W.dx_all, v, e, Bs, make_double3(0.0, 0.0, 0.0));
+        }
+    }
+
+    // Sync drive targets to the reset pose & clear stale world contact/friction state
+    for(int i = 0; i < T.num_rev_drives; ++i)
+    {
+        const auto&  drv = T.rev_drives[i];
+        const double q_j = d_dof_pos ? static_cast<double>(d_dof_pos[row * n_drv + i]) : drv.initial_angle_offset;
+        W.rev_target_angle[bidx(i, e, Bs)] = q_j - drv.initial_angle_offset;
+        W.rev_limit_active[bidx(i, e, Bs)] = 0;
+        if(W.ctrl_current) W.ctrl_current[bidx(i, e, Bs)] = q_j;
+    }
+    for(int i = 0; i < T.num_pris_drives; ++i)
+    {
+        const int    di  = T.num_rev_drives + i;
+        const double q_j = d_dof_pos ? static_cast<double>(d_dof_pos[row * n_drv + di]) : 0.0;
+        W.pris_target_dist[bidx(i, e, Bs)] = q_j;
+        if(W.ctrl_current) W.ctrl_current[bidx(di, e, Bs)] = q_j;
+    }
+
+    W.kappa[e]         = 0.0;
+    W.e0_valid[e]      = 0;
+    W.need_step_init[e]= 1;
+    W.step_done_now[e] = 0;
+    W.status[e]        = 0;
+    W.quarantined[e]   = 0;
+    W.dir_nonfinite[e] = 0;
+    W.overflow_mask[e] = 0;
+    W.dcd_count[e]     = 0;
+    W.fric_count[e]    = 0;
+    W.ccd_count[e]     = 0;
+    W.lr_count[e]      = 0;
+    W.gp_count[e]      = 0;
+    W.fric_gd_count[e] = 0;
+}
+
+__global__ void k_lift_articulation_ground_clearance(DeviceSceneTemplate T,
+                                                     DeviceWorldState    W,
+                                                     const void*         d_env_ids,
+                                                     int                 n_ids,
+                                                     bool                ids_are_i64,
+                                                     const int*          tree_bodies,
+                                                     int                 n_tree_bodies,
+                                                     double              min_clearance)
+{
+    if(!T.has_ground) return;
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_ids) return;
+    const int e = read_env_id(d_env_ids, ai, ids_are_i64);
+    if(e < 0 || e >= W.B) return;
+
+    const int     Bs   = W.B_stride;
+    const double3 nrm  = T.ground_normal;
+    double        dmin = 1.0e30;
+
+    for(int ti = 0; ti < n_tree_bodies; ++ti)
+    {
+        const int b = tree_bodies[ti];
+        if(b < 0 || b >= T.abd_body_num || T.abd_is_fixed[b]) continue;
+        if(T.ground_skip_body && b < T.collision_body_num && T.ground_skip_body[b] != 0) continue;
+        const int v_beg = T.abd_body_v_off[b];
+        const int v_end = T.abd_body_v_off[b + 1];
+        for(int v = v_beg; v < v_end; ++v)
+        {
+            const double3 p    = ld_vec3(W.x_all, v, e, Bs);
+            const double  dist = __GEIGEN__::__v_vec_dot(nrm, p) - T.ground_offset;
+            if(dist < dmin) dmin = dist;
+        }
+    }
+
+    if(dmin < min_clearance)
+    {
+        const double  lift = min_clearance - dmin;
+        const double3 dl   = make_double3(nrm.x * lift, nrm.y * lift, nrm.z * lift);
+        for(int ti = 0; ti < n_tree_bodies; ++ti)
+        {
+            const int b = tree_bodies[ti];
+            if(b < 0 || b >= T.abd_body_num || T.abd_is_fixed[b]) continue;
+            Vector12 q = ld_q12(W.abd_q, b, e, Bs);
+            q(0) += dl.x; q(1) += dl.y; q(2) += dl.z;
+            st_q12(W.abd_q, b, e, Bs, q);
+            st_q12(W.abd_q_prev, b, e, Bs, q);
+            st_q12(W.abd_q_tilde, b, e, Bs, q);
+            st_q12(W.abd_q_temp, b, e, Bs, q);
+
+            const int v_beg = T.abd_body_v_off[b];
+            const int v_end = T.abd_body_v_off[b + 1];
+            for(int v = v_beg; v < v_end; ++v)
+            {
+                double3 p = ld_vec3(W.x_all, v, e, Bs);
+                p.x += dl.x; p.y += dl.y; p.z += dl.z;
+                st_vec3(W.x_all, v, e, Bs, p);
+                st_vec3(W.x_prev_all, v, e, Bs, p);
+            }
+        }
+    }
+}
+
+template <typename Scalar>
+__global__ void k_set_free_body_state(DeviceSceneTemplate T,
+                                      DeviceWorldState    W,
+                                      const void*         d_env_ids,
+                                      int                 n_ids,
+                                      bool                ids_are_i64,
+                                      bool                indexed_by_env_id,
+                                      int                 body_id,
+                                      const Scalar*       d_poses_7,
+                                      const Scalar*       d_vels_6)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_ids) return;
+    const int e = read_env_id(d_env_ids, ai, ids_are_i64);
+    if(e < 0 || e >= W.B || body_id < 0 || body_id >= T.abd_body_num || T.abd_is_fixed[body_id]) return;
+
+    const int    Bs  = W.B_stride;
+    const size_t row = static_cast<size_t>(indexed_by_env_id ? e : ai);
+
+    Matrix3x3 R_load = Matrix3x3::Identity();
+    Vector3   t_load = Vector3::Zero();
+    if(T.abd_ref_R0)
+    {
+        for(int r = 0; r < 3; ++r)
+            for(int c = 0; c < 3; ++c)
+                R_load(r, c) = T.abd_ref_R0[body_id * 9 + r * 3 + c];
+    }
+    if(T.abd_t_ref0)
+    {
+        const double3 tl = T.abd_t_ref0[body_id];
+        t_load = Vector3(tl.x, tl.y, tl.z);
+    }
+
+    Matrix3x3 Rd = Matrix3x3::Identity();
+    Vector3   td = Vector3::Zero();
+    if(d_poses_7)
+    {
+        const Scalar* rp    = d_poses_7 + row * 7;
+        const Vector3 t_des = Vector3(static_cast<double>(rp[0]),
+                                      static_cast<double>(rp[1]),
+                                      static_cast<double>(rp[2]));
+        const Matrix3x3 R_des = quat_wxyz_to_mat3(static_cast<double>(rp[3]),
+                                                   static_cast<double>(rp[4]),
+                                                   static_cast<double>(rp[5]),
+                                                   static_cast<double>(rp[6]));
+        Rd = R_des * R_load.transpose();
+        td = t_des - Rd * t_load;
+    }
+
+    Vector3 om = Vector3::Zero();
+    Vector3 vO = Vector3::Zero();
+    if(d_vels_6)
+    {
+        const Scalar* rv    = d_vels_6 + row * 6;
+        const Vector3 v_ref = Vector3(static_cast<double>(rv[0]),
+                                      static_cast<double>(rv[1]),
+                                      static_cast<double>(rv[2]));
+        om = Vector3(static_cast<double>(rv[3]),
+                     static_cast<double>(rv[4]),
+                     static_cast<double>(rv[5]));
+        vO = v_ref - om.cross(Rd * t_load);
+    }
+
+    Vector12 q0;
+#pragma unroll
+    for(int d = 0; d < 12; ++d)
+        q0(d) = T.abd_init_q[body_id * 12 + d];
+    const Vector3   p0    = q0.head<3>();
+    const Matrix3x3 A0    = extract_A(q0);
+    const Matrix3x3 A_new = Rd * A0;
+    const Vector3   p_new = Rd * p0 + td;
+
+    Matrix3x3 W_skew;
+    W_skew <<  0.0,   -om.z(), om.y(),
+              om.z(),  0.0,   -om.x(),
+             -om.y(), om.x(),  0.0;
+    const Matrix3x3 dA_new = W_skew * A_new;
+    const Vector3   dp_new = vO + om.cross(Rd * p0);
+
+    Vector12 q_new, qv_new;
+    q_new.head<3>()      = p_new;
+    q_new.segment<3>(3)  = A_new.row(0).transpose();
+    q_new.segment<3>(6)  = A_new.row(1).transpose();
+    q_new.segment<3>(9)  = A_new.row(2).transpose();
+    qv_new.head<3>()     = dp_new;
+    qv_new.segment<3>(3) = dA_new.row(0).transpose();
+    qv_new.segment<3>(6) = dA_new.row(1).transpose();
+    qv_new.segment<3>(9) = dA_new.row(2).transpose();
+
+    st_q12(W.abd_q, body_id, e, Bs, q_new);
+    st_q12(W.abd_q_prev, body_id, e, Bs, q_new);
+    st_q12(W.abd_q_tilde, body_id, e, Bs, q_new);
+    st_q12(W.abd_q_temp, body_id, e, Bs, q_new);
+    st_q12(W.abd_q_v, body_id, e, Bs, qv_new);
+
+    const int v_beg = T.abd_body_v_off[body_id];
+    const int v_end = T.abd_body_v_off[body_id + 1];
+    for(int v = v_beg; v < v_end; ++v)
+    {
+        const double3 xb = T.abd_point_xbar[v];
+        const Vector3 pw = ABDJacobi(Vector3(xb.x, xb.y, xb.z)) * q_new;
+        const double3 p3 = make_double3(pw.x(), pw.y(), pw.z());
+        st_vec3(W.x_all, v, e, Bs, p3);
+        st_vec3(W.x_prev_all, v, e, Bs, p3);
+        st_vec3(W.dx_all, v, e, Bs, make_double3(0.0, 0.0, 0.0));
+    }
+    W.fric_count[e]    = 0;
+    W.fric_gd_count[e] = 0;
+    W.kappa[e]         = 0.0;
+    W.e0_valid[e]      = 0;
+    W.need_step_init[e]= 1;
+}
+
+template <typename Scalar>
+__global__ void k_set_fem_state_slice(DeviceSceneTemplate T,
+                                      DeviceWorldState    W,
+                                      const void*         d_env_ids,
+                                      int                 n_ids,
+                                      bool                ids_are_i64,
+                                      bool                indexed_by_env_id,
+                                      bool                broadcast_single,
+                                      const Scalar*       d_fem_pos,
+                                      const Scalar*       d_fem_vel,
+                                      int                 u_offset,
+                                      int                 u_count)
+{
+    if(T.fem_vert_num <= 0 || u_count <= 0) return;
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_ids) return;
+    const int e = read_env_id(d_env_ids, ai, ids_are_i64);
+    if(e < 0 || e >= W.B) return;
+
+    const int    Bs  = W.B_stride;
+    const size_t row = broadcast_single ? 0 : static_cast<size_t>(indexed_by_env_id ? e : ai);
+
+    for(int k = blockIdx.y * blockDim.y + threadIdx.y;
+        k < u_count;
+        k += gridDim.y * blockDim.y)
+    {
+        const int u_lv = u_offset + k;
+        if(u_lv < 0 || u_lv >= T.fem_vert_num) continue;
+        const int iv = T.fem_vert_offset + u_lv;
+        const int mv = T.input_to_metis ? T.input_to_metis[iv] : iv;
+        const int lv = mv - T.fem_vert_offset;
+        if(lv < 0 || lv >= T.fem_vert_num) continue;
+
+        double3 p;
+        if(d_fem_pos)
+        {
+            const size_t base = (row * u_count + k) * 3;
+            p = make_double3(static_cast<double>(d_fem_pos[base + 0]),
+                             static_cast<double>(d_fem_pos[base + 1]),
+                             static_cast<double>(d_fem_pos[base + 2]));
+        }
+        else
+        {
+            p = T.init_vertices[mv];
+        }
+
+        double3 v = make_double3(0.0, 0.0, 0.0);
+        if(d_fem_vel)
+        {
+            const size_t base = (row * u_count + k) * 3;
+            v = make_double3(static_cast<double>(d_fem_vel[base + 0]),
+                             static_cast<double>(d_fem_vel[base + 1]),
+                             static_cast<double>(d_fem_vel[base + 2]));
+        }
+
+        st_vec3(W.fem_x, lv, e, Bs, p);
+        st_vec3(W.fem_x_prev, lv, e, Bs, p);
+        st_vec3(W.fem_x_tilde, lv, e, Bs, p);
+        st_vec3(W.fem_x_temp, lv, e, Bs, p);
+        st_vec3(W.fem_v, lv, e, Bs, v);
+        st_vec3(W.x_all, mv, e, Bs, p);
+        st_vec3(W.x_prev_all, mv, e, Bs, p);
+        st_vec3(W.dx_all, mv, e, Bs, make_double3(0.0, 0.0, 0.0));
+    }
+
+    if(blockIdx.y == 0 && threadIdx.y == 0)
+    {
+        W.fric_count[e]    = 0;
+        W.fric_gd_count[e] = 0;
+        W.kappa[e]         = 0.0;
+        W.e0_valid[e]      = 0;
+        W.need_step_init[e]= 1;
+        W.quarantined[e]   = 0;
+        W.status[e]        = 0;
+    }
+}
+
+// ---- Device-Side Window Init, Round Compaction, & Overflow Collection ----
+
+struct PinnedSyncFlags
+{
+    int n_act;
+    int n_init;
+    int n_done;
+    int n_ls;
+    int n_rb;
+    int any_ovf;
+    int union_ovf;
+    int lockstep_k;
+    int pcg_active;
+    uint64_t spd_fallbacks;
+};
+
+__global__ void k_init_window_state(DeviceWorldState W, int window_steps)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if(e >= W.B) return;
+    if(W.quarantined[e])
+    {
+        W.step_k[e]         = window_steps;
+        W.need_step_init[e] = 0;
+        W.status[e]         = 3;
+    }
+    else
+    {
+        W.step_k[e]         = 0;
+        W.need_step_init[e] = 1;
+        W.status[e]         = 0;
+    }
+    W.total_newton_iters[e] = 0;
+    W.step_done_now[e]      = 0;
+}
+
+// 1-thread deterministic round compaction (< 1.5 us for B <= 4096, zero D2H/H2D vector copies!)
+__global__ void k_compact_round_lists(DeviceWorldState W,
+                                      int              window_steps,
+                                      bool             is_lockstep,
+                                      int              start_lockstep_k,
+                                      int*             d_init_envs,
+                                      PinnedSyncFlags* out_flags)
+{
+    if(blockIdx.x != 0 || threadIdx.x != 0) return;
+
+    int lk = start_lockstep_k;
+    if(is_lockstep)
+    {
+        while(lk < window_steps)
+        {
+            bool any_at_k = false;
+            for(int e = 0; e < W.B; ++e)
+            {
+                if(!W.quarantined[e] && W.step_k[e] == lk)
+                {
+                    any_at_k = true;
+                    break;
+                }
+            }
+            if(any_at_k) break;
+            ++lk;
+        }
+    }
+
+    int n_act  = 0;
+    int n_init = 0;
+    if(!is_lockstep || lk < window_steps)
+    {
+        for(int e = 0; e < W.B; ++e)
+        {
+            if(W.quarantined[e]) continue;
+            const bool take = is_lockstep ? (W.step_k[e] == lk) : (W.step_k[e] < window_steps);
+            if(take)
+            {
+                W.active_envs[n_act++] = e;
+                if(W.need_step_init[e])
+                    d_init_envs[n_init++] = e;
+            }
+        }
+    }
+
+    // Pad active_envs up to multiple of 32 with -1 for static-bucket CUDA Graph PCG capture!
+    const int n_pad = ((n_act + 31) / 32) * 32;
+    for(int i = n_act; i < n_pad; ++i)
+        W.active_envs[i] = -1;
+
+    out_flags->n_act      = n_act;
+    out_flags->n_init     = n_init;
+    out_flags->lockstep_k = lk;
+}
+
+__global__ void k_filter_quarantined_round_lists(DeviceWorldState W,
+                                                 int*             d_init_envs,
+                                                 PinnedSyncFlags* flags)
+{
+    if(blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int old_act  = flags->n_act;
+    const int old_init = flags->n_init;
+    int       n_act    = 0;
+    int       n_init   = 0;
+    for(int i = 0; i < old_act; ++i)
+    {
+        const int e = W.active_envs[i];
+        if(e >= 0 && !W.quarantined[e])
+            W.active_envs[n_act++] = e;
+    }
+    for(int i = 0; i < old_init; ++i)
+    {
+        const int e = d_init_envs[i];
+        if(e >= 0 && !W.quarantined[e])
+            d_init_envs[n_init++] = e;
+    }
+    const int n_pad = ((n_act + 31) / 32) * 32;
+    for(int i = n_act; i < n_pad; ++i)
+        W.active_envs[i] = -1;
+
+    flags->n_act  = n_act;
+    flags->n_init = n_init;
+}
+
+__global__ void k_compact_post_pcg_lists(DeviceWorldState W,
+                                         int              n_act,
+                                         int*             d_done_envs,
+                                         PinnedSyncFlags* out_flags)
+{
+    if(blockIdx.x != 0 || threadIdx.x != 0) return;
+    int n_done = 0;
+    int n_ls   = 0;
+    for(int i = 0; i < n_act; ++i)
+    {
+        const int e = W.active_envs[i];
+        if(e < 0 || W.quarantined[e]) continue;
+        if(W.step_done_now[e]) d_done_envs[n_done++] = e;
+        else                   W.ls_envs[n_ls++]     = e;
+    }
+    out_flags->n_done = n_done;
+    out_flags->n_ls   = n_ls;
+}
+
+__global__ void k_filter_ls_list(DeviceWorldState W,
+                                 int              mode,  // 0=drop quarantined, 1=drop ls_accept, 2=drop need_step_init
+                                 PinnedSyncFlags* flags)
+{
+    if(blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int old_n = flags->n_ls;
+    int       new_n = 0;
+    for(int i = 0; i < old_n; ++i)
+    {
+        const int  e    = W.ls_envs[i];
+        const bool drop = (mode == 0) ? (W.quarantined[e] != 0)
+                        : (mode == 1) ? (W.ls_accept[e] != 0)
+                                      : (W.need_step_init[e] != 0);
+        if(!drop)
+            W.ls_envs[new_n++] = e;
+    }
+    flags->n_ls = new_n;
+}
+
+__global__ void k_collect_done_after_ls(DeviceWorldState W,
+                                        int              n_act,
+                                        int*             d_done_envs,
+                                        PinnedSyncFlags* flags)
+{
+    if(blockIdx.x != 0 || threadIdx.x != 0) return;
+    int n_done = 0;
+    for(int i = 0; i < n_act; ++i)
+    {
+        const int e = W.active_envs[i];
+        if(e >= 0 && !W.quarantined[e] && W.step_done_now[e])
+            d_done_envs[n_done++] = e;
+    }
+    flags->n_done = n_done;
+}
+
+__global__ void k_collect_overflow_envs(DeviceWorldState W,
+                                        const int*       d_src_envs,
+                                        int              n_src,
+                                        int*             d_rb_envs,
+                                        PinnedSyncFlags* flags)
+{
+    if(blockIdx.x != 0 || threadIdx.x != 0) return;
+    int n_rb  = 0;
+    int umask = 0;
+    for(int i = 0; i < n_src; ++i)
+    {
+        const int e = d_src_envs[i];
+        if(e >= 0 && W.overflow_mask[e] != 0)
+        {
+            umask |= W.overflow_mask[e];
+            d_rb_envs[n_rb++] = e;
+        }
+    }
+    flags->n_rb      = n_rb;
+    flags->union_ovf = umask;
+    flags->any_ovf   = 0;
+    if(W.any_overflow) *W.any_overflow = 0;
+}
+
+// ---- Optional FP32 Mixed-Precision PCG Inner Loop (FP64 Outer Newton & ABD SBSGS + SPD Safeguard) ----
+
+__global__ void k_pack_pcg_fp32(DeviceSceneTemplate T,
+                                DeviceWorldState    W,
+                                const int*          envs,
+                                int                 n_envs)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0) return;
+    const int Bs = W.B_stride;
+
+    const size_t n_fem_val  = static_cast<size_t>(T.fem_bsr_nnz) * 9;
+    const size_t n_lr12     = static_cast<size_t>(W.lr_count[e]) * 12;
+    const size_t n_abd_val  = static_cast<size_t>(T.abd_bsr_nnz) * 144;
+    const size_t n_abd_pinv = static_cast<size_t>(T.abd_body_num) * 144;
+    const size_t max_w      = max(max(n_fem_val, n_lr12), max(n_abd_val, n_abd_pinv));
+
+    for(size_t i = blockIdx.y * blockDim.y + threadIdx.y;
+        i < max_w;
+        i += gridDim.y * blockDim.y)
+    {
+        if(i < n_fem_val)
+            W.fem_bsr_val_f32[bidx(i, e, Bs)] = static_cast<float>(W.fem_bsr_val[bidx(i, e, Bs)]);
+        if(i < n_abd_val && W.abd_bsr_val_f32)
+            W.abd_bsr_val_f32[bidx(i, e, Bs)] = static_cast<float>(W.abd_bsr_val[bidx(i, e, Bs)]);
+        if(i < n_abd_pinv && W.abd_precond_inv_f32)
+            W.abd_precond_inv_f32[bidx(i, e, Bs)] = static_cast<float>(W.abd_precond_inv[bidx(i, e, Bs)]);
+        if(i < n_lr12)
+        {
+            W.lr_u_f32[bidx(i, e, Bs)] = static_cast<float>(W.lr_u[bidx(i, e, Bs)]);
+            if(T.abd_body_num > 0)
+            {
+                W.lr_abd_w0_f32[bidx(i, e, Bs)] = static_cast<float>(W.lr_abd_w0[bidx(i, e, Bs)]);
+                W.lr_abd_w1_f32[bidx(i, e, Bs)] = static_cast<float>(W.lr_abd_w1[bidx(i, e, Bs)]);
+            }
+        }
+    }
+}
+
+__global__ void k_unpack_pcg_fp32(DeviceSceneTemplate T,
+                                  DeviceWorldState    W,
+                                  const int*          envs,
+                                  int                 n_envs)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0) return;
+    const int Bs = W.B_stride;
+
+    for(int i = blockIdx.y * blockDim.y + threadIdx.y;
+        i < T.total_dofs;
+        i += gridDim.y * blockDim.y)
+    {
+        W.cg_x[bidx(i, e, Bs)] = static_cast<double>(W.cg_x_f32[bidx(i, e, Bs)]);
+    }
+}
+
+// ABD SBSGS preconditioner with FP64 internal arithmetic & FP32 Krylov vector I/O (zero SPD loss on light links!)
+__global__ void k_pcg_apply_abd_sbsgs_f32(DeviceSceneTemplate T,
+                                          DeviceWorldState    W,
+                                          const int*          envs,
+                                          int                 n_envs,
+                                          bool                is_init)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_v[12][33];
+    __shared__ double s_c[12][33];
+
+    const int  tx     = threadIdx.x;
+    const int  ty     = threadIdx.y;  // 0..11
+    const int  ai     = blockIdx.x * 32 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const bool active = (e >= 0 && (is_init || !W.cg_converged[e]));
+    const int  Bs     = W.B_stride;
+
+    for(int b = 0; b < T.abd_body_num; ++b)
+    {
+        const bool fixed_b = (T.abd_is_fixed[b] != 0);
+        double     val     = 0.0;
+        if(active)
+        {
+            if(is_init)
+            {
+                val = W.rhs_grad[bidx(b * 12 + ty, e, Bs)];
+                W.cg_x_f32[bidx(b * 12 + ty, e, Bs)] = 0.0f;
+                W.cg_r_f32[bidx(b * 12 + ty, e, Bs)] = static_cast<float>(val);
+            }
+            else
+            {
+                val = static_cast<double>(W.cg_r_f32[bidx(b * 12 + ty, e, Bs)]);
+            }
+        }
+
+        if(!fixed_b)
+        {
+            const int r_beg = T.abd_bsr_row_ptr[b];
+            const int r_end = T.abd_bsr_row_ptr[b + 1];
+            for(int s = r_beg; s < r_end; ++s)
+            {
+                const int col_b = T.abd_bsr_col_idx[s];
+                if(col_b >= b || T.abd_is_fixed[col_b]) continue;
+
+                s_c[ty][tx] = active ? static_cast<double>(W.cg_z_f32[bidx(col_b * 12 + ty, e, Bs)]) : 0.0;
+                __syncthreads();
+
+                if(active)
+                {
+                    double       sub  = 0.0;
+                    const size_t base = static_cast<size_t>(s) * 144 + ty * 12;
+#pragma unroll
+                    for(int c = 0; c < 12; ++c)
+                        sub += W.abd_bsr_val[bidx(base + c, e, Bs)] * s_c[c][tx];
+                    val -= sub;
+                }
+                __syncthreads();
+            }
+        }
+
+        s_v[ty][tx] = val;
+        __syncthreads();
+
+        if(active)
+        {
+            if(fixed_b)
+            {
+                W.cg_z_f32[bidx(b * 12 + ty, e, Bs)] = 0.0f;
+            }
+            else
+            {
+                double       acc   = 0.0;
+                const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    acc += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+                W.cg_z_f32[bidx(b * 12 + ty, e, Bs)] = static_cast<float>(acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    for(int b = T.abd_body_num - 1; b >= 0; --b)
+    {
+        if(T.abd_is_fixed[b]) continue;
+        double    sum_u     = 0.0;
+        bool      has_upper = false;
+        const int r_beg     = T.abd_bsr_row_ptr[b];
+        const int r_end     = T.abd_bsr_row_ptr[b + 1];
+        for(int s = r_beg; s < r_end; ++s)
+        {
+            const int col_b = T.abd_bsr_col_idx[s];
+            if(col_b <= b || T.abd_is_fixed[col_b]) continue;
+            has_upper = true;
+
+            s_c[ty][tx] = active ? static_cast<double>(W.cg_z_f32[bidx(col_b * 12 + ty, e, Bs)]) : 0.0;
+            __syncthreads();
+
+            if(active)
+            {
+                double       sub  = 0.0;
+                const size_t base = static_cast<size_t>(s) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    sub += W.abd_bsr_val[bidx(base + c, e, Bs)] * s_c[c][tx];
+                sum_u += sub;
+            }
+            __syncthreads();
+        }
+        if(has_upper)
+        {
+            s_v[ty][tx] = sum_u;
+            __syncthreads();
+            if(active)
+            {
+                double       corr  = 0.0;
+                const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    corr += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+                const double z_cur = static_cast<double>(W.cg_z_f32[bidx(b * 12 + ty, e, Bs)]);
+                W.cg_z_f32[bidx(b * 12 + ty, e, Bs)] = static_cast<float>(z_cur - corr);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Exact Zero-Fill Sparse Tree Block-Schur ABD Solve with FP64 internal arithmetic & FP32 Krylov vector I/O (STACK: 0!)
+__global__ void k_pcg_apply_abd_tree_smem_f32(DeviceSceneTemplate T,
+                                              DeviceWorldState    W,
+                                              const int*          envs,
+                                              int                 n_envs,
+                                              bool                is_init)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ double s_z[MAX_SMEM_ABD_BODIES][12][9];
+    __shared__ double s_v[12][9];
+
+    const int  tx     = threadIdx.x;  // 0..7
+    const int  ty     = threadIdx.y;  // 0..11
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const bool active = (e >= 0 && (is_init || !W.cg_converged[e]));
+    const int  Bs     = W.B_stride;
+
+    for(int b = 0; b < T.abd_body_num; ++b)
+    {
+        double val = 0.0;
+        if(active)
+        {
+            if(is_init)
+            {
+                val = W.rhs_grad[bidx(b * 12 + ty, e, Bs)];
+                W.cg_x_f32[bidx(b * 12 + ty, e, Bs)] = 0.0f;
+                W.cg_r_f32[bidx(b * 12 + ty, e, Bs)] = static_cast<float>(val);
+            }
+            else
+            {
+                val = static_cast<double>(W.cg_r_f32[bidx(b * 12 + ty, e, Bs)]);
+            }
+            if(T.abd_is_fixed[b])
+                val = 0.0;
+        }
+        s_z[b][ty][tx] = val;
+    }
+    __syncthreads();
+
+    for(int idx = 0; idx < T.abd_body_num; ++idx)
+    {
+        const int b = T.abd_tree_order[idx];
+        if(T.abd_is_fixed[b]) continue;
+
+        double u_b = 0.0;
+        if(active)
+        {
+            const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                u_b += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_z[b][c][tx];
+        }
+        __syncthreads();
+        s_z[b][ty][tx] = u_b;
+        __syncthreads();
+
+        const int p = T.abd_tree_parent[idx];
+        if(p >= 0 && !T.abd_is_fixed[p])
+        {
+            if(active)
+            {
+                const size_t pb_base = static_cast<size_t>(T.abd_tree_slot_pb[idx]) * 144 + ty * 12;
+                double       sub     = 0.0;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    sub += W.abd_bsr_val[bidx(pb_base + c, e, Bs)] * s_z[b][c][tx];
+                s_z[p][ty][tx] -= sub;
+            }
+            __syncthreads();
+        }
+    }
+
+    for(int idx = T.abd_body_num - 1; idx >= 0; --idx)
+    {
+        const int b = T.abd_tree_order[idx];
+        if(T.abd_is_fixed[b]) continue;
+        const int p = T.abd_tree_parent[idx];
+        if(p < 0 || T.abd_is_fixed[p]) continue;
+
+        double w_b = 0.0;
+        if(active)
+        {
+            const size_t bp_base = static_cast<size_t>(T.abd_tree_slot_bp[idx]) * 144 + ty * 12;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                w_b += W.abd_bsr_val[bidx(bp_base + c, e, Bs)] * s_z[p][c][tx];
+        }
+        s_v[ty][tx] = w_b;
+        __syncthreads();
+
+        if(active)
+        {
+            const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+            double       corr  = 0.0;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                corr += W.abd_precond_inv[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+            s_z[b][ty][tx] -= corr;
+        }
+        __syncthreads();
+    }
+
+    if(active)
+    {
+        for(int b = 0; b < T.abd_body_num; ++b)
+            W.cg_z_f32[bidx(b * 12 + ty, e, Bs)] = static_cast<float>(s_z[b][ty][tx]);
+    }
+}
+
+// Fast Shared-Memory Resident dim3(8, 12) FP32 ABD SBSGS Preconditioner (<= 40 bodies, STACK: 0!)
+__global__ void k_pcg_apply_abd_sbsgs_smem_f32(DeviceSceneTemplate T,
+                                               DeviceWorldState    W,
+                                               const int*          envs,
+                                               int                 n_envs,
+                                               bool                is_init)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ float s_z[MAX_SMEM_ABD_BODIES][12][9];
+    __shared__ float s_v[12][9];
+
+    const int  tx     = threadIdx.x;  // 0..7
+    const int  ty     = threadIdx.y;  // 0..11
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const bool active = (e >= 0 && (is_init || !W.cg_converged[e]));
+    const int  Bs     = W.B_stride;
+
+    for(int b = 0; b < T.abd_body_num; ++b)
+    {
+        const bool fixed_b = (T.abd_is_fixed[b] != 0);
+        float      val     = 0.0f;
+        if(active)
+        {
+            if(is_init)
+            {
+                val = static_cast<float>(W.rhs_grad[bidx(b * 12 + ty, e, Bs)]);
+                W.cg_x_f32[bidx(b * 12 + ty, e, Bs)] = 0.0f;
+                W.cg_r_f32[bidx(b * 12 + ty, e, Bs)] = val;
+            }
+            else
+            {
+                val = W.cg_r_f32[bidx(b * 12 + ty, e, Bs)];
+            }
+            if(!fixed_b)
+            {
+                const int r_beg = T.abd_bsr_row_ptr[b];
+                const int r_end = T.abd_bsr_row_ptr[b + 1];
+                for(int s = r_beg; s < r_end; ++s)
+                {
+                    const int col_b = T.abd_bsr_col_idx[s];
+                    if(col_b >= b) break;
+                    if(T.abd_is_fixed[col_b]) continue;
+                    float        sub  = 0.0f;
+                    const size_t base = static_cast<size_t>(s) * 144 + ty * 12;
+#pragma unroll
+                    for(int c = 0; c < 12; ++c)
+                        sub += W.abd_bsr_val_f32[bidx(base + c, e, Bs)] * s_z[col_b][c][tx];
+                    val -= sub;
+                }
+            }
+        }
+
+        s_v[ty][tx] = val;
+        __syncthreads();
+
+        float z_b = 0.0f;
+        if(active && !fixed_b)
+        {
+            const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                z_b += W.abd_precond_inv_f32[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+        }
+        s_z[b][ty][tx] = z_b;
+        __syncthreads();
+    }
+
+    for(int b = T.abd_body_num - 1; b >= 0; --b)
+    {
+        if(T.abd_is_fixed[b]) continue;
+        float     sum_u     = 0.0f;
+        bool      has_upper = false;
+        const int r_beg     = T.abd_bsr_row_ptr[b];
+        const int r_end     = T.abd_bsr_row_ptr[b + 1];
+        for(int s = r_beg; s < r_end; ++s)
+        {
+            const int col_b = T.abd_bsr_col_idx[s];
+            if(col_b <= b || T.abd_is_fixed[col_b]) continue;
+            has_upper = true;
+            if(active)
+            {
+                const size_t base = static_cast<size_t>(s) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    sum_u += W.abd_bsr_val_f32[bidx(base + c, e, Bs)] * s_z[col_b][c][tx];
+            }
+        }
+        if(has_upper)
+        {
+            s_v[ty][tx] = sum_u;
+            __syncthreads();
+            if(active)
+            {
+                float        corr  = 0.0f;
+                const size_t dbase = static_cast<size_t>(b) * 144 + ty * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    corr += W.abd_precond_inv_f32[bidx(dbase + c, e, Bs)] * s_v[c][tx];
+                s_z[b][ty][tx] -= corr;
+            }
+            __syncthreads();
+        }
+    }
+
+    if(active)
+    {
+        for(int b = 0; b < T.abd_body_num; ++b)
+            W.cg_z_f32[bidx(b * 12 + ty, e, Bs)] = s_z[b][ty][tx];
+    }
+}
+
+__global__ void k_pcg_apply_abd_diag_f32(DeviceSceneTemplate T,
+                                         DeviceWorldState    W,
+                                         const int*          envs,
+                                         int                 n_envs,
+                                         bool                is_init)
+{
+    if(T.abd_body_num <= 0) return;
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0 || (!is_init && W.cg_converged[e])) return;
+    const int Bs = W.B_stride;
+
+    for(int b = blockIdx.y * blockDim.y + threadIdx.y;
+        b < T.abd_body_num;
+        b += gridDim.y * blockDim.y)
+    {
+        auto load_init = [&](int d) -> double {
+            if(is_init)
+            {
+                const double val = W.rhs_grad[bidx(b * 12 + d, e, Bs)];
+                W.cg_x_f32[bidx(b * 12 + d, e, Bs)] = 0.0f;
+                W.cg_r_f32[bidx(b * 12 + d, e, Bs)] = static_cast<float>(val);
+                return val;
+            }
+            return static_cast<double>(W.cg_r_f32[bidx(b * 12 + d, e, Bs)]);
+        };
+        const double r0 = load_init(0), r1 = load_init(1), r2 = load_init(2), r3 = load_init(3);
+        const double r4 = load_init(4), r5 = load_init(5), r6 = load_init(6), r7 = load_init(7);
+        const double r8 = load_init(8), r9 = load_init(9), r10 = load_init(10), r11 = load_init(11);
+        if(T.abd_is_fixed[b])
+        {
+#pragma unroll
+            for(int d = 0; d < 12; ++d)
+                W.cg_z_f32[bidx(b * 12 + d, e, Bs)] = 0.0f;
+        }
+        else
+        {
+            for(int r = 0; r < 12; ++r)
+            {
+                const size_t base = static_cast<size_t>(b) * 144 + r * 12;
+                const double acc =
+                      W.abd_precond_inv[bidx(base + 0, e, Bs)] * r0
+                    + W.abd_precond_inv[bidx(base + 1, e, Bs)] * r1
+                    + W.abd_precond_inv[bidx(base + 2, e, Bs)] * r2
+                    + W.abd_precond_inv[bidx(base + 3, e, Bs)] * r3
+                    + W.abd_precond_inv[bidx(base + 4, e, Bs)] * r4
+                    + W.abd_precond_inv[bidx(base + 5, e, Bs)] * r5
+                    + W.abd_precond_inv[bidx(base + 6, e, Bs)] * r6
+                    + W.abd_precond_inv[bidx(base + 7, e, Bs)] * r7
+                    + W.abd_precond_inv[bidx(base + 8, e, Bs)] * r8
+                    + W.abd_precond_inv[bidx(base + 9, e, Bs)] * r9
+                    + W.abd_precond_inv[bidx(base + 10, e, Bs)] * r10
+                    + W.abd_precond_inv[bidx(base + 11, e, Bs)] * r11;
+                W.cg_z_f32[bidx(b * 12 + r, e, Bs)] = static_cast<float>(acc);
+            }
+        }
+    }
+}
+
+__global__ void k_pcg_precond_l0_and_restrict_f32(DeviceSceneTemplate T,
+                                                  DeviceWorldState    W,
+                                                  const int*          envs,
+                                                  int                 n_envs,
+                                                  bool                is_init)
+{
+    __shared__ float s_r[48][32];
+    const int tx      = threadIdx.x;
+    const int ty      = threadIdx.y;  // 0..15
+    const int c0      = blockIdx.y;
+    const int ai      = blockIdx.x * 32 + tx;
+    const int e       = (ai < n_envs) ? envs[ai] : -1;
+    const int Bs      = W.B_stride;
+    const int abd_off = 12 * T.abd_body_num;
+
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    int   lv     = -1;
+    bool  free_v = false;
+    const bool active = (e >= 0 && (is_init || !W.cg_converged[e]) && c0 < T.num_l0_clusters);
+
+    if(active)
+    {
+        lv = T.l0_slot_to_fem_vert[c0 * 16 + ty];
+        if(lv >= 0)
+        {
+            free_v = (T.boundary_type[T.fem_vert_offset + lv] == 0);
+            float v0, v1, v2;
+            if(is_init)
+            {
+                v0 = static_cast<float>(W.rhs_grad[bidx(abd_off + lv * 3 + 0, e, Bs)]);
+                v1 = static_cast<float>(W.rhs_grad[bidx(abd_off + lv * 3 + 1, e, Bs)]);
+                v2 = static_cast<float>(W.rhs_grad[bidx(abd_off + lv * 3 + 2, e, Bs)]);
+                W.cg_x_f32[bidx(abd_off + lv * 3 + 0, e, Bs)] = 0.0f;
+                W.cg_x_f32[bidx(abd_off + lv * 3 + 1, e, Bs)] = 0.0f;
+                W.cg_x_f32[bidx(abd_off + lv * 3 + 2, e, Bs)] = 0.0f;
+                W.cg_r_f32[bidx(abd_off + lv * 3 + 0, e, Bs)] = v0;
+                W.cg_r_f32[bidx(abd_off + lv * 3 + 1, e, Bs)] = v1;
+                W.cg_r_f32[bidx(abd_off + lv * 3 + 2, e, Bs)] = v2;
+            }
+            else
+            {
+                v0 = W.cg_r_f32[bidx(abd_off + lv * 3 + 0, e, Bs)];
+                v1 = W.cg_r_f32[bidx(abd_off + lv * 3 + 1, e, Bs)];
+                v2 = W.cg_r_f32[bidx(abd_off + lv * 3 + 2, e, Bs)];
+            }
+            if(free_v) { rx = v0; ry = v1; rz = v2; }
+        }
+    }
+    s_r[ty * 3 + 0][tx] = rx;
+    s_r[ty * 3 + 1][tx] = ry;
+    s_r[ty * 3 + 2][tx] = rz;
+    __syncthreads();
+
+    if(active)
+    {
+        float z0, z1, z2;
+        apply_mas48_row_coop(W.mas_l0_inv, c0, ty, e, Bs, s_r, tx, z0, z1, z2);
+        if(lv >= 0)
+        {
+            W.cg_z_f32[bidx(abd_off + lv * 3 + 0, e, Bs)] = free_v ? z0 : 0.0f;
+            W.cg_z_f32[bidx(abd_off + lv * 3 + 1, e, Bs)] = free_v ? z1 : 0.0f;
+            W.cg_z_f32[bidx(abd_off + lv * 3 + 2, e, Bs)] = free_v ? z2 : 0.0f;
+        }
+        if(T.enable_multilevel_mas && T.num_l1_clusters > 0 && ty == 0)
+        {
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+#pragma unroll
+            for(int s = 0; s < 16; ++s)
+            {
+                sx += s_r[s * 3 + 0][tx];
+                sy += s_r[s * 3 + 1][tx];
+                sz += s_r[s * 3 + 2][tx];
+            }
+            W.mas_l1_r[bidx(c0 * 3 + 0, e, Bs)] = sx;
+            W.mas_l1_r[bidx(c0 * 3 + 1, e, Bs)] = sy;
+            W.mas_l1_r[bidx(c0 * 3 + 2, e, Bs)] = sz;
+        }
+    }
+}
+
+__global__ void k_pcg_prolong_coarse_mas_f32(DeviceSceneTemplate T,
+                                             DeviceWorldState    W,
+                                             const int*          envs,
+                                             int                 n_envs,
+                                             bool                is_init)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0 || (!is_init && W.cg_converged[e])) return;
+    const int Bs      = W.B_stride;
+    const int abd_off = 12 * T.abd_body_num;
+
+    for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
+        lv < T.fem_vert_num;
+        lv += gridDim.y * blockDim.y)
+    {
+        if(T.boundary_type[T.fem_vert_offset + lv] != 0) continue;
+        const int slot = T.fem_vert_to_l0_slot[lv];
+        if(slot < 0) continue;
+        const int c0 = slot >> 4;
+        W.cg_z_f32[bidx(abd_off + lv * 3 + 0, e, Bs)] += W.mas_l1_z[bidx(c0 * 3 + 0, e, Bs)];
+        W.cg_z_f32[bidx(abd_off + lv * 3 + 1, e, Bs)] += W.mas_l1_z[bidx(c0 * 3 + 1, e, Bs)];
+        W.cg_z_f32[bidx(abd_off + lv * 3 + 2, e, Bs)] += W.mas_l1_z[bidx(c0 * 3 + 2, e, Bs)];
+    }
+}
+
+__global__ void k_pcg_dot_chunks_f32(DeviceSceneTemplate T,
+                                     DeviceWorldState    W,
+                                     const float*        vec_a,
+                                     const float*        vec_b,
+                                     const int*          envs,
+                                     int                 n_envs,
+                                     bool                ignore_converged,
+                                     bool                also_rr)
+{
+    __shared__ double s_sum[8][32];
+    __shared__ double s_rr[8][32];
+    const int tx    = threadIdx.x;
+    const int ty    = threadIdx.y;
+    const int chunk = blockIdx.y;  // 0..15
+    const int ai    = blockIdx.x * 32 + tx;
+    const int e     = (ai < n_envs) ? envs[ai] : -1;
+    const int Bs    = W.B_stride;
+
+    double part = 0.0;
+    double rsum = 0.0;
+    if(e >= 0 && (ignore_converged || !W.cg_converged[e]))
+    {
+        const int lane = chunk * 8 + ty;
+        for(int i = lane; i < T.total_dofs; i += 128)
+        {
+            const double a = static_cast<double>(vec_a[bidx(i, e, Bs)]);
+            const double b = static_cast<double>(vec_b[bidx(i, e, Bs)]);
+            part += a * b;
+            if(also_rr) rsum += a * a;
+        }
+    }
+    s_sum[ty][tx] = part;
+    if(also_rr) s_rr[ty][tx] = rsum;
+    __syncthreads();
+
+    if(ty == 0 && e >= 0)
+    {
+        double csum = 0.0;
+#pragma unroll
+        for(int k = 0; k < 8; ++k)
+            csum += s_sum[k][tx];
+        W.cg_red_part[bidx(chunk, e, Bs)] = csum;
+        if(also_rr && W.cg_rr_part)
+        {
+            double cr = 0.0;
+#pragma unroll
+            for(int k = 0; k < 8; ++k)
+                cr += s_rr[k][tx];
+            W.cg_rr_part[bidx(chunk, e, Bs)] = cr;
+        }
+    }
+}
+
+// FP32 PCG r.z finalize with automatic SPD (r.z <= 0) steepest-descent safeguard (0 frozen worlds!)
+__global__ void k_pcg_rz_finalize_f32(DeviceSceneTemplate T,
+                                      DeviceWorldState    W,
+                                      const int*          envs,
+                                      int                 n_envs,
+                                      bool                is_init,
+                                      int*                d_any_active_pcg,
+                                      unsigned long long* d_spd_fallbacks)
+{
+    const int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0) return;
+    const int Bs = W.B_stride;
+
+    double rz = 0.0;
+    double rr = 0.0;
+#pragma unroll
+    for(int c = 0; c < 16; ++c)
+    {
+        rz = __dadd_rn(rz, W.cg_red_part[bidx(c, e, Bs)]);
+        if(W.cg_rr_part) rr = __dadd_rn(rr, W.cg_rr_part[bidx(c, e, Bs)]);
+    }
+
+    int use_steepest = 0;
+    if(isfinite(rr) && rr > 1.0e-30 && (!isfinite(rz) || rz <= 1.0e-30))
+    {
+        rz           = rr;
+        use_steepest = 1;
+        if(d_spd_fallbacks && (is_init || !W.cg_converged[e]))
+            atomicAdd(d_spd_fallbacks, 1ULL);
+    }
+
+    if(is_init)
+    {
+        const int conv    = (!isfinite(rz) || rz <= 1.0e-30) ? 1 : 0;
+        W.cg_rz0[e]       = rz;
+        W.cg_rz[e]        = rz;
+        W.cg_rz_new[e]    = 0.0;
+        W.cg_converged[e] = conv;
+        W.ls_accept[e]    = (!conv && use_steepest) ? 1 : 0;
+        if(!conv && d_any_active_pcg) *d_any_active_pcg = 1;
+    }
+    else if(!W.cg_converged[e])
+    {
+        const double rz_old = W.cg_rz[e];
+        const double rz0    = W.cg_rz0[e];
+        if(!isfinite(rz) || fabs(rz) <= T.pcg_tol * fabs(rz0) || fabs(rz_old) <= 1.0e-30)
+        {
+            W.cg_converged[e] = 1;
+            W.cg_rz_new[e]    = 0.0;
+            W.ls_accept[e]    = 0;
+        }
+        else
+        {
+            W.cg_rz_new[e] = rz / rz_old;
+            W.cg_rz[e]     = rz;
+            W.ls_accept[e] = use_steepest;
+            if(d_any_active_pcg) *d_any_active_pcg = 1;
+        }
+    }
+}
+
+__global__ void k_pcg_update_p_f32(DeviceSceneTemplate T,
+                                   DeviceWorldState    W,
+                                   const int*          envs,
+                                   int                 n_envs,
+                                   bool                is_init)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0 || W.cg_converged[e]) return;
+    const int    Bs   = W.B_stride;
+    const float* zsrc = W.ls_accept[e] ? W.cg_r_f32 : W.cg_z_f32;
+
+    if(is_init)
+    {
+        for(int i = blockIdx.y * 8 + threadIdx.y; i < T.total_dofs; i += gridDim.y * 8)
+            W.cg_p_f32[bidx(i, e, Bs)] = zsrc[bidx(i, e, Bs)];
+    }
+    else
+    {
+        const float beta = static_cast<float>(W.cg_rz_new[e]);
+        for(int i = blockIdx.y * 8 + threadIdx.y; i < T.total_dofs; i += gridDim.y * 8)
+            W.cg_p_f32[bidx(i, e, Bs)] = zsrc[bidx(i, e, Bs)] + beta * W.cg_p_f32[bidx(i, e, Bs)];
+    }
+}
+
+__global__ void k_pcg_bsr_spmv_and_lift_f32(DeviceSceneTemplate T,
+                                            DeviceWorldState    W,
+                                            const int*          envs,
+                                            int                 n_envs)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0 || W.cg_converged[e]) return;
+    const int Bs      = W.B_stride;
+    const int abd_off = 12 * T.abd_body_num;
+
+    for(int ab_dof = blockIdx.y * blockDim.y + threadIdx.y;
+        ab_dof < abd_off;
+        ab_dof += gridDim.y * blockDim.y)
+    {
+        const int b = ab_dof / 12;
+        const int r = ab_dof % 12;
+        if(T.abd_is_fixed[b])
+        {
+            W.cg_Ap_f32[bidx(ab_dof, e, Bs)] = 0.0f;
+            continue;
+        }
+        if(T.abd_bsr_nnz > T.abd_body_num)
+        {
+            double    acc   = 0.0;
+            const int r_beg = T.abd_bsr_row_ptr[b];
+            const int r_end = T.abd_bsr_row_ptr[b + 1];
+            for(int s = r_beg; s < r_end; ++s)
+            {
+                const int    col_b = T.abd_bsr_col_idx[s];
+                const size_t base  = static_cast<size_t>(s) * 144 + r * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    acc += W.abd_bsr_val[bidx(base + c, e, Bs)]
+                         * static_cast<double>(W.cg_p_f32[bidx(col_b * 12 + c, e, Bs)]);
+            }
+            W.cg_Ap_f32[bidx(ab_dof, e, Bs)] = static_cast<float>(acc);
+        }
+        else
+        {
+            float     acc   = 0.0f;
+            const int r_beg = T.abd_bsr_row_ptr[b];
+            const int r_end = T.abd_bsr_row_ptr[b + 1];
+            for(int s = r_beg; s < r_end; ++s)
+            {
+                const int    col_b = T.abd_bsr_col_idx[s];
+                const size_t base  = static_cast<size_t>(s) * 144 + r * 12;
+#pragma unroll
+                for(int c = 0; c < 12; ++c)
+                    acc += W.abd_bsr_val_f32[bidx(base + c, e, Bs)]
+                         * W.cg_p_f32[bidx(col_b * 12 + c, e, Bs)];
+            }
+            W.cg_Ap_f32[bidx(ab_dof, e, Bs)] = acc;
+        }
+    }
+
+    for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
+        lv < T.fem_vert_num;
+        lv += gridDim.y * blockDim.y)
+    {
+        if(T.boundary_type[T.fem_vert_offset + lv] != 0)
+        {
+            W.cg_Ap_f32[bidx(abd_off + lv * 3 + 0, e, Bs)] = 0.0f;
+            W.cg_Ap_f32[bidx(abd_off + lv * 3 + 1, e, Bs)] = 0.0f;
+            W.cg_Ap_f32[bidx(abd_off + lv * 3 + 2, e, Bs)] = 0.0f;
+            continue;
+        }
+        float ax = 0.0f, ay = 0.0f, az = 0.0f;
+        const int r_beg = T.fem_bsr_row_ptr[lv];
+        const int r_end = T.fem_bsr_row_ptr[lv + 1];
+        for(int s = r_beg; s < r_end; ++s)
+        {
+            const int    col  = T.fem_bsr_col_idx[s];
+            const float  px   = W.cg_p_f32[bidx(abd_off + col * 3 + 0, e, Bs)];
+            const float  py   = W.cg_p_f32[bidx(abd_off + col * 3 + 1, e, Bs)];
+            const float  pz   = W.cg_p_f32[bidx(abd_off + col * 3 + 2, e, Bs)];
+            const size_t base = static_cast<size_t>(s) * 9;
+            ax += W.fem_bsr_val_f32[bidx(base + 0, e, Bs)] * px
+                + W.fem_bsr_val_f32[bidx(base + 1, e, Bs)] * py
+                + W.fem_bsr_val_f32[bidx(base + 2, e, Bs)] * pz;
+            ay += W.fem_bsr_val_f32[bidx(base + 3, e, Bs)] * px
+                + W.fem_bsr_val_f32[bidx(base + 4, e, Bs)] * py
+                + W.fem_bsr_val_f32[bidx(base + 5, e, Bs)] * pz;
+            az += W.fem_bsr_val_f32[bidx(base + 6, e, Bs)] * px
+                + W.fem_bsr_val_f32[bidx(base + 7, e, Bs)] * py
+                + W.fem_bsr_val_f32[bidx(base + 8, e, Bs)] * pz;
+        }
+        W.cg_Ap_f32[bidx(abd_off + lv * 3 + 0, e, Bs)] = ax;
+        W.cg_Ap_f32[bidx(abd_off + lv * 3 + 1, e, Bs)] = ay;
+        W.cg_Ap_f32[bidx(abd_off + lv * 3 + 2, e, Bs)] = az;
+    }
+}
+
+__device__ __forceinline__ float3 eval_chain_lifted_p_f32(const DeviceSceneTemplate& T,
+                                                          const DeviceWorldState&    W,
+                                                          uint32_t                   vid,
+                                                          int                        e,
+                                                          int                        Bs)
+{
+    if(static_cast<int>(vid) < T.abd_vert_num)
+    {
+        const int b = T.point_id_to_body_id[vid];
+        if(b < 0 || T.abd_is_fixed[b])
+            return make_float3(0.0f, 0.0f, 0.0f);
+        const double3 xb = T.abd_point_xbar[vid];
+        const float   xx = static_cast<float>(xb.x);
+        const float   xy = static_cast<float>(xb.y);
+        const float   xz = static_cast<float>(xb.z);
+        const size_t  qb = static_cast<size_t>(b) * 12;
+        const float   vx = W.cg_p_f32[bidx(qb + 0, e, Bs)]
+                         + W.cg_p_f32[bidx(qb + 3, e, Bs)] * xx
+                         + W.cg_p_f32[bidx(qb + 4, e, Bs)] * xy
+                         + W.cg_p_f32[bidx(qb + 5, e, Bs)] * xz;
+        const float   vy = W.cg_p_f32[bidx(qb + 1, e, Bs)]
+                         + W.cg_p_f32[bidx(qb + 6, e, Bs)] * xx
+                         + W.cg_p_f32[bidx(qb + 7, e, Bs)] * xy
+                         + W.cg_p_f32[bidx(qb + 8, e, Bs)] * xz;
+        const float   vz = W.cg_p_f32[bidx(qb + 2, e, Bs)]
+                         + W.cg_p_f32[bidx(qb + 9, e, Bs)] * xx
+                         + W.cg_p_f32[bidx(qb + 10, e, Bs)] * xy
+                         + W.cg_p_f32[bidx(qb + 11, e, Bs)] * xz;
+        return make_float3(vx, vy, vz);
+    }
+    if(T.boundary_type[vid] != 0)
+        return make_float3(0.0f, 0.0f, 0.0f);
+    const int abd_off = 12 * T.abd_body_num;
+    const int lv      = static_cast<int>(vid) - T.fem_vert_offset;
+    return make_float3(W.cg_p_f32[bidx(abd_off + lv * 3 + 0, e, Bs)],
+                       W.cg_p_f32[bidx(abd_off + lv * 3 + 1, e, Bs)],
+                       W.cg_p_f32[bidx(abd_off + lv * 3 + 2, e, Bs)]);
+}
+
+__global__ void k_pcg_lowrank_dots_f32(DeviceSceneTemplate T,
+                                       DeviceWorldState    W,
+                                       const int*          envs,
+                                       int                 n_envs)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0 || W.cg_converged[e]) return;
+    const int n_lr = W.lr_count[e];
+    if(n_lr <= 0) return;
+    const int Bs = W.B_stride;
+
+    for(int k = blockIdx.y * blockDim.y + threadIdx.y;
+        k < n_lr;
+        k += gridDim.y * blockDim.y)
+    {
+        const uint4  vids = W.lr_vids[bidx(k, e, Bs)];
+        const int    nv   = static_cast<int>(W.lr_nverts[bidx(k, e, Bs)]);
+        const size_t base = static_cast<size_t>(k) * 12;
+        float        dot  = 0.0f;
+        if(nv >= 1)
+        {
+            const float3 p0 = eval_chain_lifted_p_f32(T, W, vids.x, e, Bs);
+            dot += W.lr_u_f32[bidx(base + 0, e, Bs)] * p0.x
+                 + W.lr_u_f32[bidx(base + 1, e, Bs)] * p0.y
+                 + W.lr_u_f32[bidx(base + 2, e, Bs)] * p0.z;
+        }
+        if(nv >= 2)
+        {
+            const float3 p1 = eval_chain_lifted_p_f32(T, W, vids.y, e, Bs);
+            dot += W.lr_u_f32[bidx(base + 3, e, Bs)] * p1.x
+                 + W.lr_u_f32[bidx(base + 4, e, Bs)] * p1.y
+                 + W.lr_u_f32[bidx(base + 5, e, Bs)] * p1.z;
+        }
+        if(nv >= 3)
+        {
+            const float3 p2 = eval_chain_lifted_p_f32(T, W, vids.z, e, Bs);
+            dot += W.lr_u_f32[bidx(base + 6, e, Bs)] * p2.x
+                 + W.lr_u_f32[bidx(base + 7, e, Bs)] * p2.y
+                 + W.lr_u_f32[bidx(base + 8, e, Bs)] * p2.z;
+        }
+        if(nv >= 4)
+        {
+            const float3 p3 = eval_chain_lifted_p_f32(T, W, vids.w, e, Bs);
+            dot += W.lr_u_f32[bidx(base + 9, e, Bs)] * p3.x
+                 + W.lr_u_f32[bidx(base + 10, e, Bs)] * p3.y
+                 + W.lr_u_f32[bidx(base + 11, e, Bs)] * p3.z;
+        }
+        W.lr_dot_f32[bidx(k, e, Bs)] = dot;
+    }
+}
+
+// Cooperative 32-lane strided FP32 ABD low-rank contact SpMV pullback (0-ULP C1, STACK: 0!)
+__global__ void k_pcg_lowrank_abd_pullback_f32(DeviceSceneTemplate T,
+                                               DeviceWorldState    W,
+                                               const int*          envs,
+                                               int                 n_envs)
+{
+    if(T.abd_body_num <= 0) return;
+    __shared__ float s_acc[32][12][9];
+
+    const int tx = threadIdx.x;  // 0..7
+    const int ty = threadIdx.y;  // 0..31
+    const int b  = blockIdx.y;
+    if(b >= T.abd_body_num) return;
+
+    const int  ai     = blockIdx.x * 8 + tx;
+    const int  e      = (ai < n_envs) ? envs[ai] : -1;
+    const int  Bs     = W.B_stride;
+    const bool active = (e >= 0 && !W.cg_converged[e] && W.lr_count[e] > 0 && !T.abd_is_fixed[b]);
+
+    int beg = 0, end = 0;
+    if(active)
+    {
+        beg = W.lr_blk_ptr[bidx(b, e, Bs)];
+        end = W.lr_blk_ptr[bidx(b + 1, e, Bs)];
+    }
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+    float a6 = 0.0f, a7 = 0.0f, a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+
+    for(int p = beg + ty; p < end; p += 32)
+    {
+        const uint32_t packed = W.lr_blk_entries[bidx(p, e, Bs)];
+        const uint32_t k      = packed >> 2;
+        const float    dot    = W.lr_dot_f32[bidx(k, e, Bs)];
+        if(dot == 0.0f) continue;
+        const float*   wbuf   = ((packed & 3u) == 0u) ? W.lr_abd_w0_f32 : W.lr_abd_w1_f32;
+        const size_t   wb     = static_cast<size_t>(k) * 12;
+        a0  += dot * wbuf[bidx(wb + 0,  e, Bs)];
+        a1  += dot * wbuf[bidx(wb + 1,  e, Bs)];
+        a2  += dot * wbuf[bidx(wb + 2,  e, Bs)];
+        a3  += dot * wbuf[bidx(wb + 3,  e, Bs)];
+        a4  += dot * wbuf[bidx(wb + 4,  e, Bs)];
+        a5  += dot * wbuf[bidx(wb + 5,  e, Bs)];
+        a6  += dot * wbuf[bidx(wb + 6,  e, Bs)];
+        a7  += dot * wbuf[bidx(wb + 7,  e, Bs)];
+        a8  += dot * wbuf[bidx(wb + 8,  e, Bs)];
+        a9  += dot * wbuf[bidx(wb + 9,  e, Bs)];
+        a10 += dot * wbuf[bidx(wb + 10, e, Bs)];
+        a11 += dot * wbuf[bidx(wb + 11, e, Bs)];
+    }
+
+    s_acc[ty][0][tx]  = a0;  s_acc[ty][1][tx]  = a1;  s_acc[ty][2][tx]  = a2;  s_acc[ty][3][tx]  = a3;
+    s_acc[ty][4][tx]  = a4;  s_acc[ty][5][tx]  = a5;  s_acc[ty][6][tx]  = a6;  s_acc[ty][7][tx]  = a7;
+    s_acc[ty][8][tx]  = a8;  s_acc[ty][9][tx]  = a9;  s_acc[ty][10][tx] = a10; s_acc[ty][11][tx] = a11;
+    __syncthreads();
+
+    if(ty < 12 && end > beg)
+    {
+        float sum = 0.0f;
+#pragma unroll
+        for(int lane = 0; lane < 32; ++lane)
+            sum = __fadd_rn(sum, s_acc[lane][ty][tx]);
+        W.cg_Ap_f32[bidx(b * 12 + ty, e, Bs)] += sum;
+    }
+}
+
+__global__ void k_pcg_lowrank_gather_pullback_f32(DeviceSceneTemplate T,
+                                                  DeviceWorldState    W,
+                                                  const int*          envs,
+                                                  int                 n_envs)
+{
+    if(T.fem_vert_num <= 0) return;
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0 || W.cg_converged[e] || W.lr_count[e] <= 0) return;
+
+    const int Bs      = W.B_stride;
+    const int abd_off = 12 * T.abd_body_num;
+
+    for(int lv = blockIdx.y * blockDim.y + threadIdx.y;
+        lv < T.fem_vert_num;
+        lv += gridDim.y * blockDim.y)
+    {
+        {
+            const int blk = T.abd_body_num + lv;
+            const int beg = W.lr_blk_ptr[bidx(blk, e, Bs)];
+            const int end = W.lr_blk_ptr[bidx(blk + 1, e, Bs)];
+            if(beg >= end) continue;
+
+            float yx = 0.0f, yy = 0.0f, yz = 0.0f;
+            for(int p = beg; p < end; ++p)
+            {
+                const uint32_t packed = W.lr_blk_entries[bidx(p, e, Bs)];
+                const uint32_t k      = packed >> 2;
+                const uint32_t a      = packed & 3u;
+                const float    dot    = W.lr_dot_f32[bidx(k, e, Bs)];
+                if(dot == 0.0f) continue;
+                const size_t ubase = static_cast<size_t>(k) * 12 + a * 3;
+                yx += dot * W.lr_u_f32[bidx(ubase + 0, e, Bs)];
+                yy += dot * W.lr_u_f32[bidx(ubase + 1, e, Bs)];
+                yz += dot * W.lr_u_f32[bidx(ubase + 2, e, Bs)];
+            }
+            W.cg_Ap_f32[bidx(abd_off + lv * 3 + 0, e, Bs)] += yx;
+            W.cg_Ap_f32[bidx(abd_off + lv * 3 + 1, e, Bs)] += yy;
+            W.cg_Ap_f32[bidx(abd_off + lv * 3 + 2, e, Bs)] += yz;
+        }
+    }
+}
+
+__global__ void k_pcg_update_xr_f32(DeviceSceneTemplate T,
+                                    DeviceWorldState    W,
+                                    const int*          envs,
+                                    int                 n_envs)
+{
+    const int ai = blockIdx.x * 32 + threadIdx.x;
+    if(ai >= n_envs) return;
+    const int e = envs[ai];
+    if(e < 0 || W.cg_converged[e]) return;
+    const int   Bs = W.B_stride;
+    const float a  = static_cast<float>(W.cg_pAp[e]);
+
+    for(int i = blockIdx.y * 8 + threadIdx.y; i < T.total_dofs; i += gridDim.y * 8)
+    {
+        W.cg_x_f32[bidx(i, e, Bs)] += a * W.cg_p_f32[bidx(i, e, Bs)];
+        W.cg_r_f32[bidx(i, e, Bs)] -= a * W.cg_Ap_f32[bidx(i, e, Bs)];
+    }
+}
+
 }  // namespace batched_detail
 // ============================================================================
 // 6. Host Builder, VRAM-Tracked State Allocator, & Refill/Lockstep Scheduler
@@ -5907,6 +9330,10 @@ struct BatchedSimEngine::Impl
     DeviceBuf<double>                   t_fem_vol_rate;
     DeviceBuf<int>                      t_tet_bsr_slots;
     DeviceBuf<int>                      t_tet_color_order;
+    DeviceBuf<int>                      t_tet_vert_row_ptr;
+    DeviceBuf<uint32_t>                 t_tet_vert_ref;
+    DeviceBuf<int>                      t_tet_bsr_gather_ptr;
+    DeviceBuf<uint32_t>                 t_tet_bsr_gather_ref;
     std::vector<int>                    tet_color_offsets;
 
     DeviceBuf<uint3>                    t_tris;
@@ -5919,6 +9346,8 @@ struct BatchedSimEngine::Impl
     DeviceBuf<uint2>                    t_tri_edges;
     DeviceBuf<uint2>                    t_tri_edge_adj;
     DeviceBuf<Eigen::Matrix4d>          t_quad_bending_Q;
+    DeviceBuf<double>                   t_hinge_rest_theta;
+    DeviceBuf<double>                   t_hinge_ds_weight;
     DeviceBuf<int>                      t_hinge_bsr_slots;
     DeviceBuf<int>                      t_hinge_color_order;
     std::vector<int>                    hinge_color_offsets;
@@ -6030,9 +9459,16 @@ struct BatchedSimEngine::Impl
     DeviceBuf<float>                                w_mas_l0_inv;
     DeviceBuf<float>                                w_mas_l1_inv;
     DeviceBuf<float>                                w_mas_l2_inv;
+    DeviceBuf<double>                               w_mas_l1_mat;
+    DeviceBuf<double>                               w_mas_l2_mat;
     DeviceBuf<float>                                w_mas_l1_r;
     DeviceBuf<float>                                w_mas_l1_z;
     DeviceBuf<double>                               w_abd_precond_inv;
+
+    DeviceBuf<double>                               w_tet_elem_grad;
+    DeviceBuf<double>                               w_tet_elem_hess;
+    DeviceBuf<double>                               w_energy_part;
+    DeviceBuf<int>                                  w_energy_inf;
 
     DeviceBuf<double>                               w_rhs_grad;
     DeviceBuf<double>                               w_cg_x;
@@ -6107,9 +9543,109 @@ struct BatchedSimEngine::Impl
 
     DeviceBuf<int>                                  w_active_envs;
     DeviceBuf<int>                                  w_ls_envs;
+    DeviceBuf<int>                                  w_init_envs;
+    DeviceBuf<int>                                  w_done_envs;
+    DeviceBuf<int>                                  w_rb_envs;
     DeviceBuf<int>                                  w_pcg_active_flag;
+    DeviceBuf<unsigned long long>                   w_spd_fallbacks;
+
+    // Template extensions for v0.10.0 RL (per-body friction, inverse METIS map, physical PD, ABD ref frames)
+    DeviceBuf<double>                               t_vert_mu;
+    DeviceBuf<double>                               t_vert_mu_gd;
+    DeviceBuf<int>                                  t_input_to_metis;
+    DeviceBuf<double>                               t_drive_kp;
+    DeviceBuf<double>                               t_drive_kd;
+    DeviceBuf<double>                               t_drive_armature;
+    DeviceBuf<double3>                              t_abd_ref_xbar;
+    DeviceBuf<double>                               t_abd_ref_R0;
+    DeviceBuf<double>                               t_abd_A0_inv;
+    DeviceBuf<double3>                              t_abd_t_ref0;
+    DeviceBuf<int>                                  t_abd_tree_order;
+    DeviceBuf<int>                                  t_abd_tree_parent;
+    DeviceBuf<int>                                  t_abd_tree_slot_bp;
+    DeviceBuf<int>                                  t_abd_tree_slot_pb;
+
+    // Extra world control buffers for physical PD velocity target & feedforward torque bias
+    DeviceBuf<double>                               w_ctrl_qd_target;
+    DeviceBuf<double>                               w_ctrl_torque_bias;
+
+    // Optional FP32 mixed-precision PCG buffers (allocated lazily when use_fp32_pcg is enabled)
+    DeviceBuf<float>                                w_fem_bsr_val_f32;
+    DeviceBuf<float>                                w_abd_bsr_val_f32;
+    DeviceBuf<float>                                w_abd_precond_inv_f32;
+    DeviceBuf<float>                                w_lr_u_f32;
+    DeviceBuf<float>                                w_lr_dot_f32;
+    DeviceBuf<float>                                w_lr_abd_w0_f32;
+    DeviceBuf<float>                                w_lr_abd_w1_f32;
+    DeviceBuf<float>                                w_cg_x_f32;
+    DeviceBuf<float>                                w_cg_r_f32;
+    DeviceBuf<float>                                w_cg_z_f32;
+    DeviceBuf<float>                                w_cg_p_f32;
+    DeviceBuf<float>                                w_cg_Ap_f32;
+    DeviceBuf<double>                               w_cg_rr_part;
+
+    // Persistent contiguous [B, ...] float32 GPU buffers for zero-copy PyTorch / DLPack views
+    mutable bool                                    rl_views_allocated = false;
+    mutable DeviceBuf<float>                        v_vertices_f32;
+    mutable DeviceBuf<float>                        v_fem_pos_f32;
+    mutable DeviceBuf<float>                        v_fem_vel_f32;
+    mutable DeviceBuf<float>                        v_abd_poses_f32;
+    mutable DeviceBuf<float>                        v_abd_vels_f32;
+    mutable DeviceBuf<float>                        v_dof_pos_f32;
+    mutable DeviceBuf<float>                        v_dof_vel_f32;
+
+    // Cached topological kinematic-tree FK plans keyed by root_body_id
+    struct FKTreePlan
+    {
+        int                                            root_body = -1;
+        std::vector<int>                               h_bodies;
+        std::vector<batched_detail::ArticulationFKStep> h_steps;
+        DeviceBuf<int>                                 d_bodies;
+        DeviceBuf<batched_detail::ArticulationFKStep>  d_steps;
+    };
+    std::unordered_map<int, std::unique_ptr<FKTreePlan>> fk_plans;
+    int                                                  default_art_root = -1;
+
+    // Mapped pinned sync block & CUDA Graph cache for K-iter PCG inner block
+    batched_detail::PinnedSyncFlags*                h_sync_flags       = nullptr;
+    batched_detail::PinnedSyncFlags*                d_sync_flags       = nullptr;
+    cudaStream_t                                    compute_stream     = nullptr;
+    cudaEvent_t                                     stream_fence_event = nullptr;
+    std::unordered_map<int, cudaGraphExec_t>        pcg_graphs;
+    int                                             pcg_graph_check_int = 0;
 
     mutable DeviceBuf<double>                       w_export_scratch;
+
+    ~Impl()
+    {
+        clear_pcg_graphs();
+        if(stream_fence_event)
+        {
+            cudaEventDestroy(stream_fence_event);
+            stream_fence_event = nullptr;
+        }
+        if(compute_stream)
+        {
+            cudaStreamDestroy(compute_stream);
+            compute_stream = nullptr;
+        }
+        if(h_sync_flags)
+        {
+            cudaFreeHost(h_sync_flags);
+            h_sync_flags = nullptr;
+            d_sync_flags = nullptr;
+        }
+    }
+
+    void clear_pcg_graphs()
+    {
+        for(auto& kv : pcg_graphs)
+        {
+            if(kv.second)
+                cudaGraphExecDestroy(kv.second);
+        }
+        pcg_graphs.clear();
+    }
 
     void build_device_template(const BatchedSceneTemplateHost& h)
     {
@@ -6161,9 +9697,21 @@ struct BatchedSimEngine::Impl
         d_tmpl.collision_body_num = h.collision_body_num;
         d_tmpl.total_dofs         = 12 * h.abd_body_num + 3 * h.fem_vert_num;
 
-        const int raw_pcg_cap      = static_cast<int>(std::ceil(h.pcg_max_iter_ratio * std::max(32, d_tmpl.total_dofs)));
-        d_tmpl.pcg_max_iters       = std::max(64, std::min(3000, raw_pcg_cap));
-        d_tmpl.line_search_max_iter = std::max(8, h.line_search_max_iter);
+        const int raw_pcg_cap = static_cast<int>(std::ceil(h.pcg_max_iter_ratio * std::max(32, d_tmpl.total_dofs)));
+        int       pcg_cap_cfg = std::max(64, std::min(3000, raw_pcg_cap));
+        if(const char* env_pcg = std::getenv("STIFFGIPC_PCG_CAP"))
+        {
+            const int v = std::atoi(env_pcg);
+            if(v > 0) pcg_cap_cfg = std::max(16, std::min(3000, v));
+        }
+        int ls_cap_cfg = std::max(8, h.line_search_max_iter);
+        if(const char* env_ls = std::getenv("STIFFGIPC_LS_CAP"))
+        {
+            const int v = std::atoi(env_ls);
+            if(v > 0) ls_cap_cfg = std::max(4, std::min(64, v));
+        }
+        d_tmpl.pcg_max_iters        = pcg_cap_cfg;
+        d_tmpl.line_search_max_iter = ls_cap_cfg;
         d_tmpl.energy_abs_tol      = h.energy_abs_tol;
         d_tmpl.energy_rel_tol      = h.energy_rel_tol;
         d_tmpl.skip_all_collision  = h.skip_all_collision ? 1 : 0;
@@ -6188,6 +9736,22 @@ struct BatchedSimEngine::Impl
         d_tmpl.body_id_to_is_fem     = t_body_id_to_is_fem.ptr;
         d_tmpl.collision_skip_matrix = t_collision_skip_matrix.ptr;
         d_tmpl.ground_skip_body      = t_ground_skip_body.ptr;
+
+        if(!h.vert_mu.empty())    t_vert_mu.upload(h.vert_mu, vram_bytes);
+        if(!h.vert_mu_gd.empty()) t_vert_mu_gd.upload(h.vert_mu_gd, vram_bytes);
+        d_tmpl.vert_mu    = t_vert_mu.ptr;
+        d_tmpl.vert_mu_gd = t_vert_mu_gd.ptr;
+
+        std::vector<int> inv_m2i(h.num_verts, 0);
+        for(int mv = 0; mv < h.num_verts; ++mv)
+        {
+            const int iv = (mv < static_cast<int>(h.vertex_metis_to_input.size()))
+                             ? h.vertex_metis_to_input[mv]
+                             : mv;
+            if(iv >= 0 && iv < h.num_verts) inv_m2i[iv] = mv;
+        }
+        t_input_to_metis.upload(inv_m2i, vram_bytes);
+        d_tmpl.input_to_metis = t_input_to_metis.ptr;
 
         // ---- Build FEM full symmetric 3x3 BSR & greedy element coloring ----
         const int n_fv = h.fem_vert_num;
@@ -6291,6 +9855,60 @@ struct BatchedSimEngine::Impl
         build_greedy_coloring(n_tris, n_fv, tri_nodes, tri_order, tri_color_offsets);
         build_greedy_coloring(n_hinges, n_fv, hinge_nodes, hinge_order, hinge_color_offsets);
 
+        // Build deterministic zero-atomic CSR gather lists for full-SM parallel tet evaluation
+        // (iterating in tet_order preserves 0-ULP identical addition order to colored assembly!)
+        const int                        n_fem_nnz = static_cast<int>(fem_col_idx.size());
+        std::vector<std::vector<uint32_t>> v_tet_buckets(n_fv);
+        std::vector<std::vector<uint32_t>> s_tet_buckets(n_fem_nnz);
+        for(int ci = 0; ci < n_tets; ++ci)
+        {
+            const int      tid   = tet_order[ci];
+            const uint4    tet   = h.fem_tets[tid];
+            const uint32_t gv[4] = {tet.x, tet.y, tet.z, tet.w};
+            for(int a = 0; a < 4; ++a)
+            {
+                if(h.boundary_type[gv[a]] != 0) continue;
+                const int lv = tet_nodes[tid][a];
+                if(lv >= 0 && lv < n_fv)
+                    v_tet_buckets[lv].push_back((static_cast<uint32_t>(tid) << 2) | static_cast<uint32_t>(a));
+            }
+            for(int ii = 0; ii < 4; ++ii)
+            {
+                if(h.boundary_type[gv[ii]] != 0) continue;
+                for(int jj = ii; jj < 4; ++jj)
+                {
+                    if(h.boundary_type[gv[jj]] != 0) continue;
+                    const uint32_t ub   = static_cast<uint32_t>(batched_detail::tet_upper_blk10(ii, jj));
+                    const int      s_ij = tet_slots[tid * 16 + ii * 4 + jj];
+                    if(s_ij >= 0 && s_ij < n_fem_nnz)
+                        s_tet_buckets[s_ij].push_back((static_cast<uint32_t>(tid) << 5) | (ub << 1) | 0u);
+                    if(ii != jj)
+                    {
+                        const int s_ji = tet_slots[tid * 16 + jj * 4 + ii];
+                        if(s_ji >= 0 && s_ji < n_fem_nnz)
+                            s_tet_buckets[s_ji].push_back((static_cast<uint32_t>(tid) << 5) | (ub << 1) | 1u);
+                    }
+                }
+            }
+        }
+        std::vector<int>      tet_vert_row_ptr(n_fv + 1, 0);
+        std::vector<uint32_t> tet_vert_ref;
+        for(int lv = 0; lv < n_fv; ++lv)
+        {
+            tet_vert_row_ptr[lv] = static_cast<int>(tet_vert_ref.size());
+            tet_vert_ref.insert(tet_vert_ref.end(), v_tet_buckets[lv].begin(), v_tet_buckets[lv].end());
+        }
+        tet_vert_row_ptr[n_fv] = static_cast<int>(tet_vert_ref.size());
+
+        std::vector<int>      tet_bsr_gather_ptr(n_fem_nnz + 1, 0);
+        std::vector<uint32_t> tet_bsr_gather_ref;
+        for(int s = 0; s < n_fem_nnz; ++s)
+        {
+            tet_bsr_gather_ptr[s] = static_cast<int>(tet_bsr_gather_ref.size());
+            tet_bsr_gather_ref.insert(tet_bsr_gather_ref.end(), s_tet_buckets[s].begin(), s_tet_buckets[s].end());
+        }
+        tet_bsr_gather_ptr[n_fem_nnz] = static_cast<int>(tet_bsr_gather_ref.size());
+
         t_fem_tets.upload(h.fem_tets, vram_bytes);
         t_fem_dm_inv.upload(h.fem_dm_inv, vram_bytes);
         t_fem_vol.upload(h.fem_vol, vram_bytes);
@@ -6298,15 +9916,23 @@ struct BatchedSimEngine::Impl
         t_fem_vol_rate.upload(h.fem_vol_rate, vram_bytes);
         t_tet_bsr_slots.upload(tet_slots, vram_bytes);
         t_tet_color_order.upload(tet_order, vram_bytes);
+        t_tet_vert_row_ptr.upload(tet_vert_row_ptr, vram_bytes);
+        t_tet_vert_ref.upload(tet_vert_ref, vram_bytes);
+        t_tet_bsr_gather_ptr.upload(tet_bsr_gather_ptr, vram_bytes);
+        t_tet_bsr_gather_ref.upload(tet_bsr_gather_ref, vram_bytes);
 
-        d_tmpl.num_fem_tets    = n_tets;
-        d_tmpl.fem_tets        = t_fem_tets.ptr;
-        d_tmpl.fem_dm_inv      = t_fem_dm_inv.ptr;
-        d_tmpl.fem_vol         = t_fem_vol.ptr;
-        d_tmpl.fem_len_rate    = t_fem_len_rate.ptr;
-        d_tmpl.fem_vol_rate    = t_fem_vol_rate.ptr;
-        d_tmpl.tet_bsr_slots   = t_tet_bsr_slots.ptr;
-        d_tmpl.tet_color_order = t_tet_color_order.ptr;
+        d_tmpl.num_fem_tets       = n_tets;
+        d_tmpl.fem_tets           = t_fem_tets.ptr;
+        d_tmpl.fem_dm_inv         = t_fem_dm_inv.ptr;
+        d_tmpl.fem_vol            = t_fem_vol.ptr;
+        d_tmpl.fem_len_rate       = t_fem_len_rate.ptr;
+        d_tmpl.fem_vol_rate       = t_fem_vol_rate.ptr;
+        d_tmpl.tet_bsr_slots      = t_tet_bsr_slots.ptr;
+        d_tmpl.tet_color_order    = t_tet_color_order.ptr;
+        d_tmpl.tet_vert_row_ptr   = t_tet_vert_row_ptr.ptr;
+        d_tmpl.tet_vert_ref       = t_tet_vert_ref.ptr;
+        d_tmpl.tet_bsr_gather_ptr = t_tet_bsr_gather_ptr.ptr;
+        d_tmpl.tet_bsr_gather_ref = t_tet_bsr_gather_ref.ptr;
 
         t_tris.upload(h.tris, vram_bytes);
         t_tri_dm_inv.upload(h.tri_dm_inv, vram_bytes);
@@ -6321,18 +9947,59 @@ struct BatchedSimEngine::Impl
         d_tmpl.tri_bsr_slots   = t_tri_bsr_slots.ptr;
         d_tmpl.tri_color_order = t_tri_color_order.ptr;
 
+        std::vector<double> h_hinge_rest_theta(n_hinges, 0.0);
+        std::vector<double> h_hinge_ds_weight(n_hinges, 0.0);
+        double              max_abs_rest_theta = 0.0;
+        for(int hid = 0; hid < n_hinges; ++hid)
+        {
+            const uint2 ed  = h.tri_edges[hid];
+            const uint2 adj = h.tri_edge_adj[hid];
+            if(adj.y == static_cast<uint32_t>(-1)) continue;
+            const double3 r0 = h.rest_vertices[ed.x];
+            const double3 r1 = h.rest_vertices[ed.y];
+            const double3 r2 = h.rest_vertices[adj.x];
+            const double3 r3 = h.rest_vertices[adj.y];
+
+            double  th0 = 0.0;
+            double3 dg0, dg1, dg2, dg3;
+            if(batched_detail::eval_dihedral_angle_and_grad(r0, r1, r2, r3, th0, false, dg0, dg1, dg2, dg3))
+            {
+                h_hinge_rest_theta[hid] = th0;
+                max_abs_rest_theta      = std::max(max_abs_rest_theta, std::abs(th0));
+
+                const double3 e0 = make_double3(r1.x - r0.x, r1.y - r0.y, r1.z - r0.z);
+                const double3 e1 = make_double3(r2.x - r0.x, r2.y - r0.y, r2.z - r0.z);
+                const double3 e2 = make_double3(r3.x - r0.x, r3.y - r0.y, r3.z - r0.z);
+                const double  l2 = e0.x * e0.x + e0.y * e0.y + e0.z * e0.z;
+                const double3 c1 = make_double3(e0.y * e1.z - e0.z * e1.y,
+                                                e0.z * e1.x - e0.x * e1.z,
+                                                e0.x * e1.y - e0.y * e1.x);
+                const double3 c2 = make_double3(e0.y * e2.z - e0.z * e2.y,
+                                                e0.z * e2.x - e0.x * e2.z,
+                                                e0.x * e2.y - e0.y * e2.x);
+                const double  a  = 0.5 * std::sqrt(c1.x * c1.x + c1.y * c1.y + c1.z * c1.z)
+                                 + 0.5 * std::sqrt(c2.x * c2.x + c2.y * c2.y + c2.z * c2.z);
+                h_hinge_ds_weight[hid] = (a > 1.0e-20) ? ((3.0 / 3.7) * l2 / a) : 0.0;
+            }
+        }
+
         t_tri_edges.upload(h.tri_edges, vram_bytes);
         t_tri_edge_adj.upload(h.tri_edge_adj, vram_bytes);
         t_quad_bending_Q.upload(h.quad_bending_Q, vram_bytes);
+        t_hinge_rest_theta.upload(h_hinge_rest_theta, vram_bytes);
+        t_hinge_ds_weight.upload(h_hinge_ds_weight, vram_bytes);
         t_hinge_bsr_slots.upload(hinge_slots, vram_bytes);
         t_hinge_color_order.upload(hinge_order, vram_bytes);
 
-        d_tmpl.num_hinges        = n_hinges;
-        d_tmpl.tri_edges         = t_tri_edges.ptr;
-        d_tmpl.tri_edge_adj      = t_tri_edge_adj.ptr;
-        d_tmpl.quad_bending_Q    = t_quad_bending_Q.ptr;
-        d_tmpl.hinge_bsr_slots   = t_hinge_bsr_slots.ptr;
-        d_tmpl.hinge_color_order = t_hinge_color_order.ptr;
+        d_tmpl.num_hinges           = n_hinges;
+        d_tmpl.use_dihedral_bending = (max_abs_rest_theta > 1.0e-4) ? 1 : 0;
+        d_tmpl.tri_edges            = t_tri_edges.ptr;
+        d_tmpl.tri_edge_adj         = t_tri_edge_adj.ptr;
+        d_tmpl.quad_bending_Q       = t_quad_bending_Q.ptr;
+        d_tmpl.hinge_rest_theta     = t_hinge_rest_theta.ptr;
+        d_tmpl.hinge_ds_weight      = t_hinge_ds_weight.ptr;
+        d_tmpl.hinge_bsr_slots      = t_hinge_bsr_slots.ptr;
+        d_tmpl.hinge_color_order    = t_hinge_color_order.ptr;
 
         t_fem_bsr_row_ptr.upload(fem_row_ptr, vram_bytes);
         t_fem_bsr_col_idx.upload(fem_col_idx, vram_bytes);
@@ -6373,10 +10040,139 @@ struct BatchedSimEngine::Impl
             }
             else
             {
-                n_l0 = (n_fv + 15) / 16;
-                l0_slot_to_lv.assign(n_l0 * 16, -1);
-                for(int lv = 0; lv < n_fv; ++lv)
-                    l0_slot_to_lv[lv] = lv;
+                // Connected-component spatial Morton + greedy BSR-neighbor 16-vertex MAS clustering
+                // (prevents mixing disconnected shells/solids and cuts multi-body PCG iters by 5x-10x!)
+                auto expand_bits10 = [](uint32_t v) -> uint32_t {
+                    v = (v * 0x00010001u) & 0xFF0000FFu;
+                    v = (v * 0x00000101u) & 0x0F00F00Fu;
+                    v = (v * 0x00000011u) & 0xC30C30C3u;
+                    v = (v * 0x00000005u) & 0x49249249u;
+                    return v;
+                };
+                auto morton30 = [&](double nx, double ny, double nz) -> uint32_t {
+                    const uint32_t ix = static_cast<uint32_t>(std::min(1023.0, std::max(0.0, nx * 1023.0)));
+                    const uint32_t iy = static_cast<uint32_t>(std::min(1023.0, std::max(0.0, ny * 1023.0)));
+                    const uint32_t iz = static_cast<uint32_t>(std::min(1023.0, std::max(0.0, nz * 1023.0)));
+                    return (expand_bits10(ix) << 2) | (expand_bits10(iy) << 1) | expand_bits10(iz);
+                };
+
+                std::vector<int> comp_id(n_fv, -1);
+                std::vector<int> assigned(n_fv, 0);
+                std::vector<int> morton_rank(n_fv, 0);
+                int              n_comps = 0;
+
+                l0_slot_to_lv.clear();
+                for(int root = 0; root < n_fv; ++root)
+                {
+                    if(comp_id[root] >= 0) continue;
+                    std::vector<int> comp_verts;
+                    std::queue<int>  q;
+                    comp_id[root] = n_comps;
+                    q.push(root);
+                    while(!q.empty())
+                    {
+                        const int u = q.front();
+                        q.pop();
+                        comp_verts.push_back(u);
+                        for(int k = fem_row_ptr[u]; k < fem_row_ptr[u + 1]; ++k)
+                        {
+                            const int v = fem_col_idx[k];
+                            if(v >= 0 && v < n_fv && comp_id[v] < 0)
+                            {
+                                comp_id[v] = n_comps;
+                                q.push(v);
+                            }
+                        }
+                    }
+
+                    double3 bmin = make_double3(1.0e30, 1.0e30, 1.0e30);
+                    double3 bmax = make_double3(-1.0e30, -1.0e30, -1.0e30);
+                    for(int u : comp_verts)
+                    {
+                        const double3 p = h.rest_vertices[h.fem_vert_offset + u];
+                        bmin.x = std::min(bmin.x, p.x); bmin.y = std::min(bmin.y, p.y); bmin.z = std::min(bmin.z, p.z);
+                        bmax.x = std::max(bmax.x, p.x); bmax.y = std::max(bmax.y, p.y); bmax.z = std::max(bmax.z, p.z);
+                    }
+                    const double dx = std::max(1.0e-12, bmax.x - bmin.x);
+                    const double dy = std::max(1.0e-12, bmax.y - bmin.y);
+                    const double dz = std::max(1.0e-12, bmax.z - bmin.z);
+
+                    std::vector<std::pair<uint32_t, int>> mlist;
+                    mlist.reserve(comp_verts.size());
+                    for(int u : comp_verts)
+                    {
+                        const double3 p = h.rest_vertices[h.fem_vert_offset + u];
+                        mlist.emplace_back(morton30((p.x - bmin.x) / dx, (p.y - bmin.y) / dy, (p.z - bmin.z) / dz), u);
+                    }
+                    std::sort(mlist.begin(), mlist.end());
+                    for(size_t idx = 0; idx < mlist.size(); ++idx)
+                        morton_rank[mlist[idx].second] = static_cast<int>(idx);
+
+                    struct ClusterRec
+                    {
+                        uint32_t    mcode;
+                        int         slots[16];
+                    };
+                    std::vector<ClusterRec> comp_clusters;
+                    for(const auto& pr : mlist)
+                    {
+                        const int seed = pr.second;
+                        if(assigned[seed]) continue;
+                        ClusterRec cl;
+                        for(int s = 0; s < 16; ++s) cl.slots[s] = -1;
+                        cl.slots[0]    = seed;
+                        assigned[seed] = 1;
+                        int csize      = 1;
+
+                        while(csize < 16)
+                        {
+                            int best_v     = -1;
+                            int best_score = -1;
+                            int best_rank  = std::numeric_limits<int>::max();
+                            for(int s = 0; s < csize; ++s)
+                            {
+                                const int u = cl.slots[s];
+                                for(int k = fem_row_ptr[u]; k < fem_row_ptr[u + 1]; ++k)
+                                {
+                                    const int cand = fem_col_idx[k];
+                                    if(cand < 0 || cand >= n_fv || assigned[cand] || comp_id[cand] != n_comps)
+                                        continue;
+                                    int score = 0;
+                                    for(int s2 = 0; s2 < csize; ++s2)
+                                        if(find_bsr_slot(fem_row_ptr, fem_col_idx, cand, cl.slots[s2]) >= 0)
+                                            ++score;
+                                    if(score > best_score || (score == best_score && morton_rank[cand] < best_rank))
+                                    {
+                                        best_score = score;
+                                        best_rank  = morton_rank[cand];
+                                        best_v     = cand;
+                                    }
+                                }
+                            }
+                            if(best_v < 0) break;
+                            cl.slots[csize++] = best_v;
+                            assigned[best_v]  = 1;
+                        }
+
+                        double3 cen = make_double3(0.0, 0.0, 0.0);
+                        for(int s = 0; s < csize; ++s)
+                        {
+                            const double3 p = h.rest_vertices[h.fem_vert_offset + cl.slots[s]];
+                            cen.x += p.x; cen.y += p.y; cen.z += p.z;
+                        }
+                        cen.x /= csize; cen.y /= csize; cen.z /= csize;
+                        cl.mcode = morton30((cen.x - bmin.x) / dx, (cen.y - bmin.y) / dy, (cen.z - bmin.z) / dz);
+                        comp_clusters.push_back(cl);
+                    }
+
+                    std::sort(comp_clusters.begin(), comp_clusters.end(),
+                              [](const ClusterRec& a, const ClusterRec& b) { return a.mcode < b.mcode; });
+                    for(const auto& cl : comp_clusters)
+                        for(int s = 0; s < 16; ++s)
+                            l0_slot_to_lv.push_back(cl.slots[s]);
+                    ++n_comps;
+                }
+                n_l0 = static_cast<int>(l0_slot_to_lv.size() / 16);
             }
             for(int s = 0; s < n_l0 * 16; ++s)
             {
@@ -6650,6 +10446,103 @@ struct BatchedSimEngine::Impl
         d_tmpl.abd_bsr_col_idx   = t_abd_bsr_col_idx.ptr;
         d_tmpl.abd_bsr_diag_slot = t_abd_bsr_diag_slot.ptr;
 
+        // Detect acyclic ABD joint forest (<= MAX_SMEM_ABD_BODIES) for Exact Zero-Fill Sparse Tree Block-Schur Preconditioner
+        bool is_forest = (nb > 0 && nb <= batched_detail::MAX_SMEM_ABD_BODIES
+                          && abd_col_idx.size() > static_cast<size_t>(nb));
+        if(const char* env_tree = std::getenv("STIFFGIPC_ABD_TREE_PRECOND"))
+        {
+            if(std::atoi(env_tree) == 0) is_forest = false;
+        }
+        std::vector<int> tree_order;
+        std::vector<int> tree_parent;
+        std::vector<int> tree_slot_bp;
+        std::vector<int> tree_slot_pb;
+        if(is_forest)
+        {
+            std::vector<int> state(nb, 0);
+            std::vector<int> parent_of_body(nb, -1);
+            std::vector<int> bfs_list;
+            bfs_list.reserve(nb);
+            for(int root = 0; root < nb && is_forest; ++root)
+            {
+                if(h.abd_is_fixed[root] || state[root] != 0) continue;
+                state[root]          = 1;
+                parent_of_body[root] = -1;
+                size_t q_head        = bfs_list.size();
+                bfs_list.push_back(root);
+                while(q_head < bfs_list.size() && is_forest)
+                {
+                    const int u = bfs_list[q_head++];
+                    for(int v : abd_adj[u])
+                    {
+                        if(v == u || h.abd_is_fixed[v]) continue;
+                        if(v == parent_of_body[u]) continue;
+                        if(state[v] != 0)
+                        {
+                            is_forest = false;
+                            break;
+                        }
+                        state[v]          = 1;
+                        parent_of_body[v] = u;
+                        bfs_list.push_back(v);
+                    }
+                }
+            }
+            if(is_forest)
+            {
+                tree_order.reserve(nb);
+                for(int k = static_cast<int>(bfs_list.size()) - 1; k >= 0; --k)
+                    tree_order.push_back(bfs_list[k]);
+                for(int b = 0; b < nb; ++b)
+                {
+                    if(h.abd_is_fixed[b])
+                    {
+                        parent_of_body[b] = -1;
+                        tree_order.push_back(b);
+                    }
+                }
+                tree_parent.resize(nb, -1);
+                tree_slot_bp.resize(nb, -1);
+                tree_slot_pb.resize(nb, -1);
+                for(int idx = 0; idx < nb; ++idx)
+                {
+                    const int b      = tree_order[idx];
+                    const int p      = parent_of_body[b];
+                    tree_parent[idx] = p;
+                    if(p >= 0)
+                    {
+                        tree_slot_bp[idx] = find_bsr_slot(abd_row_ptr, abd_col_idx, b, p);
+                        tree_slot_pb[idx] = find_bsr_slot(abd_row_ptr, abd_col_idx, p, b);
+                        if(tree_slot_bp[idx] < 0 || tree_slot_pb[idx] < 0)
+                        {
+                            is_forest = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if(is_forest)
+        {
+            t_abd_tree_order.upload(tree_order, vram_bytes);
+            t_abd_tree_parent.upload(tree_parent, vram_bytes);
+            t_abd_tree_slot_bp.upload(tree_slot_bp, vram_bytes);
+            t_abd_tree_slot_pb.upload(tree_slot_pb, vram_bytes);
+            d_tmpl.abd_is_forest    = 1;
+            d_tmpl.abd_tree_order   = t_abd_tree_order.ptr;
+            d_tmpl.abd_tree_parent  = t_abd_tree_parent.ptr;
+            d_tmpl.abd_tree_slot_bp = t_abd_tree_slot_bp.ptr;
+            d_tmpl.abd_tree_slot_pb = t_abd_tree_slot_pb.ptr;
+        }
+        else
+        {
+            d_tmpl.abd_is_forest    = 0;
+            d_tmpl.abd_tree_order   = nullptr;
+            d_tmpl.abd_tree_parent  = nullptr;
+            d_tmpl.abd_tree_slot_bp = nullptr;
+            d_tmpl.abd_tree_slot_pb = nullptr;
+        }
+
         t_joints.upload(h.joints, vram_bytes);
         t_joint_bsr_slots.upload(j_slots, vram_bytes);
         t_joint_color_order.upload(j_order, vram_bytes);
@@ -6709,6 +10602,316 @@ struct BatchedSimEngine::Impl
         d_tmpl.e_bvh_leaf_num = h.e_bvh_leaf_num;
         d_tmpl.e_bvh_nodes    = t_e_bvh_nodes.ptr;
         d_tmpl.e_bvh_meta     = t_e_bvh_meta.ptr;
+
+        // Default ABD reference frames: t_ref0 = p0 (COM / origin in load pose), R_ref0 = I_3
+        if(nb > 0)
+        {
+            std::vector<double3> ref_xbar(nb, make_double3(0.0, 0.0, 0.0));
+            std::vector<double>  ref_R0(nb * 9, 0.0);
+            std::vector<double>  a0_inv(nb * 9, 0.0);
+            std::vector<double3> t_ref0(nb, make_double3(0.0, 0.0, 0.0));
+            for(int b = 0; b < nb; ++b)
+            {
+                const Eigen::Vector3d p0 = h.abd_init_q[b].head<3>();
+                const Matrix3x3       A0 = extract_A(h.abd_init_q[b]);
+                const Matrix3x3       Ai = A0.inverse();
+                t_ref0[b]                = make_double3(p0.x(), p0.y(), p0.z());
+                ref_xbar[b]              = make_double3(0.0, 0.0, 0.0);  // p0 + A0*0 = p0
+                ref_R0[b * 9 + 0] = 1.0; ref_R0[b * 9 + 4] = 1.0; ref_R0[b * 9 + 8] = 1.0;
+                for(int r = 0; r < 3; ++r)
+                    for(int c = 0; c < 3; ++c)
+                        a0_inv[b * 9 + r * 3 + c] = Ai(r, c);
+            }
+            t_abd_ref_xbar.upload(ref_xbar, vram_bytes);
+            t_abd_ref_R0.upload(ref_R0, vram_bytes);
+            t_abd_A0_inv.upload(a0_inv, vram_bytes);
+            t_abd_t_ref0.upload(t_ref0, vram_bytes);
+            d_tmpl.abd_ref_xbar = t_abd_ref_xbar.ptr;
+            d_tmpl.abd_ref_R0   = t_abd_ref_R0.ptr;
+            d_tmpl.abd_A0_inv   = t_abd_A0_inv.ptr;
+            d_tmpl.abd_t_ref0   = t_abd_t_ref0.ptr;
+        }
+    }
+
+    FKTreePlan* get_or_build_fk_plan(int requested_root)
+    {
+        const int nb = host_tmpl.abd_body_num;
+        if(nb <= 0) return nullptr;
+
+        // Build directed & undirected joint adjacency among free ABD bodies
+        struct RawEdge
+        {
+            int     u, v;
+            int     drive_idx;     // -1 = fixed
+            int     is_prismatic;  // 0 = rev/fixed, 1 = pris
+            Vector3 anchor_w0;
+            Vector3 axis_w0;       // positive rotation/translation axis of v wrt u
+            double  init_offset;
+        };
+        std::vector<RawEdge> edges;
+        auto find_rev_anchor = [&](int p, int c) -> Vector3 {
+            for(const auto& jnt : host_tmpl.joints)
+            {
+                if(jnt.has_direction_constraint == 0 && jnt.num_points > 0)
+                {
+                    if(jnt.parent_body_id == p && jnt.child_body_id == c)
+                    {
+                        const Vector3   p0 = host_tmpl.abd_init_q[p].head<3>();
+                        const Matrix3x3 A0 = extract_A(host_tmpl.abd_init_q[p]);
+                        Vector3         acc = Vector3::Zero();
+                        for(int k = 0; k < jnt.num_points; ++k)
+                            acc += p0 + A0 * jnt.parent_xbar[k];
+                        return acc / static_cast<double>(jnt.num_points);
+                    }
+                    if(jnt.parent_body_id == c && jnt.child_body_id == p)
+                    {
+                        const Vector3   p0 = host_tmpl.abd_init_q[p].head<3>();
+                        const Matrix3x3 A0 = extract_A(host_tmpl.abd_init_q[p]);
+                        Vector3         acc = Vector3::Zero();
+                        for(int k = 0; k < jnt.num_points; ++k)
+                            acc += p0 + A0 * jnt.child_xbar[k];
+                        return acc / static_cast<double>(jnt.num_points);
+                    }
+                }
+            }
+            return host_tmpl.abd_init_q[c].head<3>();
+        };
+
+        for(int i = 0; i < static_cast<int>(host_tmpl.rev_drives.size()); ++i)
+        {
+            const auto&     drv = host_tmpl.rev_drives[i];
+            const int       p   = drv.parent_body_id;
+            const int       c   = drv.child_body_id;
+            const Matrix3x3 Ap0 = extract_A(host_tmpl.abd_init_q[p]);
+            Vector3         ax  = (Ap0 * drv.p_bar).cross(Ap0 * drv.pN_bar);
+            if(ax.norm() > 1.0e-12) ax.normalize();
+            else                    ax = Vector3(0.0, 0.0, 1.0);
+            const Vector3 anc = find_rev_anchor(p, c);
+            edges.push_back({p, c, i, 0, anc, ax, drv.initial_angle_offset});
+        }
+        for(int i = 0; i < static_cast<int>(host_tmpl.pris_drives.size()); ++i)
+        {
+            const auto&     drv = host_tmpl.pris_drives[i];
+            const int       p   = drv.parent_body_id;
+            const int       c   = drv.child_body_id;
+            const Matrix3x3 Ap0 = extract_A(host_tmpl.abd_init_q[p]);
+            Vector3         ax  = Ap0 * drv.tp_bar;
+            if(ax.norm() > 1.0e-12) ax.normalize();
+            else                    ax = Vector3(1.0, 0.0, 0.0);
+            const Vector3 anc = host_tmpl.abd_init_q[p].head<3>() + Ap0 * drv.Cp_bar;
+            edges.push_back({p, c, static_cast<int>(host_tmpl.rev_drives.size()) + i, 1, anc, ax, 0.0});
+        }
+        for(const auto& jnt : host_tmpl.joints)
+        {
+            if(jnt.has_direction_constraint != 0)
+            {
+                const int     p   = jnt.parent_body_id;
+                const int     c   = jnt.child_body_id;
+                const Vector3 anc = host_tmpl.abd_init_q[c].head<3>();
+                edges.push_back({p, c, -1, 0, anc, Vector3(0.0, 0.0, 1.0), 0.0});
+            }
+        }
+
+        int root = requested_root;
+        if(root < 0)
+        {
+            if(default_art_root >= 0)
+                root = default_art_root;
+            else
+            {
+                std::vector<int> indeg(nb, 0);
+                std::vector<int> outdeg(nb, 0);
+                for(const auto& ed : edges)
+                {
+                    if(ed.u >= 0 && ed.u < nb && ed.v >= 0 && ed.v < nb)
+                    {
+                        ++outdeg[ed.u];
+                        ++indeg[ed.v];
+                    }
+                }
+                int best_b = -1;
+                for(int b = 0; b < nb; ++b)
+                {
+                    if(!host_tmpl.abd_is_fixed[b] && indeg[b] == 0 && outdeg[b] > 0)
+                    {
+                        best_b = b;
+                        break;
+                    }
+                }
+                if(best_b < 0)
+                {
+                    for(int b = 0; b < nb; ++b)
+                    {
+                        if(indeg[b] == 0 && outdeg[b] > 0)
+                        {
+                            best_b = b;
+                            break;
+                        }
+                    }
+                }
+                if(best_b < 0)
+                {
+                    for(int b = 0; b < nb; ++b)
+                        if(!host_tmpl.abd_is_fixed[b]) { best_b = b; break; }
+                }
+                default_art_root = best_b;
+                root             = best_b;
+            }
+        }
+        if(root < 0 || root >= nb) return nullptr;
+
+        auto it = fk_plans.find(root);
+        if(it != fk_plans.end()) return it->second.get();
+
+        auto             plan = std::make_unique<FKTreePlan>();
+        plan->root_body       = root;
+        std::vector<int> vis(nb, 0);
+        std::queue<int>  q;
+        vis[root] = 1;
+        q.push(root);
+        plan->h_bodies.push_back(root);
+
+        while(!q.empty())
+        {
+            const int u = q.front();
+            q.pop();
+            for(const auto& ed : edges)
+            {
+                int     child = -1;
+                Vector3 ax    = ed.axis_w0;
+                if(ed.u == u && ed.v >= 0 && ed.v < nb && !vis[ed.v] && !host_tmpl.abd_is_fixed[ed.v])
+                {
+                    child = ed.v;
+                }
+                else if(ed.v == u && ed.u >= 0 && ed.u < nb && !vis[ed.u] && !host_tmpl.abd_is_fixed[ed.u])
+                {
+                    child = ed.u;
+                    ax    = -ed.axis_w0;
+                }
+                if(child >= 0)
+                {
+                    vis[child] = 1;
+                    q.push(child);
+                    plan->h_bodies.push_back(child);
+                    batched_detail::ArticulationFKStep st{};
+                    st.child_body   = child;
+                    st.parent_body  = u;
+                    st.drive_idx    = ed.drive_idx;
+                    st.is_prismatic = ed.is_prismatic;
+                    st.anchor_w0    = make_double3(ed.anchor_w0.x(), ed.anchor_w0.y(), ed.anchor_w0.z());
+                    st.axis_w0      = make_double3(ax.x(), ax.y(), ax.z());
+                    st.init_offset  = ed.init_offset;
+                    plan->h_steps.push_back(st);
+                }
+            }
+        }
+        plan->d_bodies.upload(plan->h_bodies, vram_bytes);
+        if(!plan->h_steps.empty())
+            plan->d_steps.upload(plan->h_steps, vram_bytes);
+        FKTreePlan* raw = plan.get();
+        fk_plans[root]  = std::move(plan);
+        return raw;
+    }
+
+    void ensure_fp32_pcg_buffers()
+    {
+        const size_t Bs         = static_cast<size_t>(d_ws.B_stride);
+        const size_t n_fem_bsr  = static_cast<size_t>(d_tmpl.fem_bsr_nnz) * 9 * Bs;
+        const size_t n_lr12     = static_cast<size_t>(d_ws.lr_cap) * 12 * Bs;
+        const size_t n_lr1      = static_cast<size_t>(d_ws.lr_cap) * Bs;
+        const size_t n_dofs     = static_cast<size_t>(d_tmpl.total_dofs) * Bs;
+
+        if(n_fem_bsr > 0 && w_fem_bsr_val_f32.count < n_fem_bsr)
+            w_fem_bsr_val_f32.alloc(n_fem_bsr, vram_bytes);
+        if(w_lr_u_f32.count < n_lr12)
+            w_lr_u_f32.alloc(n_lr12, vram_bytes);
+        if(w_lr_dot_f32.count < n_lr1)
+            w_lr_dot_f32.alloc(n_lr1, vram_bytes);
+        if(d_tmpl.abd_body_num > 0)
+        {
+            const size_t n_abd_bsr  = static_cast<size_t>(d_tmpl.abd_bsr_nnz) * 144 * Bs;
+            const size_t n_abd_pinv = static_cast<size_t>(d_tmpl.abd_body_num) * 144 * Bs;
+            if(n_abd_bsr > 0 && w_abd_bsr_val_f32.count < n_abd_bsr)
+                w_abd_bsr_val_f32.alloc(n_abd_bsr, vram_bytes);
+            if(n_abd_pinv > 0 && w_abd_precond_inv_f32.count < n_abd_pinv)
+                w_abd_precond_inv_f32.alloc(n_abd_pinv, vram_bytes);
+            if(w_lr_abd_w0_f32.count < n_lr12) w_lr_abd_w0_f32.alloc(n_lr12, vram_bytes);
+            if(w_lr_abd_w1_f32.count < n_lr12) w_lr_abd_w1_f32.alloc(n_lr12, vram_bytes);
+        }
+        if(n_dofs > 0 && w_cg_x_f32.count < n_dofs)
+        {
+            w_cg_x_f32.alloc(n_dofs, vram_bytes);
+            w_cg_r_f32.alloc(n_dofs, vram_bytes);
+            w_cg_z_f32.alloc(n_dofs, vram_bytes);
+            w_cg_p_f32.alloc(n_dofs, vram_bytes);
+            w_cg_Ap_f32.alloc(n_dofs, vram_bytes);
+        }
+        if(w_cg_rr_part.count < 16 * Bs)
+            w_cg_rr_part.alloc(16 * Bs, vram_bytes);
+
+        d_ws.fem_bsr_val_f32     = w_fem_bsr_val_f32.ptr;
+        d_ws.abd_bsr_val_f32     = w_abd_bsr_val_f32.ptr;
+        d_ws.abd_precond_inv_f32 = w_abd_precond_inv_f32.ptr;
+        d_ws.lr_u_f32        = w_lr_u_f32.ptr;
+        d_ws.lr_dot_f32      = w_lr_dot_f32.ptr;
+        d_ws.lr_abd_w0_f32   = w_lr_abd_w0_f32.ptr;
+        d_ws.lr_abd_w1_f32   = w_lr_abd_w1_f32.ptr;
+        d_ws.cg_x_f32        = w_cg_x_f32.ptr;
+        d_ws.cg_r_f32        = w_cg_r_f32.ptr;
+        d_ws.cg_z_f32        = w_cg_z_f32.ptr;
+        d_ws.cg_p_f32        = w_cg_p_f32.ptr;
+        d_ws.cg_Ap_f32       = w_cg_Ap_f32.ptr;
+        d_ws.cg_rr_part      = w_cg_rr_part.ptr;
+    }
+
+    void ensure_rl_view_buffers() const
+    {
+        if(rl_views_allocated) return;
+        CUDA_SAFE_CALL(cudaSetDevice(cfg.cuda_device));
+        const size_t B     = static_cast<size_t>(d_ws.B);
+        const size_t n_v   = B * std::max(1, d_tmpl.num_verts) * 3;
+        const size_t n_fv  = B * std::max(1, d_tmpl.fem_vert_num) * 3;
+        const size_t n_ab7 = B * std::max(1, d_tmpl.abd_body_num) * 7;
+        const size_t n_ab6 = B * std::max(1, d_tmpl.abd_body_num) * 6;
+        const size_t n_drv = B * std::max(1, d_tmpl.num_rev_drives + d_tmpl.num_pris_drives);
+
+        size_t& trk = const_cast<size_t&>(vram_bytes);
+        v_vertices_f32.alloc(n_v, trk);
+        v_fem_pos_f32.alloc(n_fv, trk);
+        v_fem_vel_f32.alloc(n_fv, trk);
+        v_abd_poses_f32.alloc(n_ab7, trk);
+        v_abd_vels_f32.alloc(n_ab6, trk);
+        v_dof_pos_f32.alloc(n_drv, trk);
+        v_dof_vel_f32.alloc(n_drv, trk);
+        rl_views_allocated = true;
+    }
+
+    void sync_rl_views_on_gpu() const
+    {
+        using namespace batched_detail;
+        ensure_rl_view_buffers();
+        const int B     = d_ws.B;
+        const int n_drv = d_tmpl.num_rev_drives + d_tmpl.num_pris_drives;
+        if(d_tmpl.num_verts > 0)
+        {
+            k_sync_rl_vertices_view<<<grid2d(B, d_tmpl.num_verts), dim3(32, 8)>>>(
+                d_tmpl, d_ws, t_vertex_metis_to_input.ptr, v_vertices_f32.ptr);
+        }
+        if(d_tmpl.fem_vert_num > 0)
+        {
+            k_sync_rl_fem_views<<<grid2d(B, d_tmpl.fem_vert_num), dim3(32, 8)>>>(
+                d_tmpl, d_ws, t_vertex_metis_to_input.ptr, v_fem_pos_f32.ptr, v_fem_vel_f32.ptr);
+        }
+        if(d_tmpl.abd_body_num > 0)
+        {
+            k_sync_rl_abd_views<<<grid2d(B, d_tmpl.abd_body_num), dim3(32, 8)>>>(
+                d_tmpl, d_ws, v_abd_poses_f32.ptr, v_abd_vels_f32.ptr);
+        }
+        if(n_drv > 0)
+        {
+            k_sync_rl_dof_views<<<grid2d(B, n_drv), dim3(32, 8)>>>(
+                d_tmpl, d_ws, v_dof_pos_f32.ptr, v_dof_vel_f32.ptr);
+        }
     }
 
     void alloc_contact_buffers(int dcd_cap, int ccd_cap, int lr_cap)
@@ -6835,6 +11038,9 @@ struct BatchedSimEngine::Impl
             d_ws.lr_abd_w0      = w_lr_abd_w0.ptr;
             d_ws.lr_abd_w1      = w_lr_abd_w1.ptr;
             d_ws.lr_blk_entries = w_lr_blk_entries.ptr;
+            if(cfg.use_fp32_pcg)
+                ensure_fp32_pcg_buffers();
+            clear_pcg_graphs();
         }
     }
 
@@ -6959,6 +11165,10 @@ struct BatchedSimEngine::Impl
         w_mas_l0_inv.alloc(static_cast<size_t>(d_tmpl.num_l0_clusters) * 136 * 9 * Bs, vram_bytes);
         w_mas_l1_inv.alloc(static_cast<size_t>(d_tmpl.num_l1_clusters) * 136 * 9 * Bs, vram_bytes);
         w_mas_l2_inv.alloc(static_cast<size_t>(d_tmpl.num_l2_clusters) * 136 * 9 * Bs, vram_bytes);
+        if(d_tmpl.num_l1_clusters > 0)
+            w_mas_l1_mat.alloc(static_cast<size_t>(d_tmpl.num_l1_clusters) * 136 * 9 * Bs, vram_bytes);
+        if(d_tmpl.num_l2_clusters > 0)
+            w_mas_l2_mat.alloc(static_cast<size_t>(d_tmpl.num_l2_clusters) * 136 * 9 * Bs, vram_bytes);
         w_mas_l1_r.alloc(std::max<size_t>(1, d_tmpl.num_l0_clusters) * 3 * Bs, vram_bytes);
         w_mas_l1_z.alloc(std::max<size_t>(1, d_tmpl.num_l0_clusters) * 3 * Bs, vram_bytes);
         w_abd_precond_inv.alloc(static_cast<size_t>(d_tmpl.abd_body_num) * 144 * Bs, vram_bytes);
@@ -6966,9 +11176,25 @@ struct BatchedSimEngine::Impl
         d_ws.mas_l0_inv      = w_mas_l0_inv.ptr;
         d_ws.mas_l1_inv      = w_mas_l1_inv.ptr;
         d_ws.mas_l2_inv      = w_mas_l2_inv.ptr;
+        d_ws.mas_l1_mat      = w_mas_l1_mat.ptr;
+        d_ws.mas_l2_mat      = w_mas_l2_mat.ptr;
         d_ws.mas_l1_r        = w_mas_l1_r.ptr;
         d_ws.mas_l1_z        = w_mas_l1_z.ptr;
         d_ws.abd_precond_inv = w_abd_precond_inv.ptr;
+
+        const size_t tet_scratch_bytes = static_cast<size_t>(d_tmpl.num_fem_tets) * 102ULL * Bs * sizeof(double);
+        if(d_tmpl.num_fem_tets > 0 && tet_scratch_bytes <= (8ULL << 30))
+        {
+            w_tet_elem_grad.alloc(static_cast<size_t>(d_tmpl.num_fem_tets) * 12 * Bs, vram_bytes);
+            w_tet_elem_hess.alloc(static_cast<size_t>(d_tmpl.num_fem_tets) * 90 * Bs, vram_bytes);
+        }
+        d_ws.tet_elem_grad = w_tet_elem_grad.ptr;
+        d_ws.tet_elem_hess = w_tet_elem_hess.ptr;
+
+        w_energy_part.alloc(32 * Bs, vram_bytes);
+        w_energy_inf.alloc(16 * Bs, vram_bytes);
+        d_ws.energy_part = w_energy_part.ptr;
+        d_ws.energy_inf  = w_energy_inf.ptr;
 
         w_rhs_grad.alloc(n_dofs, vram_bytes);
         w_cg_x.alloc(n_dofs, vram_bytes);
@@ -7083,10 +11309,44 @@ struct BatchedSimEngine::Impl
 
         w_active_envs.alloc(Bs, vram_bytes);
         w_ls_envs.alloc(Bs, vram_bytes);
+        w_init_envs.alloc(Bs, vram_bytes);
+        w_done_envs.alloc(Bs, vram_bytes);
+        w_rb_envs.alloc(Bs, vram_bytes);
         w_pcg_active_flag.alloc(1, vram_bytes);
+        w_spd_fallbacks.alloc(1, vram_bytes);
 
         d_ws.active_envs = w_active_envs.ptr;
         d_ws.ls_envs     = w_ls_envs.ptr;
+
+        const int n_total_d = d_tmpl.num_rev_drives + d_tmpl.num_pris_drives;
+        if(n_total_d > 0)
+        {
+            w_ctrl_qd_target.alloc(static_cast<size_t>(n_total_d) * Bs, vram_bytes);
+            w_ctrl_torque_bias.alloc(static_cast<size_t>(n_total_d) * Bs, vram_bytes);
+            d_ws.ctrl_qd_target   = w_ctrl_qd_target.ptr;
+            d_ws.ctrl_torque_bias = w_ctrl_torque_bias.ptr;
+        }
+
+        if(!h_sync_flags)
+        {
+            CUDA_SAFE_CALL(cudaHostAlloc(reinterpret_cast<void**>(&h_sync_flags),
+                                         sizeof(batched_detail::PinnedSyncFlags),
+                                         cudaHostAllocMapped));
+            CUDA_SAFE_CALL(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_sync_flags),
+                                                    h_sync_flags, 0));
+        }
+        std::memset(h_sync_flags, 0, sizeof(batched_detail::PinnedSyncFlags));
+        d_ws.any_overflow = &d_sync_flags->any_ovf;
+
+        if(!compute_stream)
+            CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
+        if(!stream_fence_event)
+            CUDA_SAFE_CALL(cudaEventCreateWithFlags(&stream_fence_event, cudaEventDisableTiming));
+
+        if(cfg.use_fp32_pcg)
+            ensure_fp32_pcg_buffers();
+        if(cfg.auto_sync_rl_views)
+            ensure_rl_view_buffers();
     }
 
     static dim3 grid2d(int n_envs, int n_items, int ty = 8)
@@ -7094,6 +11354,39 @@ struct BatchedSimEngine::Impl
         const int gx = std::max(1, (n_envs + 31) / 32);
         const int gy = std::max(1, std::min(64, (std::max(1, n_items) + ty - 1) / ty));
         return dim3(gx, gy);
+    }
+
+    static dim3 grid2d8(int n_envs, int n_items, int ty = 16)
+    {
+        const int gx = std::max(1, (n_envs + 7) / 8);
+        const int gy = std::max(1, std::min(256, (std::max(1, n_items) + ty - 1) / ty));
+        return dim3(gx, gy);
+    }
+
+    void eval_total_energy_device(const int* d_envs, int n_envs, bool is_trial)
+    {
+        using namespace batched_detail;
+        if(n_envs <= 0) return;
+        k_eval_total_energy_chunks<<<dim3(std::max(1, (n_envs + 7) / 8), 16), dim3(8, 16)>>>(
+            d_tmpl, d_ws, d_envs, n_envs, is_trial);
+        k_eval_total_energy_finalize<<<(n_envs + 127) / 128, 128>>>(
+            d_ws, d_envs, n_envs, is_trial);
+    }
+
+    void pullback_contact_rhs_device(const int* d_envs, int n_envs, bool grad_only_to_cgz)
+    {
+        using namespace batched_detail;
+        if(n_envs <= 0) return;
+        if(d_tmpl.abd_body_num > 0)
+        {
+            k_pullback_abd_contact_rhs<<<dim3(std::max(1, (n_envs + 7) / 8), d_tmpl.abd_body_num), dim3(8, 16)>>>(
+                d_tmpl, d_ws, d_envs, n_envs, grad_only_to_cgz);
+        }
+        if(d_tmpl.fem_vert_num > 0)
+        {
+            k_pullback_fem_contact_rhs<<<grid2d8(n_envs, d_tmpl.fem_vert_num), dim3(8, 16)>>>(
+                d_tmpl, d_ws, d_envs, n_envs, grad_only_to_cgz);
+        }
     }
 
     void run_dcd_and_sort(const int* d_envs, int n_envs)
@@ -7166,15 +11459,33 @@ struct BatchedSimEngine::Impl
         using namespace batched_detail;
         if(n_envs <= 0) return;
 
-        k_assemble_kinetic_and_abd_shape<<<grid2d(n_envs, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
+        k_assemble_kinetic_and_abd_shape<<<grid2d8(n_envs, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(8, 16)>>>(
             d_tmpl, d_ws, d_envs, n_envs, grad_only_to_cgr);
 
-        for(size_t c = 0; c + 1 < tet_color_offsets.size(); ++c)
+        if(d_tmpl.num_fem_tets > 0)
         {
-            const int cb = tet_color_offsets[c], ce = tet_color_offsets[c + 1];
-            if(ce > cb)
-                k_assemble_fem_tets_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
-                    d_tmpl, d_ws, d_envs, n_envs, cb, ce, grad_only_to_cgr);
+            if(d_ws.tet_elem_grad && d_ws.tet_elem_hess)
+            {
+                k_eval_fem_tets_all<<<grid2d8(n_envs, d_tmpl.num_fem_tets), dim3(8, 16)>>>(
+                    d_tmpl, d_ws, d_envs, n_envs, grad_only_to_cgr);
+                k_gather_fem_tet_grad<<<grid2d8(n_envs, d_tmpl.fem_vert_num), dim3(8, 16)>>>(
+                    d_tmpl, d_ws, d_envs, n_envs, grad_only_to_cgr);
+                if(!grad_only_to_cgr)
+                {
+                    k_gather_fem_tet_hess<<<grid2d8(n_envs, d_tmpl.fem_bsr_nnz), dim3(8, 16)>>>(
+                        d_tmpl, d_ws, d_envs, n_envs);
+                }
+            }
+            else
+            {
+                for(size_t c = 0; c + 1 < tet_color_offsets.size(); ++c)
+                {
+                    const int cb = tet_color_offsets[c], ce = tet_color_offsets[c + 1];
+                    if(ce > cb)
+                        k_assemble_fem_tets_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
+                            d_tmpl, d_ws, d_envs, n_envs, cb, ce, grad_only_to_cgr);
+                }
+            }
         }
         if(include_cloth)
         {
@@ -7182,14 +11493,14 @@ struct BatchedSimEngine::Impl
             {
                 const int cb = tri_color_offsets[c], ce = tri_color_offsets[c + 1];
                 if(ce > cb)
-                    k_assemble_cloth_tris_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
+                    k_assemble_cloth_tris_color<<<grid2d8(n_envs, ce - cb), dim3(8, 16)>>>(
                         d_tmpl, d_ws, d_envs, n_envs, cb, ce, grad_only_to_cgr);
             }
             for(size_t c = 0; c + 1 < hinge_color_offsets.size(); ++c)
             {
                 const int cb = hinge_color_offsets[c], ce = hinge_color_offsets[c + 1];
                 if(ce > cb)
-                    k_assemble_cloth_hinges_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
+                    k_assemble_cloth_hinges_color<<<grid2d8(n_envs, ce - cb), dim3(8, 16)>>>(
                         d_tmpl, d_ws, d_envs, n_envs, cb, ce, grad_only_to_cgr);
             }
         }
@@ -7197,112 +11508,112 @@ struct BatchedSimEngine::Impl
         {
             const int cb = joint_color_offsets[c], ce = joint_color_offsets[c + 1];
             if(ce > cb)
-                k_assemble_abd_couplings_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
+                k_assemble_abd_couplings_color<<<grid2d8(n_envs, ce - cb), dim3(8, 16)>>>(
                     d_tmpl, d_ws, d_envs, n_envs, 0, cb, ce, grad_only_to_cgr);
         }
         for(size_t c = 0; c + 1 < rev_color_offsets.size(); ++c)
         {
             const int cb = rev_color_offsets[c], ce = rev_color_offsets[c + 1];
             if(ce > cb)
-                k_assemble_abd_couplings_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
+                k_assemble_abd_couplings_color<<<grid2d8(n_envs, ce - cb), dim3(8, 16)>>>(
                     d_tmpl, d_ws, d_envs, n_envs, 1, cb, ce, grad_only_to_cgr);
         }
         for(size_t c = 0; c + 1 < pris_j_color_offsets.size(); ++c)
         {
             const int cb = pris_j_color_offsets[c], ce = pris_j_color_offsets[c + 1];
             if(ce > cb)
-                k_assemble_abd_couplings_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
+                k_assemble_abd_couplings_color<<<grid2d8(n_envs, ce - cb), dim3(8, 16)>>>(
                     d_tmpl, d_ws, d_envs, n_envs, 2, cb, ce, grad_only_to_cgr);
         }
         for(size_t c = 0; c + 1 < pris_d_color_offsets.size(); ++c)
         {
             const int cb = pris_d_color_offsets[c], ce = pris_d_color_offsets[c + 1];
             if(ce > cb)
-                k_assemble_abd_couplings_color<<<grid2d(n_envs, ce - cb), dim3(32, 8)>>>(
+                k_assemble_abd_couplings_color<<<grid2d8(n_envs, ce - cb), dim3(8, 16)>>>(
                     d_tmpl, d_ws, d_envs, n_envs, 3, cb, ce, grad_only_to_cgr);
         }
     }
 
-    // Check overflow_mask for envs; if any world overflowed, rollback ONLY overflowing worlds
-    // to their step-start snapshot, double the required contact buffer capacity, and return true!
-    bool check_and_handle_overflow(const std::vector<int>& host_envs, uint64_t& rollback_counter)
+    // Fast zero-D2H-copy overflow check via mapped pinned flag; collects & rolls back ONLY on rare overflow!
+    bool check_and_handle_overflow_device(const int* d_envs, int n_envs, uint64_t& rollback_counter)
     {
         using namespace batched_detail;
-        if(host_envs.empty()) return false;
+        if(n_envs <= 0) return false;
 
-        std::vector<int> h_ovf(d_ws.B_stride, 0);
-        CUDA_SAFE_CALL(cudaMemcpy(h_ovf.data(), d_ws.overflow_mask,
-                                  d_ws.B * sizeof(int), cudaMemcpyDeviceToHost));
+        volatile PinnedSyncFlags* vf = h_sync_flags;
+        CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+        if(vf->any_ovf == 0)
+            return false;
 
-        int              union_mask = 0;
-        std::vector<int> rb_envs;
-        for(int e : host_envs)
-        {
-            if(h_ovf[e] != 0)
-            {
-                union_mask |= h_ovf[e];
-                rb_envs.push_back(e);
-            }
-        }
-        if(rb_envs.empty()) return false;
+        k_collect_overflow_envs<<<1, 1>>>(d_ws, d_envs, n_envs, w_rb_envs.ptr, d_sync_flags);
+        CUDA_SAFE_CALL(cudaStreamSynchronize(0));
 
-        rollback_counter += rb_envs.size();
-        CUDA_SAFE_CALL(cudaMemcpy(d_ws.ls_envs, rb_envs.data(),
-                                  rb_envs.size() * sizeof(int), cudaMemcpyHostToDevice));
-        k_rollback_overflow_worlds<<<(static_cast<int>(rb_envs.size()) + 31) / 32, dim3(32, 8)>>>(
-            d_tmpl, d_ws, d_ws.ls_envs, static_cast<int>(rb_envs.size()));
+        const int n_rb  = vf->n_rb;
+        const int umask = vf->union_ovf;
+        vf->any_ovf     = 0;
+        vf->union_ovf   = 0;
+        if(n_rb <= 0) return false;
 
-        grow_contact_buffers_preserving_friction((union_mask & 1) != 0,
-                                                 (union_mask & 2) != 0,
-                                                 (union_mask & 4) != 0);
+        rollback_counter += static_cast<uint64_t>(n_rb);
+        k_rollback_overflow_worlds<<<(n_rb + 31) / 32, dim3(32, 8)>>>(
+            d_tmpl, d_ws, w_rb_envs.ptr, n_rb);
+
+        grow_contact_buffers_preserving_friction((umask & 1) != 0,
+                                                 (umask & 2) != 0,
+                                                 (umask & 4) != 0);
         return true;
     }
 
-    // Initialize worlds starting a new timestep (snapshot + drive slew + x_tilde + initKappa + lagged friction)
-    void initialize_step_start_worlds(const std::vector<int>& init_envs, uint64_t& rollback_counter)
+    // Initialize worlds starting a new timestep directly from device w_init_envs
+    void initialize_step_start_worlds_device(int n_init, uint64_t& rollback_counter)
     {
         using namespace batched_detail;
-        if(init_envs.empty()) return;
+        if(n_init <= 0) return;
 
         while(true)
         {
-            const int n_init = static_cast<int>(init_envs.size());
-            CUDA_SAFE_CALL(cudaMemcpy(d_ws.ls_envs, init_envs.data(),
-                                      n_init * sizeof(int), cudaMemcpyHostToDevice));
-
             k_step_init_snapshot_ctrl_tilde<<<(n_init + 31) / 32, dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init);
+                d_tmpl, d_ws, w_init_envs.ptr, n_init);
             k_reconstruct_x_all<<<grid2d(n_init, d_tmpl.num_verts), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init, true);
+                d_tmpl, d_ws, w_init_envs.ptr, n_init, true);
 
-            run_dcd_and_sort(d_ws.ls_envs, n_init);
-            if(check_and_handle_overflow(init_envs, rollback_counter))
+            run_dcd_and_sort(w_init_envs.ptr, n_init);
+            if(check_and_handle_overflow_device(w_init_envs.ptr, n_init, rollback_counter))
                 continue;
 
             // Per-world initKappa (g_E in cg_r, unit-kappa g_c in cg_z)
-            assemble_colored_non_contact(d_ws.ls_envs, n_init, true, false);
+            assemble_colored_non_contact(w_init_envs.ptr, n_init, true, false);
             k_zero_y_all<<<grid2d(n_init, d_tmpl.num_verts * 3), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init);
+                d_tmpl, d_ws, w_init_envs.ptr, n_init);
             k_compute_barrier_lowrank<<<grid2d(n_init, d_ws.dcd_cap), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init, 1.0, true);
-            k_scatter_contacts_deterministic<<<(n_init + 31) / 32, 32>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init, 1.0, true);
-            k_pullback_contact_rhs<<<grid2d(n_init, std::max(d_tmpl.abd_body_num, d_tmpl.fem_vert_num)), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init, true);
+                d_tmpl, d_ws, w_init_envs.ptr, n_init, 1.0, true);
+            k_scatter_contacts_deterministic<<<(n_init + 7) / 8, 8>>>(
+                d_tmpl, d_ws, w_init_envs.ptr, n_init, 1.0, true);
+            pullback_contact_rhs_device(w_init_envs.ptr, n_init, true);
             k_init_kappa_reduce<<<(n_init + 31) / 32, dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init);
+                d_tmpl, d_ws, w_init_envs.ptr, n_init);
 
             // Freeze lagged friction contacts & weights from canonically sorted step-start contacts
             k_build_friction_sets<<<grid2d(n_init, std::max(d_ws.dcd_cap, d_tmpl.num_surf_verts)), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.ls_envs, n_init);
+                d_tmpl, d_ws, w_init_envs.ptr, n_init);
             break;
         }
     }
 
-    uint64_t solve_batched_pcg(const int* d_envs, int n_envs)
+    uint64_t solve_batched_pcg(const int* d_envs, int n_envs, uint64_t& graph_launches_out)
     {
         using namespace batched_detail;
         if(n_envs <= 0) return 0;
+
+        const bool use_f32   = cfg.use_fp32_pcg;
+        const int  check_int = std::max(1, cfg.pcg_check_interval);
+        if(pcg_graph_check_int != check_int)
+        {
+            clear_pcg_graphs();
+            pcg_graph_check_int = check_int;
+        }
+        if(use_f32)
+            ensure_fp32_pcg_buffers();
 
         // 1. Invert 3-level 48x48 MAS blocks + 12x12 ABD Cholesky preconditioner blocks
         if(d_tmpl.num_l0_clusters > 0)
@@ -7311,10 +11622,15 @@ struct BatchedSimEngine::Impl
                 d_tmpl, d_ws, d_envs, n_envs);
             if(d_tmpl.enable_multilevel_mas && d_tmpl.num_l1_clusters > 0)
             {
+                const int gx8_c = std::max(1, (n_envs + 7) / 8);
+                k_assemble_coarse_mas_mat<1><<<dim3(gx8_c, d_tmpl.num_l1_clusters * 136), dim3(8, 16)>>>(
+                    d_tmpl, d_ws, d_envs, n_envs);
                 k_batched_mas_sweep48_invert<1><<<dim3(n_envs, d_tmpl.num_l1_clusters), 96>>>(
                     d_tmpl, d_ws, d_envs, n_envs);
                 if(d_tmpl.num_l2_clusters > 0)
                 {
+                    k_assemble_coarse_mas_mat<2><<<dim3(gx8_c, d_tmpl.num_l2_clusters * 136), dim3(8, 16)>>>(
+                        d_tmpl, d_ws, d_envs, n_envs);
                     k_batched_mas_sweep48_invert<2><<<dim3(n_envs, d_tmpl.num_l2_clusters), 96>>>(
                         d_tmpl, d_ws, d_envs, n_envs);
                 }
@@ -7322,96 +11638,244 @@ struct BatchedSimEngine::Impl
         }
         if(d_tmpl.abd_body_num > 0)
         {
-            k_batched_abd_precond_invert<<<grid2d(n_envs, d_tmpl.abd_body_num), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_envs, n_envs);
+            if(d_tmpl.abd_is_forest)
+            {
+                k_batched_abd_tree_factor<<<std::max(1, (n_envs + 7) / 8), dim3(8, 12)>>>(
+                    d_tmpl, d_ws, d_envs, n_envs);
+            }
+            else
+            {
+                k_batched_abd_precond_invert<<<grid2d(n_envs, d_tmpl.abd_body_num), dim3(32, 8)>>>(
+                    d_tmpl, d_ws, d_envs, n_envs);
+            }
         }
 
-        // 2. Zero-spill cooperative preconditioner & 16-chunk SM-saturating PCG loop
         const int  gx32   = std::max(1, (n_envs + 31) / 32);
-        const int  gx128  = std::max(1, (n_envs + 127) / 128);
-        const dim3 g_dofs = grid2d(n_envs, d_tmpl.total_dofs);
-        const dim3 g_spmv = grid2d(n_envs, std::max(12 * d_tmpl.abd_body_num, d_tmpl.fem_vert_num));
-        const dim3 g_blks = grid2d(n_envs, 12 * d_tmpl.abd_body_num + d_tmpl.fem_vert_num);
+        const int  n_pad  = (d_envs == d_ws.active_envs) ? (gx32 * 32) : n_envs;
+        const int  gx128  = std::max(1, (n_pad + 127) / 128);
+        const dim3 g_dofs = grid2d(n_pad, d_tmpl.total_dofs);
+        const dim3 g_spmv = grid2d(n_pad, std::max(12 * d_tmpl.abd_body_num, d_tmpl.fem_vert_num));
 
-        auto launch_preconditioner = [&](bool is_init) {
+        if(use_f32)
+        {
+            const size_t pack_span = std::max(
+                std::max(static_cast<size_t>(d_tmpl.fem_bsr_nnz) * 9,
+                         static_cast<size_t>(d_ws.lr_cap) * 12),
+                std::max(static_cast<size_t>(d_tmpl.abd_bsr_nnz) * 144,
+                         static_cast<size_t>(d_tmpl.abd_body_num) * 144));
+            if(pack_span > 0)
+            {
+                k_pack_pcg_fp32<<<grid2d(n_pad, static_cast<int>(std::min<size_t>(pack_span, 65536))), dim3(32, 8)>>>(
+                    d_tmpl, d_ws, d_envs, n_pad);
+            }
+        }
+
+        auto emit_preconditioner = [&](cudaStream_t st, bool is_init) {
             if(d_tmpl.abd_body_num > 0)
             {
                 if(d_tmpl.abd_bsr_nnz > d_tmpl.abd_body_num)
                 {
-                    k_pcg_apply_abd_sbsgs<<<gx32, dim3(32, 12)>>>(d_tmpl, d_ws, d_envs, n_envs, is_init);
+                    if(d_tmpl.abd_is_forest)
+                    {
+                        const int gx8 = std::max(1, (n_pad + 7) / 8);
+                        if(use_f32)
+                            k_pcg_apply_abd_tree_smem_f32<<<gx8, dim3(8, 12), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad, is_init);
+                        else
+                            k_pcg_apply_abd_tree_smem<<<gx8, dim3(8, 12), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad, is_init);
+                    }
+                    else if(d_tmpl.abd_body_num <= batched_detail::MAX_SMEM_ABD_BODIES)
+                    {
+                        const int gx8 = std::max(1, (n_pad + 7) / 8);
+                        if(use_f32)
+                            k_pcg_apply_abd_sbsgs_smem_f32<<<gx8, dim3(8, 12), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad, is_init);
+                        else
+                            k_pcg_apply_abd_sbsgs_smem<<<gx8, dim3(8, 12), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad, is_init);
+                    }
+                    else
+                    {
+                        if(use_f32)
+                            k_pcg_apply_abd_sbsgs_f32<<<gx32, dim3(32, 12), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad, is_init);
+                        else
+                            k_pcg_apply_abd_sbsgs<<<gx32, dim3(32, 12), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad, is_init);
+                    }
                 }
                 else
                 {
-                    k_pcg_apply_abd_diag<<<grid2d(n_envs, d_tmpl.abd_body_num), dim3(32, 8)>>>(
-                        d_tmpl, d_ws, d_envs, n_envs, is_init);
+                    if(use_f32)
+                        k_pcg_apply_abd_diag_f32<<<grid2d(n_pad, d_tmpl.abd_body_num), dim3(32, 8), 0, st>>>(
+                            d_tmpl, d_ws, d_envs, n_pad, is_init);
+                    else
+                        k_pcg_apply_abd_diag<<<grid2d(n_pad, d_tmpl.abd_body_num), dim3(32, 8), 0, st>>>(
+                            d_tmpl, d_ws, d_envs, n_pad, is_init);
                 }
             }
             if(d_tmpl.num_l0_clusters > 0)
             {
-                k_pcg_precond_l0_and_restrict<<<dim3(gx32, d_tmpl.num_l0_clusters), dim3(32, 16)>>>(
-                    d_tmpl, d_ws, d_envs, n_envs, is_init);
+                if(use_f32)
+                    k_pcg_precond_l0_and_restrict_f32<<<dim3(gx32, d_tmpl.num_l0_clusters), dim3(32, 16), 0, st>>>(
+                        d_tmpl, d_ws, d_envs, n_pad, is_init);
+                else
+                    k_pcg_precond_l0_and_restrict<<<dim3(gx32, d_tmpl.num_l0_clusters), dim3(32, 16), 0, st>>>(
+                        d_tmpl, d_ws, d_envs, n_pad, is_init);
+
                 if(d_tmpl.enable_multilevel_mas && d_tmpl.num_l1_clusters > 0)
                 {
-                    k_pcg_coarse_l1_solve<<<dim3(gx32, d_tmpl.num_l1_clusters), dim3(32, 16)>>>(
-                        d_tmpl, d_ws, d_envs, n_envs, is_init);
+                    k_pcg_coarse_l1_solve<<<dim3(gx32, d_tmpl.num_l1_clusters), dim3(32, 16), 0, st>>>(
+                        d_tmpl, d_ws, d_envs, n_pad, is_init);
                     if(d_tmpl.num_l2_clusters > 0)
                     {
-                        k_pcg_coarse_l2_solve<<<dim3(gx32, d_tmpl.num_l2_clusters), dim3(32, 16)>>>(
-                            d_tmpl, d_ws, d_envs, n_envs, is_init);
+                        k_pcg_coarse_l2_solve<<<dim3(gx32, d_tmpl.num_l2_clusters), dim3(32, 16), 0, st>>>(
+                            d_tmpl, d_ws, d_envs, n_pad, is_init);
                     }
-                    k_pcg_prolong_coarse_mas<<<grid2d(n_envs, d_tmpl.fem_vert_num), dim3(32, 8)>>>(
-                        d_tmpl, d_ws, d_envs, n_envs, is_init);
+                    if(use_f32)
+                        k_pcg_prolong_coarse_mas_f32<<<grid2d(n_pad, d_tmpl.fem_vert_num), dim3(32, 8), 0, st>>>(
+                            d_tmpl, d_ws, d_envs, n_pad, is_init);
+                    else
+                        k_pcg_prolong_coarse_mas<<<grid2d(n_pad, d_tmpl.fem_vert_num), dim3(32, 8), 0, st>>>(
+                            d_tmpl, d_ws, d_envs, n_pad, is_init);
                 }
             }
         };
 
-        CUDA_SAFE_CALL(cudaMemsetAsync(w_pcg_active_flag.ptr, 0, sizeof(int)));
-        launch_preconditioner(true);
-        k_pcg_dot_chunks<<<dim3(gx32, 16), dim3(32, 8)>>>(
-            d_tmpl, d_ws, d_ws.cg_r, d_ws.cg_z, d_envs, n_envs, true);
-        k_pcg_rz_finalize<<<gx128, 128>>>(
-            d_tmpl, d_ws, d_envs, n_envs, true, w_pcg_active_flag.ptr);
-        k_pcg_update_p<<<g_dofs, dim3(32, 8)>>>(
-            d_tmpl, d_ws, d_envs, n_envs, true);
-
-        int h_any = 0;
-        CUDA_SAFE_CALL(cudaMemcpy(&h_any, w_pcg_active_flag.ptr, sizeof(int), cudaMemcpyDeviceToHost));
-        if(!h_any) return 0;
-
-        // 3. Matrix-free Hybrid Segmented PCG iterations (host sync only every pcg_check_interval)
-        const int check_int = std::max(1, cfg.pcg_check_interval);
-        uint64_t  pcg_iters = 0;
-        for(int it = 0; it < d_tmpl.pcg_max_iters; ++it)
-        {
-            k_pcg_bsr_spmv_and_lift<<<g_spmv, dim3(32, 8)>>>(d_tmpl, d_ws, d_envs, n_envs);
-            k_pcg_lowrank_dots<<<grid2d(n_envs, d_ws.lr_cap), dim3(32, 8)>>>(d_tmpl, d_ws, d_envs, n_envs);
-            k_pcg_lowrank_gather_pullback<<<g_blks, dim3(32, 8)>>>(d_tmpl, d_ws, d_envs, n_envs);
-
-            k_pcg_dot_chunks<<<dim3(gx32, 16), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.cg_p, d_ws.cg_Ap, d_envs, n_envs, false);
-            k_pcg_pAp_finalize<<<gx128, 128>>>(d_ws, d_envs, n_envs);
-            k_pcg_update_xr<<<g_dofs, dim3(32, 8)>>>(d_tmpl, d_ws, d_envs, n_envs);
-
-            ++pcg_iters;
-            const bool do_check = ((it + 1) % check_int == 0) || (it + 1 == d_tmpl.pcg_max_iters);
-            if(do_check)
-                CUDA_SAFE_CALL(cudaMemsetAsync(w_pcg_active_flag.ptr, 0, sizeof(int)));
-
-            launch_preconditioner(false);
-            k_pcg_dot_chunks<<<dim3(gx32, 16), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.cg_r, d_ws.cg_z, d_envs, n_envs, false);
-            k_pcg_rz_finalize<<<gx128, 128>>>(
-                d_tmpl, d_ws, d_envs, n_envs, false, do_check ? w_pcg_active_flag.ptr : nullptr);
-            k_pcg_update_p<<<g_dofs, dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_envs, n_envs, false);
-
-            if(do_check)
+        auto emit_one_pcg_iter = [&](cudaStream_t st, bool do_check) {
+            const int gx8_lr = std::max(1, (n_pad + 7) / 8);
+            if(use_f32)
             {
-                h_any = 0;
-                CUDA_SAFE_CALL(cudaMemcpy(&h_any, w_pcg_active_flag.ptr, sizeof(int), cudaMemcpyDeviceToHost));
-                if(!h_any) break;
+                k_pcg_bsr_spmv_and_lift_f32<<<g_spmv, dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+                k_pcg_lowrank_dots_f32<<<grid2d(n_pad, d_ws.lr_cap), dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+                if(d_tmpl.abd_body_num > 0)
+                    k_pcg_lowrank_abd_pullback_f32<<<dim3(gx8_lr, d_tmpl.abd_body_num), dim3(8, 32), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+                if(d_tmpl.fem_vert_num > 0)
+                    k_pcg_lowrank_gather_pullback_f32<<<grid2d(n_pad, d_tmpl.fem_vert_num), dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+
+                k_pcg_dot_chunks_f32<<<dim3(gx32, 16), dim3(32, 8), 0, st>>>(
+                    d_tmpl, d_ws, d_ws.cg_p_f32, d_ws.cg_Ap_f32, d_envs, n_pad, false, false);
+                k_pcg_pAp_finalize<<<gx128, 128, 0, st>>>(d_ws, d_envs, n_pad);
+                k_pcg_update_xr_f32<<<g_dofs, dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+
+                if(do_check)
+                    CUDA_SAFE_CALL(cudaMemsetAsync(w_pcg_active_flag.ptr, 0, sizeof(int), st));
+
+                emit_preconditioner(st, false);
+                k_pcg_dot_chunks_f32<<<dim3(gx32, 16), dim3(32, 8), 0, st>>>(
+                    d_tmpl, d_ws, d_ws.cg_r_f32, d_ws.cg_z_f32, d_envs, n_pad, false, true);
+                k_pcg_rz_finalize_f32<<<gx128, 128, 0, st>>>(
+                    d_tmpl, d_ws, d_envs, n_pad, false, do_check ? w_pcg_active_flag.ptr : nullptr, w_spd_fallbacks.ptr);
+                k_pcg_update_p_f32<<<g_dofs, dim3(32, 8), 0, st>>>(
+                    d_tmpl, d_ws, d_envs, n_pad, false);
+            }
+            else
+            {
+                k_pcg_bsr_spmv_and_lift<<<g_spmv, dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+                k_pcg_lowrank_dots<<<grid2d(n_pad, d_ws.lr_cap), dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+                if(d_tmpl.abd_body_num > 0)
+                    k_pcg_lowrank_abd_pullback<<<dim3(gx8_lr, d_tmpl.abd_body_num), dim3(8, 32), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+                if(d_tmpl.fem_vert_num > 0)
+                    k_pcg_lowrank_gather_pullback<<<grid2d(n_pad, d_tmpl.fem_vert_num), dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+
+                k_pcg_dot_chunks<<<dim3(gx32, 16), dim3(32, 8), 0, st>>>(
+                    d_tmpl, d_ws, d_ws.cg_p, d_ws.cg_Ap, d_envs, n_pad, false);
+                k_pcg_pAp_finalize<<<gx128, 128, 0, st>>>(d_ws, d_envs, n_pad);
+                k_pcg_update_xr<<<g_dofs, dim3(32, 8), 0, st>>>(d_tmpl, d_ws, d_envs, n_pad);
+
+                if(do_check)
+                    CUDA_SAFE_CALL(cudaMemsetAsync(w_pcg_active_flag.ptr, 0, sizeof(int), st));
+
+                emit_preconditioner(st, false);
+                k_pcg_dot_chunks<<<dim3(gx32, 16), dim3(32, 8), 0, st>>>(
+                    d_tmpl, d_ws, d_ws.cg_r, d_ws.cg_z, d_envs, n_pad, false);
+                k_pcg_rz_finalize<<<gx128, 128, 0, st>>>(
+                    d_tmpl, d_ws, d_envs, n_pad, false, do_check ? w_pcg_active_flag.ptr : nullptr);
+                k_pcg_update_p<<<g_dofs, dim3(32, 8), 0, st>>>(
+                    d_tmpl, d_ws, d_envs, n_pad, false);
+            }
+        };
+
+        // 2. Initial preconditioner & r0.z0 check
+        CUDA_SAFE_CALL(cudaMemsetAsync(w_pcg_active_flag.ptr, 0, sizeof(int), 0));
+        emit_preconditioner(0, true);
+        if(use_f32)
+        {
+            k_pcg_dot_chunks_f32<<<dim3(gx32, 16), dim3(32, 8)>>>(
+                d_tmpl, d_ws, d_ws.cg_r_f32, d_ws.cg_z_f32, d_envs, n_pad, true, true);
+            k_pcg_rz_finalize_f32<<<gx128, 128>>>(
+                d_tmpl, d_ws, d_envs, n_pad, true, w_pcg_active_flag.ptr, w_spd_fallbacks.ptr);
+            k_pcg_update_p_f32<<<g_dofs, dim3(32, 8)>>>(
+                d_tmpl, d_ws, d_envs, n_pad, true);
+        }
+        else
+        {
+            k_pcg_dot_chunks<<<dim3(gx32, 16), dim3(32, 8)>>>(
+                d_tmpl, d_ws, d_ws.cg_r, d_ws.cg_z, d_envs, n_pad, true);
+            k_pcg_rz_finalize<<<gx128, 128>>>(
+                d_tmpl, d_ws, d_envs, n_pad, true, w_pcg_active_flag.ptr);
+            k_pcg_update_p<<<g_dofs, dim3(32, 8)>>>(
+                d_tmpl, d_ws, d_envs, n_pad, true);
+        }
+
+        volatile PinnedSyncFlags* vf = h_sync_flags;
+        CUDA_SAFE_CALL(cudaMemcpyAsync(&h_sync_flags->pcg_active, w_pcg_active_flag.ptr,
+                                       sizeof(int), cudaMemcpyDeviceToHost, 0));
+        CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+        if(!vf->pcg_active)
+        {
+            if(use_f32)
+                k_unpack_pcg_fp32<<<g_dofs, dim3(32, 8)>>>(d_tmpl, d_ws, d_envs, n_pad);
+            return 0;
+        }
+
+        // 3. Matrix-free Hybrid Segmented PCG iterations (CUDA Graph captured K-iter block!)
+        uint64_t   pcg_iters = 0;
+        const bool can_graph = cfg.use_cuda_graph && (d_envs == d_ws.active_envs) && compute_stream != nullptr;
+        const int  gkey      = (use_f32 ? 100000 : 0) + gx32;
+
+        while(static_cast<int>(pcg_iters) < d_tmpl.pcg_max_iters)
+        {
+            const int rem = d_tmpl.pcg_max_iters - static_cast<int>(pcg_iters);
+            if(can_graph && rem >= check_int)
+            {
+                auto git = pcg_graphs.find(gkey);
+                if(git == pcg_graphs.end())
+                {
+                    CUDA_SAFE_CALL(cudaStreamBeginCapture(compute_stream, cudaStreamCaptureModeRelaxed));
+                    for(int sub = 0; sub < check_int; ++sub)
+                        emit_one_pcg_iter(compute_stream, sub + 1 == check_int);
+                    cudaGraph_t graph = nullptr;
+                    CUDA_SAFE_CALL(cudaStreamEndCapture(compute_stream, &graph));
+                    cudaGraphExec_t exec = nullptr;
+                    CUDA_SAFE_CALL(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                    CUDA_SAFE_CALL(cudaGraphDestroy(graph));
+                    git = pcg_graphs.emplace(gkey, exec).first;
+                }
+
+                CUDA_SAFE_CALL(cudaEventRecord(stream_fence_event, 0));
+                CUDA_SAFE_CALL(cudaStreamWaitEvent(compute_stream, stream_fence_event, 0));
+                CUDA_SAFE_CALL(cudaGraphLaunch(git->second, compute_stream));
+                CUDA_SAFE_CALL(cudaMemcpyAsync(&h_sync_flags->pcg_active, w_pcg_active_flag.ptr,
+                                               sizeof(int), cudaMemcpyDeviceToHost, compute_stream));
+                CUDA_SAFE_CALL(cudaStreamSynchronize(compute_stream));
+                ++graph_launches_out;
+                pcg_iters += static_cast<uint64_t>(check_int);
+                if(!vf->pcg_active)
+                    break;
+            }
+            else
+            {
+                const int blk = std::min(check_int, rem);
+                for(int sub = 0; sub < blk; ++sub)
+                    emit_one_pcg_iter(0, sub + 1 == blk);
+                CUDA_SAFE_CALL(cudaMemcpyAsync(&h_sync_flags->pcg_active, w_pcg_active_flag.ptr,
+                                               sizeof(int), cudaMemcpyDeviceToHost, 0));
+                CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+                pcg_iters += static_cast<uint64_t>(blk);
+                if(!vf->pcg_active)
+                    break;
             }
         }
+
+        if(use_f32)
+            k_unpack_pcg_fp32<<<g_dofs, dim3(32, 8)>>>(d_tmpl, d_ws, d_envs, n_pad);
+
         return pcg_iters;
     }
 
@@ -7426,119 +11890,65 @@ struct BatchedSimEngine::Impl
 
         const auto t_start = std::chrono::high_resolution_clock::now();
 
-        // Reset per-window step counters & status for all non-quarantined worlds
-        std::vector<int> h_quar(B, 0);
-        CUDA_SAFE_CALL(cudaMemcpy(h_quar.data(), d_ws.quarantined, B * sizeof(int), cudaMemcpyDeviceToHost));
-
-        std::vector<int> h_step_k(B, 0);
-        std::vector<int> h_need_init(B, 0);
-        std::vector<int> h_status(B, 0);
-        std::vector<int> h_tot_newton(B, 0);
-        std::vector<int> h_done_now(B, 0);
-
-        for(int e = 0; e < B; ++e)
-        {
-            if(h_quar[e])
-            {
-                h_step_k[e]    = window_steps;
-                h_need_init[e] = 0;
-                h_status[e]    = 3;
-            }
-            else
-            {
-                h_step_k[e]    = 0;
-                h_need_init[e] = 1;
-                h_status[e]    = 0;
-            }
-        }
-        CUDA_SAFE_CALL(cudaMemcpy(d_ws.step_k, h_step_k.data(), B * sizeof(int), cudaMemcpyHostToDevice));
-        CUDA_SAFE_CALL(cudaMemcpy(d_ws.need_step_init, h_need_init.data(), B * sizeof(int), cudaMemcpyHostToDevice));
-        CUDA_SAFE_CALL(cudaMemcpy(d_ws.status, h_status.data(), B * sizeof(int), cudaMemcpyHostToDevice));
-        CUDA_SAFE_CALL(cudaMemcpy(d_ws.total_newton_iters, h_tot_newton.data(), B * sizeof(int), cudaMemcpyHostToDevice));
-        CUDA_SAFE_CALL(cudaMemcpy(d_ws.step_done_now, h_done_now.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+        // Device-resident window counter initialization (0 D2H/H2D vector copies!)
+        volatile PinnedSyncFlags* vf = h_sync_flags;
+        vf->any_ovf   = 0;
+        vf->union_ovf = 0;
+        CUDA_SAFE_CALL(cudaMemsetAsync(w_spd_fallbacks.ptr, 0, sizeof(unsigned long long), 0));
+        k_init_window_state<<<(B + 127) / 128, 128>>>(d_ws, window_steps);
 
         uint64_t total_newton_rounds     = 0;
         uint64_t total_active_env_newton = 0;
         uint64_t total_pcg_iters         = 0;
+        uint64_t total_pcg_graphs        = 0;
         uint64_t overflow_rollbacks      = 0;
+
+        static const bool time_phases = (std::getenv("STIFFGIPC_TIME_PHASES") != nullptr
+                                         && std::string(std::getenv("STIFFGIPC_TIME_PHASES")) == "1");
+        double   ms_init = 0.0, ms_dcd = 0.0, ms_asm = 0.0, ms_pcg = 0.0, ms_ccd = 0.0, ms_ls = 0.0;
+        uint64_t total_ls_iters = 0;
+        auto     tp_mark        = [&]() {
+            if(time_phases) CUDA_SAFE_CALL(cudaDeviceSynchronize());
+            return std::chrono::high_resolution_clock::now();
+        };
 
         int lockstep_target_k = 0;
 
         while(true)
         {
-            CUDA_SAFE_CALL(cudaMemcpy(h_step_k.data(), d_ws.step_k, B * sizeof(int), cudaMemcpyDeviceToHost));
-            CUDA_SAFE_CALL(cudaMemcpy(h_need_init.data(), d_ws.need_step_init, B * sizeof(int), cudaMemcpyDeviceToHost));
-            CUDA_SAFE_CALL(cudaMemcpy(h_quar.data(), d_ws.quarantined, B * sizeof(int), cudaMemcpyDeviceToHost));
+            k_compact_round_lists<<<1, 1>>>(
+                d_ws, window_steps, is_lockstep, lockstep_target_k, w_init_envs.ptr, d_sync_flags);
+            CUDA_SAFE_CALL(cudaStreamSynchronize(0));
 
-            if(is_lockstep)
-            {
-                while(lockstep_target_k < window_steps)
-                {
-                    bool any_at_k = false;
-                    for(int e = 0; e < B; ++e)
-                        if(!h_quar[e] && h_step_k[e] == lockstep_target_k)
-                            any_at_k = true;
-                    if(any_at_k) break;
-                    ++lockstep_target_k;
-                }
-                if(lockstep_target_k >= window_steps) break;
-            }
-
-            std::vector<int> active;
-            std::vector<int> to_init;
-            active.reserve(B);
-            to_init.reserve(B);
-
-            for(int e = 0; e < B; ++e)
-            {
-                if(h_quar[e]) continue;
-                if(is_lockstep)
-                {
-                    if(h_step_k[e] == lockstep_target_k)
-                    {
-                        active.push_back(e);
-                        if(h_need_init[e]) to_init.push_back(e);
-                    }
-                }
-                else
-                {
-                    if(h_step_k[e] < window_steps)
-                    {
-                        active.push_back(e);
-                        if(h_need_init[e]) to_init.push_back(e);
-                    }
-                }
-            }
-            if(active.empty()) break;
+            lockstep_target_k = vf->lockstep_k;
+            int n_act         = vf->n_act;
+            int n_init        = vf->n_init;
+            if(n_act <= 0 || (is_lockstep && lockstep_target_k >= window_steps))
+                break;
 
             // Pre-quarantine any worlds with externally injected NaN/Inf states
-            const int n_pre = static_cast<int>(active.size());
-            CUDA_SAFE_CALL(cudaMemcpy(d_ws.active_envs, active.data(), n_pre * sizeof(int), cudaMemcpyHostToDevice));
-            k_quarantine_nonfinite_worlds<<<(n_pre + 31) / 32, dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.active_envs, n_pre);
-            CUDA_SAFE_CALL(cudaMemcpy(h_quar.data(), d_ws.quarantined, B * sizeof(int), cudaMemcpyDeviceToHost));
+            k_quarantine_nonfinite_worlds<<<(n_act + 31) / 32, dim3(32, 8)>>>(
+                d_tmpl, d_ws, d_ws.active_envs, n_act);
+            k_filter_quarantined_round_lists<<<1, 1>>>(d_ws, w_init_envs.ptr, d_sync_flags);
+            CUDA_SAFE_CALL(cudaStreamSynchronize(0));
 
-            active.erase(std::remove_if(active.begin(), active.end(),
-                                        [&](int e) { return h_quar[e] != 0; }),
-                         active.end());
-            to_init.erase(std::remove_if(to_init.begin(), to_init.end(),
-                                         [&](int e) { return h_quar[e] != 0; }),
-                          to_init.end());
-            if(active.empty()) continue;
+            n_act  = vf->n_act;
+            n_init = vf->n_init;
+            if(n_act <= 0) continue;
 
+            auto tp0 = tp_mark();
             // 1. Step-start initialization for newly refilled worlds (or step k in lockstep)
-            if(!to_init.empty())
-                initialize_step_start_worlds(to_init, overflow_rollbacks);
-
-            const int n_act = static_cast<int>(active.size());
-            CUDA_SAFE_CALL(cudaMemcpy(d_ws.active_envs, active.data(), n_act * sizeof(int), cudaMemcpyHostToDevice));
+            if(n_init > 0)
+                initialize_step_start_worlds_device(n_init, overflow_rollbacks);
+            auto tp1 = tp_mark();
+            ms_init += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
             // 2. Reconstruct x_all & run isolated per-world DCD + canonical contact sort
             k_reconstruct_x_all<<<grid2d(n_act, d_tmpl.num_verts), dim3(32, 8)>>>(
                 d_tmpl, d_ws, d_ws.active_envs, n_act, false);
             run_dcd_and_sort(d_ws.active_envs, n_act);
-            if(check_and_handle_overflow(active, overflow_rollbacks))
-                continue;
+            auto tp2 = tp_mark();
+            ms_dcd += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
 
             // 3. Assemble fixed-topology colored BSR + low-rank contact slots + deterministic RHS
             const size_t zero_span = std::max(
@@ -7553,10 +11963,12 @@ struct BatchedSimEngine::Impl
 
             k_compute_barrier_lowrank<<<grid2d(n_act, d_ws.dcd_cap), dim3(32, 8)>>>(
                 d_tmpl, d_ws, d_ws.active_envs, n_act, -1.0, false);
-            if(check_and_handle_overflow(active, overflow_rollbacks))
+
+            // Single unified overflow check catches both DCD and low-rank capacity overflows!
+            if(check_and_handle_overflow_device(d_ws.active_envs, n_act, overflow_rollbacks))
                 continue;
 
-            if(d_tmpl.friction_rate > 0.0)
+            if(d_tmpl.friction_rate > 0.0 || d_tmpl.vert_mu != nullptr)
             {
                 k_compute_friction_lowrank<<<grid2d(n_act, d_ws.dcd_cap), dim3(32, 8)>>>(
                     d_tmpl, d_ws, d_ws.active_envs, n_act);
@@ -7566,155 +11978,163 @@ struct BatchedSimEngine::Impl
                 k_precompute_abd_lowrank_w<<<grid2d(n_act, d_ws.lr_cap), dim3(32, 8)>>>(
                     d_tmpl, d_ws, d_ws.active_envs, n_act);
             }
-            k_build_lowrank_block_csr<<<(n_act + 31) / 32, dim3(32, 8)>>>(
+            k_build_lowrank_block_csr<<<(n_act + 7) / 8, dim3(8, 8)>>>(
                 d_tmpl, d_ws, d_ws.active_envs, n_act);
-            k_scatter_contacts_deterministic<<<(n_act + 31) / 32, 32>>>(
+            k_scatter_contacts_deterministic<<<(n_act + 7) / 8, 8>>>(
                 d_tmpl, d_ws, d_ws.active_envs, n_act, -1.0, false);
-            k_accumulate_lowrank_contact_diag<<<grid2d(n_act, 144 * d_tmpl.abd_body_num + d_tmpl.fem_vert_num), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.active_envs, n_act);
-            k_pullback_contact_rhs<<<grid2d(n_act, std::max(d_tmpl.abd_body_num, d_tmpl.fem_vert_num)), dim3(32, 8)>>>(
-                d_tmpl, d_ws, d_ws.active_envs, n_act, false);
+            if(d_tmpl.abd_body_num > 0)
+            {
+                k_accumulate_abd_contact_diag_coop<<<dim3(std::max(1, (n_act + 7) / 8), d_tmpl.abd_body_num * 12), dim3(8, 16)>>>(
+                    d_tmpl, d_ws, d_ws.active_envs, n_act);
+            }
+            if(d_tmpl.fem_vert_num > 0)
+            {
+                k_accumulate_lowrank_contact_diag<<<grid2d(n_act, d_tmpl.fem_vert_num), dim3(32, 8)>>>(
+                    d_tmpl, d_ws, d_ws.active_envs, n_act);
+            }
+            pullback_contact_rhs_device(d_ws.active_envs, n_act, false);
+            auto tp3 = tp_mark();
+            ms_asm += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
 
             // 4. Solve matrix-free hybrid segmented PCG across active worlds
             ++total_newton_rounds;
             total_active_env_newton += static_cast<uint64_t>(n_act);
-            total_pcg_iters += solve_batched_pcg(d_ws.active_envs, n_act);
+            total_pcg_iters += solve_batched_pcg(d_ws.active_envs, n_act, total_pcg_graphs);
+            auto tp4 = tp_mark();
+            ms_pcg += std::chrono::duration<double, std::milli>(tp4 - tp3).count();
 
             // 5. Scan PCG direction for NaN/Inf & check Newton max_move convergence
-            k_scan_dir_and_max_move<<<(n_act + 31) / 32, dim3(32, 8)>>>(
+            k_scan_dir_and_max_move_chunks<<<dim3((n_act + 7) / 8, 16), dim3(8, 16)>>>(
                 d_tmpl, d_ws, d_ws.active_envs, n_act);
+            k_scan_dir_and_max_move_finalize<<<(n_act + 127) / 128, 128>>>(
+                d_tmpl, d_ws, d_ws.active_envs, n_act);
+            k_compact_post_pcg_lists<<<1, 1>>>(d_ws, n_act, w_done_envs.ptr, d_sync_flags);
+            CUDA_SAFE_CALL(cudaStreamSynchronize(0));
 
-            CUDA_SAFE_CALL(cudaMemcpy(h_done_now.data(), d_ws.step_done_now, B * sizeof(int), cudaMemcpyDeviceToHost));
-            CUDA_SAFE_CALL(cudaMemcpy(h_quar.data(), d_ws.quarantined, B * sizeof(int), cudaMemcpyDeviceToHost));
-
-            std::vector<int> done_envs;
-            std::vector<int> ls_envs;
-            done_envs.reserve(n_act);
-            ls_envs.reserve(n_act);
-            for(int e : active)
-            {
-                if(h_quar[e]) continue;
-                if(h_done_now[e]) done_envs.push_back(e);
-                else              ls_envs.push_back(e);
-            }
+            int       n_done = vf->n_done;
+            const int n_ls0  = vf->n_ls;
 
             // 6. CCD + Backtracking Line Search for non-converged worlds
-            if(!ls_envs.empty())
+            if(n_ls0 > 0)
             {
-                const int n_ls0 = static_cast<int>(ls_envs.size());
-                CUDA_SAFE_CALL(cudaMemcpy(d_ws.ls_envs, ls_envs.data(), n_ls0 * sizeof(int), cudaMemcpyHostToDevice));
-
-                // Evaluate E0 at current iterate for worlds without cached E0
-                k_eval_total_energy<<<(n_ls0 + 31) / 32, dim3(32, 8)>>>(
-                    d_tmpl, d_ws, d_ws.ls_envs, n_ls0, false);
+                auto tp5 = tp_mark();
+                eval_total_energy_device(d_ws.ls_envs, n_ls0, false);
                 k_snapshot_ls_temp<<<grid2d(n_ls0, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
                     d_tmpl, d_ws, d_ws.ls_envs, n_ls0);
 
                 // Swept broad-phase + exact FP64 ACCD & ground upper bound alpha[e]
                 run_swept_ccd(d_ws.ls_envs, n_ls0);
-                if(check_and_handle_overflow(ls_envs, overflow_rollbacks))
+                if(check_and_handle_overflow_device(d_ws.ls_envs, n_ls0, overflow_rollbacks))
                 {
-                    // Commit any worlds that already converged before re-entering the round
-                    if(!done_envs.empty())
+                    if(n_done > 0)
                     {
-                        const int nd = static_cast<int>(done_envs.size());
-                        CUDA_SAFE_CALL(cudaMemcpy(d_ws.ls_envs, done_envs.data(), nd * sizeof(int), cudaMemcpyHostToDevice));
-                        k_commit_finished_steps<<<grid2d(nd, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
-                            d_tmpl, d_ws, d_ws.ls_envs, nd, window_steps);
+                        k_commit_finished_steps<<<grid2d(n_done, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
+                            d_tmpl, d_ws, w_done_envs.ptr, n_done, window_steps);
                     }
                     continue;
                 }
+                auto tp6 = tp_mark();
+                ms_ccd += std::chrono::duration<double, std::milli>(tp6 - tp5).count();
 
-                CUDA_SAFE_CALL(cudaMemcpy(h_quar.data(), d_ws.quarantined, B * sizeof(int), cudaMemcpyDeviceToHost));
-                std::vector<int> rem_ls;
-                rem_ls.reserve(n_ls0);
-                for(int e : ls_envs)
-                    if(!h_quar[e]) rem_ls.push_back(e);
+                k_filter_ls_list<<<1, 1>>>(d_ws, 0, d_sync_flags);
+                CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+                int  n_rem         = vf->n_ls;
+                bool ls_overflowed = false;
 
-                std::vector<int> h_accept(B, 0);
-                bool             ls_overflowed = false;
-
-                for(int ls_it = 0; ls_it < d_tmpl.line_search_max_iter && !rem_ls.empty(); ++ls_it)
+                for(int ls_it = 0; ls_it < d_tmpl.line_search_max_iter && n_rem > 0; ++ls_it)
                 {
-                    const int n_rem = static_cast<int>(rem_ls.size());
-                    CUDA_SAFE_CALL(cudaMemcpy(d_ws.ls_envs, rem_ls.data(), n_rem * sizeof(int), cudaMemcpyHostToDevice));
-
-                    k_apply_trial_step<<<grid2d(n_rem, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
+                    ++total_ls_iters;
+                    k_apply_trial_step<<<grid2d8(n_rem, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(8, 16)>>>(
                         d_tmpl, d_ws, d_ws.ls_envs, n_rem);
+                    k_reconstruct_x_all<<<grid2d(n_rem, d_tmpl.num_verts), dim3(32, 8)>>>(
+                        d_tmpl, d_ws, d_ws.ls_envs, n_rem, false);
                     run_dcd_and_sort(d_ws.ls_envs, n_rem);
 
-                    if(check_and_handle_overflow(rem_ls, overflow_rollbacks))
+                    if(check_and_handle_overflow_device(d_ws.ls_envs, n_rem, overflow_rollbacks))
                     {
-                        // Remove rolled-back worlds from rem_ls; surviving worlds continue backtracking cleanly!
-                        std::vector<int> h_need(B, 0);
-                        CUDA_SAFE_CALL(cudaMemcpy(h_need.data(), d_ws.need_step_init, B * sizeof(int), cudaMemcpyDeviceToHost));
-                        rem_ls.erase(std::remove_if(rem_ls.begin(), rem_ls.end(),
-                                                    [&](int e) { return h_need[e] != 0; }),
-                                     rem_ls.end());
-                        if(rem_ls.empty()) { ls_overflowed = true; break; }
+                        k_filter_ls_list<<<1, 1>>>(d_ws, 2, d_sync_flags);
+                        CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+                        n_rem = vf->n_ls;
+                        if(n_rem <= 0) { ls_overflowed = true; break; }
                         --ls_it;
                         continue;
                     }
 
-                    k_eval_total_energy<<<(n_rem + 31) / 32, dim3(32, 8)>>>(
-                        d_tmpl, d_ws, d_ws.ls_envs, n_rem, true);
+                    eval_total_energy_device(d_ws.ls_envs, n_rem, true);
                     k_ls_check_and_halve<<<(n_rem + 127) / 128, 128>>>(
                         d_tmpl, d_ws, d_ws.ls_envs, n_rem);
 
-                    CUDA_SAFE_CALL(cudaMemcpy(h_accept.data(), d_ws.ls_accept, B * sizeof(int), cudaMemcpyDeviceToHost));
-                    rem_ls.erase(std::remove_if(rem_ls.begin(), rem_ls.end(),
-                                                [&](int e) { return h_accept[e] != 0; }),
-                                 rem_ls.end());
+                    k_filter_ls_list<<<1, 1>>>(d_ws, 1, d_sync_flags);
+                    CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+                    n_rem = vf->n_ls;
                 }
 
-                // Revert any worlds that exhausted line_search_max_iter back to feasible (fem_x_temp, abd_q_temp)
-                if(!ls_overflowed && !rem_ls.empty())
+                if(!ls_overflowed && n_rem > 0)
                 {
-                    const int n_ex = static_cast<int>(rem_ls.size());
-                    CUDA_SAFE_CALL(cudaMemcpy(d_ws.ls_envs, rem_ls.data(), n_ex * sizeof(int), cudaMemcpyHostToDevice));
-                    k_revert_to_ls_temp<<<grid2d(n_ex, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
-                        d_tmpl, d_ws, d_ws.ls_envs, n_ex);
+                    k_revert_to_ls_temp<<<grid2d8(n_rem, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(8, 16)>>>(
+                        d_tmpl, d_ws, d_ws.ls_envs, n_rem);
+                    k_reconstruct_x_all<<<grid2d(n_rem, d_tmpl.num_verts), dim3(32, 8)>>>(
+                        d_tmpl, d_ws, d_ws.ls_envs, n_rem, false);
                 }
 
-                // Collect any worlds that hit newton_iter_cap (or ls cap) after line search
-                CUDA_SAFE_CALL(cudaMemcpy(h_done_now.data(), d_ws.step_done_now, B * sizeof(int), cudaMemcpyDeviceToHost));
-                done_envs.clear();
-                for(int e : active)
-                    if(!h_quar[e] && h_done_now[e])
-                        done_envs.push_back(e);
+                k_collect_done_after_ls<<<1, 1>>>(d_ws, n_act, w_done_envs.ptr, d_sync_flags);
+                CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+                n_done = vf->n_done;
+                auto tp7 = tp_mark();
+                ms_ls += std::chrono::duration<double, std::milli>(tp7 - tp6).count();
             }
 
             // 7. Commit all worlds that completed their current timestep in this round
-            if(!done_envs.empty())
+            if(n_done > 0)
             {
-                const int nd = static_cast<int>(done_envs.size());
-                CUDA_SAFE_CALL(cudaMemcpy(d_ws.ls_envs, done_envs.data(), nd * sizeof(int), cudaMemcpyHostToDevice));
-                k_commit_finished_steps<<<grid2d(nd, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
-                    d_tmpl, d_ws, d_ws.ls_envs, nd, window_steps);
+                k_commit_finished_steps<<<grid2d(n_done, std::max(d_tmpl.fem_vert_num, d_tmpl.abd_body_num)), dim3(32, 8)>>>(
+                    d_tmpl, d_ws, w_done_envs.ptr, n_done, window_steps);
             }
         }
 
-        // Ensure x_all reflects final committed positions for all worlds
-        std::vector<int> all_envs(B);
-        std::iota(all_envs.begin(), all_envs.end(), 0);
-        CUDA_SAFE_CALL(cudaMemcpy(d_ws.active_envs, all_envs.data(), B * sizeof(int), cudaMemcpyHostToDevice));
-        CUDA_SAFE_CALL(cudaMemcpy(h_quar.data(), d_ws.quarantined, B * sizeof(int), cudaMemcpyDeviceToHost));
-        std::vector<int> healthy_envs;
-        healthy_envs.reserve(B);
-        for(int e = 0; e < B; ++e)
-            if(!h_quar[e]) healthy_envs.push_back(e);
-        if(!healthy_envs.empty())
+        if(time_phases)
         {
-            const int nh = static_cast<int>(healthy_envs.size());
-            CUDA_SAFE_CALL(cudaMemcpy(d_ws.active_envs, healthy_envs.data(), nh * sizeof(int), cudaMemcpyHostToDevice));
+            double mm0 = 0.0, al0 = 0.0;
+            int    dc0 = 0, cc0 = 0;
+            CUDA_SAFE_CALL(cudaMemcpy(&mm0, d_ws.max_move, sizeof(double), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(&al0, d_ws.alpha, sizeof(double), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(&dc0, d_ws.dcd_count, sizeof(int), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(&cc0, d_ws.ccd_count, sizeof(int), cudaMemcpyDeviceToHost));
+            std::printf("[time-phases] nr=%llu pcg=%llu ls_it=%llu | init=%.1f dcd=%.1f asm=%.1f pcg=%.1f ccd=%.1f ls=%.1f ms | bvh=(%d,%d) sv=%d cnt=(%d,%d) mm=%.5f tol=%.5f a=%.2e\n",
+                        static_cast<unsigned long long>(total_newton_rounds),
+                        static_cast<unsigned long long>(total_pcg_iters),
+                        static_cast<unsigned long long>(total_ls_iters),
+                        ms_init, ms_dcd, ms_asm, ms_pcg, ms_ccd, ms_ls,
+                        d_tmpl.f_bvh_leaf_num, d_tmpl.e_bvh_leaf_num, d_tmpl.num_surf_verts,
+                        dc0, cc0, mm0, d_tmpl.newton_disp_tol, al0);
+            std::fflush(stdout);
+        }
+
+        // Ensure x_all reflects final committed positions for all healthy worlds
+        k_compact_round_lists<<<1, 1>>>(
+            d_ws, window_steps + 1, false, 0, w_init_envs.ptr, d_sync_flags);
+        CUDA_SAFE_CALL(cudaStreamSynchronize(0));
+        const int nh = vf->n_act;
+        if(nh > 0)
+        {
             k_reconstruct_x_all<<<grid2d(nh, d_tmpl.num_verts), dim3(32, 8)>>>(
                 d_tmpl, d_ws, d_ws.active_envs, nh, true);
         }
 
+        if(cfg.auto_sync_rl_views)
+            sync_rl_views_on_gpu();
+
+        unsigned long long h_spd_fb = 0;
+        CUDA_SAFE_CALL(cudaMemcpyAsync(&h_spd_fb, w_spd_fallbacks.ptr,
+                                       sizeof(unsigned long long), cudaMemcpyDeviceToHost, 0));
         CUDA_SAFE_CALL(cudaDeviceSynchronize());
         const auto   t_end   = std::chrono::high_resolution_clock::now();
         const double wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
+        std::vector<int> h_quar(B, 0);
+        std::vector<int> h_step_k(B, 0);
+        std::vector<int> h_tot_newton(B, 0);
+        CUDA_SAFE_CALL(cudaMemcpy(h_quar.data(), d_ws.quarantined, B * sizeof(int), cudaMemcpyDeviceToHost));
         CUDA_SAFE_CALL(cudaMemcpy(h_step_k.data(), d_ws.step_k, B * sizeof(int), cudaMemcpyDeviceToHost));
         CUDA_SAFE_CALL(cudaMemcpy(h_tot_newton.data(), d_ws.total_newton_iters, B * sizeof(int), cudaMemcpyDeviceToHost));
 
@@ -7737,6 +12157,8 @@ struct BatchedSimEngine::Impl
         stats.total_newton_rounds     = total_newton_rounds;
         stats.total_active_env_newton = total_active_env_newton;
         stats.total_pcg_iters         = total_pcg_iters;
+        stats.pcg_graph_launches      = total_pcg_graphs;
+        stats.pcg_spd_fallbacks       = static_cast<uint64_t>(h_spd_fb);
         stats.overflow_rollbacks      = overflow_rollbacks;
         stats.quarantined_envs        = n_quar;
         stats.dcd_cap_per_env         = d_ws.dcd_cap;
@@ -7786,11 +12208,14 @@ void BatchedSimEngine::reset()
     CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
     const int B = m_impl->d_ws.B;
     batched_detail::k_reset_all_worlds<<<(B + 127) / 128, 128>>>(m_impl->d_tmpl, m_impl->d_ws);
+    if(m_impl->cfg.auto_sync_rl_views)
+        m_impl->sync_rl_views_on_gpu();
     CUDA_SAFE_CALL(cudaDeviceSynchronize());
 }
 
 int BatchedSimEngine::num_envs() const { return m_impl->d_ws.B; }
 int BatchedSimEngine::env_stride() const { return m_impl->d_ws.B_stride; }
+int BatchedSimEngine::cuda_device() const { return m_impl->cfg.cuda_device; }
 int BatchedSimEngine::num_vertices() const { return m_impl->d_tmpl.num_verts; }
 int BatchedSimEngine::num_fem_vertices() const { return m_impl->d_tmpl.fem_vert_num; }
 int BatchedSimEngine::num_abd_bodies() const { return m_impl->d_tmpl.abd_body_num; }
@@ -7799,6 +12224,365 @@ int BatchedSimEngine::num_prismatic_drives() const { return m_impl->d_tmpl.num_p
 int BatchedSimEngine::num_total_drives() const
 {
     return m_impl->d_tmpl.num_rev_drives + m_impl->d_tmpl.num_pris_drives;
+}
+
+void BatchedSimEngine::set_use_cuda_graph(bool enabled)
+{
+    m_impl->cfg.use_cuda_graph = enabled;
+}
+bool BatchedSimEngine::use_cuda_graph() const { return m_impl->cfg.use_cuda_graph; }
+
+void BatchedSimEngine::set_use_fp32_pcg(bool enabled)
+{
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    m_impl->cfg.use_fp32_pcg = enabled;
+    if(enabled)
+        m_impl->ensure_fp32_pcg_buffers();
+}
+bool BatchedSimEngine::use_fp32_pcg() const { return m_impl->cfg.use_fp32_pcg; }
+
+void BatchedSimEngine::set_auto_sync_rl_views(bool enabled)
+{
+    m_impl->cfg.auto_sync_rl_views = enabled;
+    if(enabled)
+        m_impl->ensure_rl_view_buffers();
+}
+bool BatchedSimEngine::auto_sync_rl_views() const { return m_impl->cfg.auto_sync_rl_views; }
+
+void BatchedSimEngine::set_joint_pd_params(const double* kp_D,
+                                           const double* kd_D,
+                                           const double* armature_D)
+{
+    const int nd = num_total_drives();
+    if(nd <= 0) return;
+    if(!kp_D || !kd_D || !armature_D)
+        throw std::invalid_argument("set_joint_pd_params: kp, kd, armature pointers must be non-null");
+
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    std::vector<double> kp(kp_D, kp_D + nd);
+    std::vector<double> kd(kd_D, kd_D + nd);
+    std::vector<double> arm(armature_D, armature_D + nd);
+    m_impl->t_drive_kp.upload(kp, m_impl->vram_bytes);
+    m_impl->t_drive_kd.upload(kd, m_impl->vram_bytes);
+    m_impl->t_drive_armature.upload(arm, m_impl->vram_bytes);
+    m_impl->d_tmpl.drive_kp        = m_impl->t_drive_kp.ptr;
+    m_impl->d_tmpl.drive_kd        = m_impl->t_drive_kd.ptr;
+    m_impl->d_tmpl.drive_armature  = m_impl->t_drive_armature.ptr;
+    m_impl->d_tmpl.use_physical_pd = 1;
+    m_impl->clear_pcg_graphs();
+}
+
+void BatchedSimEngine::clear_joint_pd_params()
+{
+    m_impl->d_tmpl.use_physical_pd = 0;
+    m_impl->clear_pcg_graphs();
+}
+
+void BatchedSimEngine::set_abd_reference_frames(const double* ref_pos_Nx3,
+                                                const double* ref_rot_Nx9)
+{
+    const int nb = num_abd_bodies();
+    if(nb <= 0 || !ref_pos_Nx3 || !ref_rot_Nx9) return;
+
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    std::vector<double3> ref_xbar(nb);
+    std::vector<double>  ref_R0(ref_rot_Nx9, ref_rot_Nx9 + nb * 9);
+    std::vector<double3> t_ref0(nb);
+
+    for(int b = 0; b < nb; ++b)
+    {
+        const Eigen::Vector3d p0 = m_impl->host_tmpl.abd_init_q[b].head<3>();
+        const Matrix3x3       A0 = extract_A(m_impl->host_tmpl.abd_init_q[b]);
+        const Eigen::Vector3d tr(ref_pos_Nx3[b * 3 + 0], ref_pos_Nx3[b * 3 + 1], ref_pos_Nx3[b * 3 + 2]);
+        const Eigen::Vector3d xb = A0.inverse() * (tr - p0);
+        t_ref0[b]                = make_double3(tr.x(), tr.y(), tr.z());
+        ref_xbar[b]              = make_double3(xb.x(), xb.y(), xb.z());
+    }
+    m_impl->t_abd_ref_xbar.upload(ref_xbar, m_impl->vram_bytes);
+    m_impl->t_abd_ref_R0.upload(ref_R0, m_impl->vram_bytes);
+    m_impl->t_abd_t_ref0.upload(t_ref0, m_impl->vram_bytes);
+    m_impl->d_tmpl.abd_ref_xbar = m_impl->t_abd_ref_xbar.ptr;
+    m_impl->d_tmpl.abd_ref_R0   = m_impl->t_abd_ref_R0.ptr;
+    m_impl->d_tmpl.abd_t_ref0   = m_impl->t_abd_t_ref0.ptr;
+}
+
+void BatchedSimEngine::set_drive_targets_cuda(uintptr_t d_targets_BxD, bool is_fp32)
+{
+    const int nd = num_total_drives();
+    if(nd <= 0 || !d_targets_BxD) return;
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    const int B  = m_impl->d_ws.B;
+    const int Bs = m_impl->d_ws.B_stride;
+    if(is_fp32)
+    {
+        batched_detail::k_import_ctrl_current_gpu<float><<<Impl::grid2d(B, nd), dim3(32, 8)>>>(
+            B, Bs, nd, reinterpret_cast<const float*>(d_targets_BxD),
+            m_impl->d_ws.ctrl_current, m_impl->d_ws.ctrl_qd_target, m_impl->d_ws.ctrl_torque_bias);
+    }
+    else
+    {
+        batched_detail::k_import_ctrl_current_gpu<double><<<Impl::grid2d(B, nd), dim3(32, 8)>>>(
+            B, Bs, nd, reinterpret_cast<const double*>(d_targets_BxD),
+            m_impl->d_ws.ctrl_current, m_impl->d_ws.ctrl_qd_target, m_impl->d_ws.ctrl_torque_bias);
+    }
+    m_impl->d_ws.ctrl_window       = nullptr;
+    m_impl->d_ws.ctrl_window_steps = 0;
+}
+
+void BatchedSimEngine::set_pd_targets_cuda(uintptr_t d_targets_BxD,
+                                           uintptr_t d_qd_targets_BxD,
+                                           uintptr_t d_torque_bias_BxD,
+                                           bool      is_fp32)
+{
+    const int nd = num_total_drives();
+    if(nd <= 0) return;
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    const int B  = m_impl->d_ws.B;
+    const int Bs = m_impl->d_ws.B_stride;
+    if(is_fp32)
+    {
+        batched_detail::k_import_pd_targets_gpu<float><<<Impl::grid2d(B, nd), dim3(32, 8)>>>(
+            B, Bs, nd,
+            reinterpret_cast<const float*>(d_targets_BxD),
+            reinterpret_cast<const float*>(d_qd_targets_BxD),
+            reinterpret_cast<const float*>(d_torque_bias_BxD),
+            m_impl->d_ws.ctrl_current, m_impl->d_ws.ctrl_qd_target, m_impl->d_ws.ctrl_torque_bias);
+    }
+    else
+    {
+        batched_detail::k_import_pd_targets_gpu<double><<<Impl::grid2d(B, nd), dim3(32, 8)>>>(
+            B, Bs, nd,
+            reinterpret_cast<const double*>(d_targets_BxD),
+            reinterpret_cast<const double*>(d_qd_targets_BxD),
+            reinterpret_cast<const double*>(d_torque_bias_BxD),
+            m_impl->d_ws.ctrl_current, m_impl->d_ws.ctrl_qd_target, m_impl->d_ws.ctrl_torque_bias);
+    }
+    m_impl->d_ws.ctrl_window       = nullptr;
+    m_impl->d_ws.ctrl_window_steps = 0;
+}
+
+void BatchedSimEngine::set_window_controls_cuda(uintptr_t d_targets_KxBxD,
+                                                int       window_steps,
+                                                bool      is_fp32)
+{
+    const int nd = num_total_drives();
+    if(nd <= 0 || window_steps <= 0 || !d_targets_KxBxD)
+    {
+        m_impl->d_ws.ctrl_window       = nullptr;
+        m_impl->d_ws.ctrl_window_steps = 0;
+        return;
+    }
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    const int    B      = m_impl->d_ws.B;
+    const int    Bs     = m_impl->d_ws.B_stride;
+    const size_t needed = static_cast<size_t>(window_steps) * nd * Bs;
+    if(m_impl->w_ctrl_window.count < needed)
+        m_impl->w_ctrl_window.alloc(needed, m_impl->vram_bytes);
+
+    if(is_fp32)
+    {
+        batched_detail::k_import_window_ctrl_gpu<float><<<Impl::grid2d(B, window_steps * nd), dim3(32, 8)>>>(
+            window_steps, B, Bs, nd,
+            reinterpret_cast<const float*>(d_targets_KxBxD), m_impl->w_ctrl_window.ptr);
+    }
+    else
+    {
+        batched_detail::k_import_window_ctrl_gpu<double><<<Impl::grid2d(B, window_steps * nd), dim3(32, 8)>>>(
+            window_steps, B, Bs, nd,
+            reinterpret_cast<const double*>(d_targets_KxBxD), m_impl->w_ctrl_window.ptr);
+    }
+    m_impl->d_ws.ctrl_window       = m_impl->w_ctrl_window.ptr;
+    m_impl->d_ws.ctrl_window_steps = window_steps;
+}
+
+void BatchedSimEngine::sync_rl_views_gpu()
+{
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    m_impl->sync_rl_views_on_gpu();
+}
+
+uintptr_t BatchedSimEngine::vertices_view_ptr() const
+{
+    m_impl->ensure_rl_view_buffers();
+    return reinterpret_cast<uintptr_t>(m_impl->v_vertices_f32.ptr);
+}
+uintptr_t BatchedSimEngine::fem_positions_view_ptr() const
+{
+    m_impl->ensure_rl_view_buffers();
+    return reinterpret_cast<uintptr_t>(m_impl->v_fem_pos_f32.ptr);
+}
+uintptr_t BatchedSimEngine::fem_velocities_view_ptr() const
+{
+    m_impl->ensure_rl_view_buffers();
+    return reinterpret_cast<uintptr_t>(m_impl->v_fem_vel_f32.ptr);
+}
+uintptr_t BatchedSimEngine::abd_poses_view_ptr() const
+{
+    m_impl->ensure_rl_view_buffers();
+    return reinterpret_cast<uintptr_t>(m_impl->v_abd_poses_f32.ptr);
+}
+uintptr_t BatchedSimEngine::abd_velocities_view_ptr() const
+{
+    m_impl->ensure_rl_view_buffers();
+    return reinterpret_cast<uintptr_t>(m_impl->v_abd_vels_f32.ptr);
+}
+uintptr_t BatchedSimEngine::dof_pos_view_ptr() const
+{
+    m_impl->ensure_rl_view_buffers();
+    return reinterpret_cast<uintptr_t>(m_impl->v_dof_pos_f32.ptr);
+}
+uintptr_t BatchedSimEngine::dof_vel_view_ptr() const
+{
+    m_impl->ensure_rl_view_buffers();
+    return reinterpret_cast<uintptr_t>(m_impl->v_dof_vel_f32.ptr);
+}
+uintptr_t BatchedSimEngine::env_status_device_ptr() const
+{
+    return reinterpret_cast<uintptr_t>(m_impl->d_ws.status);
+}
+uintptr_t BatchedSimEngine::env_quarantined_device_ptr() const
+{
+    return reinterpret_cast<uintptr_t>(m_impl->d_ws.quarantined);
+}
+
+void BatchedSimEngine::reset_envs_cuda(uintptr_t d_env_ids, int n_ids, bool ids_are_int64)
+{
+    if(n_ids <= 0) return;
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    batched_detail::k_reset_selected_worlds<<<(n_ids + 31) / 32, dim3(32, 8)>>>(
+        m_impl->d_tmpl, m_impl->d_ws, reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64);
+    if(m_impl->cfg.auto_sync_rl_views)
+        m_impl->sync_rl_views_on_gpu();
+}
+
+void BatchedSimEngine::set_articulation_state_cuda(uintptr_t d_env_ids,
+                                                   int       n_ids,
+                                                   bool      ids_are_int64,
+                                                   int       root_body_id,
+                                                   uintptr_t d_root_poses_7,
+                                                   uintptr_t d_root_vels_6,
+                                                   uintptr_t d_dof_pos,
+                                                   uintptr_t d_dof_vel,
+                                                   bool      is_fp32,
+                                                   bool      indexed_by_env_id,
+                                                   double    min_ground_clearance)
+{
+    if(n_ids <= 0 || num_abd_bodies() <= 0) return;
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    auto* plan = m_impl->get_or_build_fk_plan(root_body_id);
+    if(!plan) return;
+
+    const int n_b = static_cast<int>(plan->h_bodies.size());
+    const int n_s = static_cast<int>(plan->h_steps.size());
+
+    if(is_fp32)
+    {
+        batched_detail::k_set_articulation_state_fk<float><<<(n_ids + 127) / 128, 128>>>(
+            m_impl->d_tmpl, m_impl->d_ws,
+            reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64, indexed_by_env_id,
+            plan->root_body, plan->d_bodies.ptr, n_b, plan->d_steps.ptr, n_s,
+            reinterpret_cast<const float*>(d_root_poses_7),
+            reinterpret_cast<const float*>(d_root_vels_6),
+            reinterpret_cast<const float*>(d_dof_pos),
+            reinterpret_cast<const float*>(d_dof_vel));
+    }
+    else
+    {
+        batched_detail::k_set_articulation_state_fk<double><<<(n_ids + 127) / 128, 128>>>(
+            m_impl->d_tmpl, m_impl->d_ws,
+            reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64, indexed_by_env_id,
+            plan->root_body, plan->d_bodies.ptr, n_b, plan->d_steps.ptr, n_s,
+            reinterpret_cast<const double*>(d_root_poses_7),
+            reinterpret_cast<const double*>(d_root_vels_6),
+            reinterpret_cast<const double*>(d_dof_pos),
+            reinterpret_cast<const double*>(d_dof_vel));
+    }
+
+    if(min_ground_clearance > -1.0e20)
+    {
+        batched_detail::k_lift_articulation_ground_clearance<<<(n_ids + 127) / 128, 128>>>(
+            m_impl->d_tmpl, m_impl->d_ws,
+            reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64,
+            plan->d_bodies.ptr, n_b, min_ground_clearance);
+    }
+
+    if(m_impl->cfg.auto_sync_rl_views)
+        m_impl->sync_rl_views_on_gpu();
+}
+
+void BatchedSimEngine::set_free_body_state_cuda(uintptr_t d_env_ids,
+                                                int       n_ids,
+                                                bool      ids_are_int64,
+                                                int       body_id,
+                                                uintptr_t d_poses_7,
+                                                uintptr_t d_vels_6,
+                                                bool      is_fp32,
+                                                bool      indexed_by_env_id)
+{
+    if(n_ids <= 0 || body_id < 0 || body_id >= num_abd_bodies()) return;
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    if(is_fp32)
+    {
+        batched_detail::k_set_free_body_state<float><<<(n_ids + 127) / 128, 128>>>(
+            m_impl->d_tmpl, m_impl->d_ws,
+            reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64, indexed_by_env_id,
+            body_id,
+            reinterpret_cast<const float*>(d_poses_7),
+            reinterpret_cast<const float*>(d_vels_6));
+    }
+    else
+    {
+        batched_detail::k_set_free_body_state<double><<<(n_ids + 127) / 128, 128>>>(
+            m_impl->d_tmpl, m_impl->d_ws,
+            reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64, indexed_by_env_id,
+            body_id,
+            reinterpret_cast<const double*>(d_poses_7),
+            reinterpret_cast<const double*>(d_vels_6));
+    }
+    if(m_impl->cfg.auto_sync_rl_views)
+        m_impl->sync_rl_views_on_gpu();
+}
+
+void BatchedSimEngine::set_fem_state_cuda(uintptr_t d_env_ids,
+                                          int       n_ids,
+                                          bool      ids_are_int64,
+                                          uintptr_t d_fem_pos,
+                                          uintptr_t d_fem_vel,
+                                          int       local_fem_offset,
+                                          int       local_fem_count,
+                                          bool      is_fp32,
+                                          bool      indexed_by_env_id,
+                                          bool      broadcast_single)
+{
+    const int nfv = num_fem_vertices();
+    if(n_ids <= 0 || nfv <= 0) return;
+    const int off = std::max(0, local_fem_offset);
+    const int cnt = (local_fem_count < 0) ? (nfv - off) : std::min(local_fem_count, nfv - off);
+    if(cnt <= 0) return;
+
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    if(is_fp32)
+    {
+        batched_detail::k_set_fem_state_slice<float><<<Impl::grid2d(n_ids, cnt), dim3(32, 8)>>>(
+            m_impl->d_tmpl, m_impl->d_ws,
+            reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64,
+            indexed_by_env_id, broadcast_single,
+            reinterpret_cast<const float*>(d_fem_pos),
+            reinterpret_cast<const float*>(d_fem_vel),
+            off, cnt);
+    }
+    else
+    {
+        batched_detail::k_set_fem_state_slice<double><<<Impl::grid2d(n_ids, cnt), dim3(32, 8)>>>(
+            m_impl->d_tmpl, m_impl->d_ws,
+            reinterpret_cast<const void*>(d_env_ids), n_ids, ids_are_int64,
+            indexed_by_env_id, broadcast_single,
+            reinterpret_cast<const double*>(d_fem_pos),
+            reinterpret_cast<const double*>(d_fem_vel),
+            off, cnt);
+    }
+    if(m_impl->cfg.auto_sync_rl_views)
+        m_impl->sync_rl_views_on_gpu();
 }
 
 void BatchedSimEngine::set_prismatic_joint_axes(int           prismatic_joint_idx,
@@ -8030,6 +12814,74 @@ void BatchedSimEngine::set_env_abd_q(int env_id, const double* in_Abdx12)
     batched_detail::k_import_single_env_abd_q<<<(nb + 127) / 128, 128>>>(
         m_impl->d_tmpl, m_impl->d_ws, env_id, m_impl->w_export_scratch.ptr);
     CUDA_SAFE_CALL(cudaDeviceSynchronize());
+}
+
+void BatchedSimEngine::balance_abd_orthogonality(double min_ratio)
+{
+    auto&     h  = m_impl->host_tmpl;
+    const int nb = h.abd_body_num;
+    if(nb <= 0 || min_ratio <= 0.0) return;
+
+    const double dt2       = h.dt * h.dt;
+    const double kappa_abd = h.abd_kappa;
+    if(!(dt2 > 0.0) || !(kappa_abd > 0.0)) return;
+
+    std::vector<double> k_coupled(nb, 0.0);
+    for(int b = 0; b < nb; ++b)
+    {
+        if(b < static_cast<int>(h.abd_scalar_mass.size()))
+            k_coupled[b] = h.joint_strength_ratio * std::max(0.0, h.abd_scalar_mass[b]);
+    }
+    for(const auto& jnt : h.joints)
+    {
+        const double Kj = (jnt.kappa > 0.0) ? static_cast<double>(jnt.kappa) : h.joint_strength_ratio;
+        if(jnt.parent_body_id >= 0 && jnt.parent_body_id < nb)
+            k_coupled[jnt.parent_body_id] = std::max(k_coupled[jnt.parent_body_id], Kj);
+        if(jnt.child_body_id >= 0 && jnt.child_body_id < nb)
+            k_coupled[jnt.child_body_id] = std::max(k_coupled[jnt.child_body_id], Kj);
+    }
+    for(const auto& pj : h.pris_joints)
+    {
+        const int pid = pj.parent_body_id;
+        const int cid = pj.child_body_id;
+        if(pid >= 0 && pid < nb && cid >= 0 && cid < nb)
+        {
+            const double Kp = h.prismatic_strength_ratio
+                            * (h.abd_scalar_mass[pid] + h.abd_scalar_mass[cid]);
+            k_coupled[pid] = std::max(k_coupled[pid], Kp);
+            k_coupled[cid] = std::max(k_coupled[cid], Kp);
+        }
+    }
+
+    if(static_cast<int>(h.abd_volume.size()) < nb)
+        h.abd_volume.resize(nb, 1.0e-6);
+
+    bool changed = false;
+    for(int b = 0; b < nb; ++b)
+    {
+        if(b < static_cast<int>(h.abd_is_fixed.size()) && h.abd_is_fixed[b] != 0)
+            continue;
+        // shape_energy_hessian(q) around A in SO(3) has eigenvalue 8 * (abd_kappa * V_b * dt^2).
+        // Balance bidirectionally: raise under-stiff virtual dummy links AND clamp 100x over-stiff
+        // 1e8-Pa CAD meshes so fast SO(3)-tangent rotations do not trigger quartic line-search walls.
+        const double vol_jnt  = (0.125 * min_ratio * std::max(k_coupled[b], 1.0e-3)) / (kappa_abd * dt2);
+        const double target_v = std::max(vol_jnt, 1.0e-12);
+        if(std::abs(target_v - h.abd_volume[b]) > 1.0e-15 * std::max(1.0, target_v))
+        {
+            h.abd_volume[b] = target_v;
+            changed         = true;
+        }
+    }
+
+    if(changed)
+    {
+        CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+        CUDA_SAFE_CALL(cudaMemcpy(m_impl->t_abd_volume.ptr,
+                                  h.abd_volume.data(),
+                                  static_cast<size_t>(nb) * sizeof(double),
+                                  cudaMemcpyHostToDevice));
+        m_impl->d_tmpl.abd_volume = m_impl->t_abd_volume.ptr;
+    }
 }
 
 std::vector<int> BatchedSimEngine::get_env_status() const

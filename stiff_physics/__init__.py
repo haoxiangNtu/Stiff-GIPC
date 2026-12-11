@@ -21,6 +21,11 @@ def __getattr__(name):
         from stiff_physics.pipeline import Pipeline
         globals()["Pipeline"] = Pipeline
         return Pipeline
+    if name in ("BatchedArticulationView", "BatchedSoftBodyView"):
+        from stiff_physics.rl_backend import BatchedArticulationView, BatchedSoftBodyView
+        globals()["BatchedArticulationView"] = BatchedArticulationView
+        globals()["BatchedSoftBodyView"] = BatchedSoftBodyView
+        return globals()[name]
     raise AttributeError(f"module 'stiff_physics' has no attribute {name!r}")
 
 
@@ -29,6 +34,8 @@ __all__ = [
     "Config",
     "BatchedEngine",
     "BatchedConfig",
+    "BatchedArticulationView",
+    "BatchedSoftBodyView",
     "Robot",
     "JointInfo",
     "Pipeline",

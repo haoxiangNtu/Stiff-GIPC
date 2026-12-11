@@ -85,6 +85,10 @@ struct BatchedSceneTemplateHost
     std::vector<int>     collision_skip_matrix;  // [collision_body_num^2]
     std::vector<int>     ground_skip_body;       // [collision_body_num]
 
+    // Optional per-vertex friction tables (empty = use global friction_rate / gd_friction_rate)
+    std::vector<double>  vert_mu;                // [num_verts]
+    std::vector<double>  vert_mu_gd;             // [num_verts]
+
     // Volumetric FEM tets (only FEM tets, vertex IDs remain global engine IDs in [fem_vert_offset, num_verts))
     std::vector<uint4>                  fem_tets;
     std::vector<__GEIGEN__::Matrix3x3d> fem_dm_inv;

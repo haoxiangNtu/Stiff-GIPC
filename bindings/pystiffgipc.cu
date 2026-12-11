@@ -6,10 +6,106 @@
 #include "batched/batched_ipc.h"
 #include "GIPC.cuh"
 #include "mpm/liquid_system.cuh"
+#include <cstring>
 #include <limits>
 
 namespace py = pybind11;
 using namespace gipc;
+
+namespace
+{
+// Minimal zero-dependency DLPack v0.8/v1.0 C ABI structs for PyTorch / CuPy / JAX zero-copy CUDA tensors
+struct StiffDLDevice
+{
+    int32_t device_type;  // kDLCUDA = 2
+    int32_t device_id;
+};
+
+struct StiffDLDataType
+{
+    uint8_t  code;   // kDLInt = 0, kDLUInt = 1, kDLFloat = 2
+    uint8_t  bits;
+    uint16_t lanes;
+};
+
+struct StiffDLTensor
+{
+    void*           data;
+    StiffDLDevice   device;
+    int32_t         ndim;
+    StiffDLDataType dtype;
+    int64_t*        shape;
+    int64_t*        strides;
+    uint64_t        byte_offset;
+};
+
+struct StiffDLManagedTensor
+{
+    StiffDLTensor dl_tensor;
+    void*         manager_ctx;
+    void (*deleter)(StiffDLManagedTensor* self);
+};
+
+struct DLPackOwnerCtx
+{
+    py::object           owner;
+    std::vector<int64_t> shape;
+};
+
+void stiff_dlpack_deleter(StiffDLManagedTensor* self)
+{
+    if(!self) return;
+    if(self->manager_ctx)
+    {
+        py::gil_scoped_acquire gil;
+        delete static_cast<DLPackOwnerCtx*>(self->manager_ctx);
+        self->manager_ctx = nullptr;
+    }
+    delete self;
+}
+
+void stiff_dlpack_capsule_destructor(PyObject* cap)
+{
+    const char* name = PyCapsule_GetName(cap);
+    if(name && std::strcmp(name, "dltensor") == 0)
+    {
+        auto* m = static_cast<StiffDLManagedTensor*>(PyCapsule_GetPointer(cap, "dltensor"));
+        if(m && m->deleter)
+            m->deleter(m);
+    }
+}
+
+py::object make_cuda_dlpack_capsule(py::object                  owner,
+                                    uintptr_t                   dev_ptr,
+                                    int                         cuda_dev,
+                                    const std::vector<int64_t>& shape,
+                                    uint8_t                     dtype_code,
+                                    uint8_t                     dtype_bits)
+{
+    auto* ctx  = new DLPackOwnerCtx{std::move(owner), shape};
+    auto* m    = new StiffDLManagedTensor{};
+    m->dl_tensor.data               = reinterpret_cast<void*>(dev_ptr);
+    m->dl_tensor.device.device_type = 2;  // kDLCUDA
+    m->dl_tensor.device.device_id   = cuda_dev;
+    m->dl_tensor.ndim               = static_cast<int32_t>(ctx->shape.size());
+    m->dl_tensor.dtype.code         = dtype_code;
+    m->dl_tensor.dtype.bits         = dtype_bits;
+    m->dl_tensor.dtype.lanes        = 1;
+    m->dl_tensor.shape              = ctx->shape.data();
+    m->dl_tensor.strides            = nullptr;  // compact C-contiguous
+    m->dl_tensor.byte_offset        = 0;
+    m->manager_ctx                  = ctx;
+    m->deleter                      = &stiff_dlpack_deleter;
+
+    PyObject* cap = PyCapsule_New(m, "dltensor", &stiff_dlpack_capsule_destructor);
+    if(!cap)
+    {
+        stiff_dlpack_deleter(m);
+        throw py::error_already_set();
+    }
+    return py::reinterpret_steal<py::object>(cap);
+}
+}  // namespace
 
 PYBIND11_MODULE(pystiffgipc, m)
 {
@@ -1090,10 +1186,15 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def_readwrite("initial_lr_cap",        &BatchedConfig::initial_lr_cap)
         .def_readwrite("pcg_check_interval",    &BatchedConfig::pcg_check_interval)
         .def_readwrite("enable_multilevel_mas", &BatchedConfig::enable_multilevel_mas)
+        .def_readwrite("use_cuda_graph",        &BatchedConfig::use_cuda_graph)
+        .def_readwrite("use_fp32_pcg",          &BatchedConfig::use_fp32_pcg)
+        .def_readwrite("auto_sync_rl_views",    &BatchedConfig::auto_sync_rl_views)
         .def_readwrite("cuda_device",           &BatchedConfig::cuda_device)
         .def("__repr__", [](const BatchedConfig& c) {
             return "<pystiffgipc.BatchedConfig num_envs=" + std::to_string(c.num_envs)
-                   + " schedule='" + c.schedule + "'>";
+                   + " schedule='" + c.schedule
+                   + "' graph=" + std::to_string(c.use_cuda_graph)
+                   + " fp32_pcg=" + std::to_string(c.use_fp32_pcg) + ">";
         });
 
     // ---- BatchedStepStats ----
@@ -1104,6 +1205,8 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def_readonly("total_newton_rounds",      &BatchedStepStats::total_newton_rounds)
         .def_readonly("total_active_env_newton",  &BatchedStepStats::total_active_env_newton)
         .def_readonly("total_pcg_iters",          &BatchedStepStats::total_pcg_iters)
+        .def_readonly("pcg_graph_launches",       &BatchedStepStats::pcg_graph_launches)
+        .def_readonly("pcg_spd_fallbacks",        &BatchedStepStats::pcg_spd_fallbacks)
         .def_readonly("overflow_rollbacks",       &BatchedStepStats::overflow_rollbacks)
         .def_readonly("quarantined_envs",         &BatchedStepStats::quarantined_envs)
         .def_readonly("dcd_cap_per_env",          &BatchedStepStats::dcd_cap_per_env)
@@ -1129,12 +1232,118 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def("reset", &BatchedSimEngine::reset)
         .def("num_envs", &BatchedSimEngine::num_envs)
         .def("env_stride", &BatchedSimEngine::env_stride)
+        .def("cuda_device", &BatchedSimEngine::cuda_device)
         .def("num_vertices", &BatchedSimEngine::num_vertices)
         .def("num_fem_vertices", &BatchedSimEngine::num_fem_vertices)
         .def("num_abd_bodies", &BatchedSimEngine::num_abd_bodies)
         .def("num_revolute_drives", &BatchedSimEngine::num_revolute_drives)
         .def("num_prismatic_drives", &BatchedSimEngine::num_prismatic_drives)
         .def("num_total_drives", &BatchedSimEngine::num_total_drives)
+        .def("set_use_cuda_graph", &BatchedSimEngine::set_use_cuda_graph)
+        .def("use_cuda_graph", &BatchedSimEngine::use_cuda_graph)
+        .def("set_use_fp32_pcg", &BatchedSimEngine::set_use_fp32_pcg)
+        .def("use_fp32_pcg", &BatchedSimEngine::use_fp32_pcg)
+        .def("set_auto_sync_rl_views", &BatchedSimEngine::set_auto_sync_rl_views)
+        .def("auto_sync_rl_views", &BatchedSimEngine::auto_sync_rl_views)
+        .def("set_joint_pd_params", [](BatchedSimEngine& self,
+                                       py::array_t<double, py::array::c_style | py::array::forcecast> kp,
+                                       py::array_t<double, py::array::c_style | py::array::forcecast> kd,
+                                       py::array_t<double, py::array::c_style | py::array::forcecast> arm) {
+            const int nd = self.num_total_drives();
+            if(kp.size() != nd || kd.size() != nd || arm.size() != nd)
+                throw py::value_error("set_joint_pd_params: kp, kd, armature must each have length num_total_drives");
+            self.set_joint_pd_params(kp.data(), kd.data(), arm.data());
+        }, py::arg("kp"), py::arg("kd"), py::arg("armature"))
+        .def("clear_joint_pd_params", &BatchedSimEngine::clear_joint_pd_params)
+        .def("set_abd_reference_frames", [](BatchedSimEngine& self,
+                                            py::array_t<double, py::array::c_style | py::array::forcecast> pos,
+                                            py::array_t<double, py::array::c_style | py::array::forcecast> rot) {
+            const int nb = self.num_abd_bodies();
+            if(pos.size() != nb * 3 || rot.size() != nb * 9)
+                throw py::value_error("set_abd_reference_frames: expected shapes (num_abd_bodies, 3) and (num_abd_bodies, 3, 3)");
+            self.set_abd_reference_frames(pos.data(), rot.data());
+        }, py::arg("ref_pos"), py::arg("ref_rot"))
+        .def("balance_abd_orthogonality", &BatchedSimEngine::balance_abd_orthogonality,
+             py::arg("min_ratio") = 2.0)
+        .def("set_drive_targets_cuda", &BatchedSimEngine::set_drive_targets_cuda,
+             py::arg("d_targets_ptr"), py::arg("is_fp32") = true)
+        .def("set_pd_targets_cuda", &BatchedSimEngine::set_pd_targets_cuda,
+             py::arg("d_targets_ptr"), py::arg("d_qd_targets_ptr") = uintptr_t(0),
+             py::arg("d_torque_bias_ptr") = uintptr_t(0), py::arg("is_fp32") = true)
+        .def("set_window_controls_cuda", &BatchedSimEngine::set_window_controls_cuda,
+             py::arg("d_targets_ptr"), py::arg("window_steps"), py::arg("is_fp32") = true)
+        .def("sync_rl_views_gpu", &BatchedSimEngine::sync_rl_views_gpu)
+        .def("vertices_view_ptr", &BatchedSimEngine::vertices_view_ptr)
+        .def("fem_positions_view_ptr", &BatchedSimEngine::fem_positions_view_ptr)
+        .def("fem_velocities_view_ptr", &BatchedSimEngine::fem_velocities_view_ptr)
+        .def("abd_poses_view_ptr", &BatchedSimEngine::abd_poses_view_ptr)
+        .def("abd_velocities_view_ptr", &BatchedSimEngine::abd_velocities_view_ptr)
+        .def("dof_pos_view_ptr", &BatchedSimEngine::dof_pos_view_ptr)
+        .def("dof_vel_view_ptr", &BatchedSimEngine::dof_vel_view_ptr)
+        .def("env_status_device_ptr", &BatchedSimEngine::env_status_device_ptr)
+        .def("env_quarantined_device_ptr", &BatchedSimEngine::env_quarantined_device_ptr)
+        .def("vertices_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.vertices_view_ptr(), s.cuda_device(),
+                                            {s.num_envs(), s.num_vertices(), 3}, 2, 32);
+        })
+        .def("fem_positions_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.fem_positions_view_ptr(), s.cuda_device(),
+                                            {s.num_envs(), s.num_fem_vertices(), 3}, 2, 32);
+        })
+        .def("fem_velocities_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.fem_velocities_view_ptr(), s.cuda_device(),
+                                            {s.num_envs(), s.num_fem_vertices(), 3}, 2, 32);
+        })
+        .def("abd_poses_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.abd_poses_view_ptr(), s.cuda_device(),
+                                            {s.num_envs(), s.num_abd_bodies(), 7}, 2, 32);
+        })
+        .def("abd_velocities_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.abd_velocities_view_ptr(), s.cuda_device(),
+                                            {s.num_envs(), s.num_abd_bodies(), 6}, 2, 32);
+        })
+        .def("dof_pos_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.dof_pos_view_ptr(), s.cuda_device(),
+                                            {s.num_envs(), s.num_total_drives()}, 2, 32);
+        })
+        .def("dof_vel_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.dof_vel_view_ptr(), s.cuda_device(),
+                                            {s.num_envs(), s.num_total_drives()}, 2, 32);
+        })
+        .def("env_status_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.env_status_device_ptr(), s.cuda_device(),
+                                            {s.num_envs()}, 0, 32);
+        })
+        .def("env_quarantined_dlpack", [](py::object self_obj) {
+            auto& s = self_obj.cast<const BatchedSimEngine&>();
+            return make_cuda_dlpack_capsule(self_obj, s.env_quarantined_device_ptr(), s.cuda_device(),
+                                            {s.num_envs()}, 0, 32);
+        })
+        .def("reset_envs_cuda", &BatchedSimEngine::reset_envs_cuda,
+             py::arg("d_env_ids_ptr"), py::arg("n_ids"), py::arg("ids_are_int64") = true)
+        .def("set_articulation_state_cuda", &BatchedSimEngine::set_articulation_state_cuda,
+             py::arg("d_env_ids_ptr"), py::arg("n_ids"), py::arg("ids_are_int64"),
+             py::arg("root_body_id"), py::arg("d_root_poses_7_ptr"), py::arg("d_root_vels_6_ptr"),
+             py::arg("d_dof_pos_ptr"), py::arg("d_dof_vel_ptr"), py::arg("is_fp32") = true,
+             py::arg("indexed_by_env_id") = false, py::arg("min_ground_clearance") = -1.0e30)
+        .def("set_free_body_state_cuda", &BatchedSimEngine::set_free_body_state_cuda,
+             py::arg("d_env_ids_ptr"), py::arg("n_ids"), py::arg("ids_are_int64"),
+             py::arg("body_id"), py::arg("d_poses_7_ptr"), py::arg("d_vels_6_ptr"),
+             py::arg("is_fp32") = true, py::arg("indexed_by_env_id") = false)
+        .def("set_fem_state_cuda", &BatchedSimEngine::set_fem_state_cuda,
+             py::arg("d_env_ids_ptr"), py::arg("n_ids"), py::arg("ids_are_int64"),
+             py::arg("d_fem_pos_ptr"), py::arg("d_fem_vel_ptr"),
+             py::arg("local_fem_offset") = 0, py::arg("local_fem_count") = -1,
+             py::arg("is_fp32") = true, py::arg("indexed_by_env_id") = false,
+             py::arg("broadcast_single") = false)
         .def("set_prismatic_joint_axes", [](BatchedSimEngine& self,
                                             int prismatic_joint_idx,
                                             py::array_t<double, py::array::c_style | py::array::forcecast> axes) {
