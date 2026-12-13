@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification & Ablation Benchmark for Stiff-GIPC v0.10.0 RL Features:
+"""Verification & Ablation Benchmark for Stiff-GIPC v0.9.2 RL Features:
 1. PyTorch / DLPack GPU zero-copy persistent tensor views & pointer identity
 2. Stackless GPU kinematic-tree FK & analytical joint velocity round-trip
 3. Selective per-world GPU reset & C1 neighbor invariance
@@ -360,7 +360,7 @@ def main():
     test_selective_reset_and_physical_pd(args.repo, args.gpu)
     if not args.skip_ablation:
         run_ablation_matrix(args.repo, args.gpu)
-    print("\nALL v0.10.0 RL FEATURE GATES & ABLATIONS PASSED.", flush=True)
+    print("\nALL v0.9.2 RL FEATURE GATES & ABLATIONS PASSED.", flush=True)
 
 
 if __name__ == "__main__":

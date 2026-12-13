@@ -6956,7 +6956,7 @@ __global__ void k_import_single_env_abd_q(DeviceSceneTemplate T,
 }
 
 // ============================================================================
-// 5b. v0.10.0 RL Zero-Copy Views, GPU Controls, FK State Takeover, & FP32 PCG
+// 5b. v0.9.2 RL Zero-Copy Views, GPU Controls, FK State Takeover, & FP32 PCG
 // ============================================================================
 
 __device__ __forceinline__ int read_env_id(const void* d_ids, int idx, bool is_i64)
@@ -9549,7 +9549,7 @@ struct BatchedSimEngine::Impl
     DeviceBuf<int>                                  w_pcg_active_flag;
     DeviceBuf<unsigned long long>                   w_spd_fallbacks;
 
-    // Template extensions for v0.10.0 RL (per-body friction, inverse METIS map, physical PD, ABD ref frames)
+    // Template extensions for v0.9.2 RL (per-body friction, inverse METIS map, physical PD, ABD ref frames)
     DeviceBuf<double>                               t_vert_mu;
     DeviceBuf<double>                               t_vert_mu_gd;
     DeviceBuf<int>                                  t_input_to_metis;

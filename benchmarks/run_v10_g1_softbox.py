@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Non-destructive Stiff-GIPC v0.10.0 BatchedEngine runner for G1 Soft-Box Stuffing & Double-Press.
+"""Non-destructive Stiff-GIPC v0.9.2 BatchedEngine runner for G1 Soft-Box Stuffing & Double-Press.
 
 Hooks ``stiff_physics.rl_backend`` as ``mortar_backend`` in ``sys.modules`` before running
 ``/mnt/lhx/softbox/full/train_arm.py`` (supports ``MODE=script``, ``MODE=train``, and ``MODE=eval``)
@@ -25,7 +25,7 @@ def main():
     import stiff_physics.rl_backend as rl_backend
 
     # Alias stiff_physics.rl_backend as mortar_backend so softbox_env.py, rpl_mortar.py,
-    # sb_task.py, and train_arm.py run 100% unmodified on Stiff-GIPC v0.10.0 BatchedEngine!
+    # sb_task.py, and train_arm.py run 100% unmodified on Stiff-GIPC v0.9.2 BatchedEngine!
     sys.modules["mortar_backend"] = rl_backend
 
     import holosoma.simulator.mujoco.mujoco as sim_module
@@ -61,7 +61,7 @@ def main():
     os._exit = _audited_os_exit
 
     train_arm_path = os.environ.get("SOFTBOX_TRAIN_ARM", "/mnt/lhx/softbox/full/train_arm.py")
-    print(f"[stiffgipc-softbox] Launching {train_arm_path} with StiffGipcHoloBackend (BatchedEngine v0.10.0)", flush=True)
+    print(f"[stiffgipc-softbox] Launching {train_arm_path} with StiffGipcHoloBackend (BatchedEngine v0.9.2)", flush=True)
     try:
         runpy.run_path(train_arm_path, run_name="__main__")
     finally:

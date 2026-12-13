@@ -1,4 +1,4 @@
-"""Native B-IPC Batched Simulation Engine wrapper (Sharing Structure, Not Decisions) — v0.10.0 RL Ready."""
+"""Native B-IPC Batched Simulation Engine wrapper (Sharing Structure, Not Decisions) — v0.9.2 RL Ready."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _prep_cuda_env_ids(env_ids, expected_dev: int) -> Tuple[int, int, bool, obje
 
 
 class BatchedConfig:
-    """Configuration for BatchedEngine (native B-IPC solver, v0.10.0 RL upgrades)."""
+    """Configuration for BatchedEngine (native B-IPC solver, v0.9.2 RL upgrades)."""
 
     def __init__(
         self,

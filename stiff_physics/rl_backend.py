@@ -1,4 +1,4 @@
-"""Unified PyTorch / DLPack Zero-Copy RL Adapter for Stiff-GIPC v0.10.0 BatchedEngine.
+"""Unified PyTorch / DLPack Zero-Copy RL Adapter for Stiff-GIPC v0.9.2 BatchedEngine.
 
 Provides two zero-copy GPU RL integration layers:
 1. IsaacLab-compatible vectorized GPU views:
@@ -604,7 +604,7 @@ def _hulls_overlap_gjk_approx(pts_a: np.ndarray, pts_b: np.ndarray, margin: floa
 
 
 class StiffGipcHoloCore:
-    """Stiff-GIPC v0.10.0 BatchedEngine dynamics core behind holosoma's MuJoCo WarpBackend."""
+    """Stiff-GIPC v0.9.2 BatchedEngine dynamics core behind holosoma's MuJoCo WarpBackend."""
 
     def __init__(self, backend):
         import mujoco
@@ -1777,7 +1777,7 @@ def _make_holo_backend_class():
     import warp as wp
 
     class StiffGipcHoloBackend(FixedWarpBackend):
-        """Drop-in holosoma WarpBackend powered by Stiff-GIPC v0.10.0 BatchedEngine."""
+        """Drop-in holosoma WarpBackend powered by Stiff-GIPC v0.9.2 BatchedEngine."""
 
         core: Optional[StiffGipcHoloCore] = None
 

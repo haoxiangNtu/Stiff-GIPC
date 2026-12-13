@@ -1,5 +1,7 @@
 """stiff_physics - Python interface for the StiffGIPC IPC physics engine."""
 
+__version__ = "0.9.2"
+
 
 def __getattr__(name):
     if name in ("Engine", "Config"):
@@ -30,6 +32,7 @@ def __getattr__(name):
 
 
 __all__ = [
+    "__version__",
     "Engine",
     "Config",
     "BatchedEngine",

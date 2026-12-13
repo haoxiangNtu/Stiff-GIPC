@@ -4,6 +4,31 @@ All notable changes to **stiff-physics** are documented here. This project
 follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/).
 
+## [0.9.2] — 2026-12-14
+
+Batched multi-world B-IPC & GPU-native reinforcement learning release delivering **(1) a 3.1×–6.4× speedup on existing `Engine(multienv_mode="isolated")` workloads** and **(2) the native B-IPC `BatchedEngine` (`Sharing Structure, Not Decisions`) scaling to `B = 4,096` parallel environments on a single GPU at up to `25,948 env-steps/s`** (**97.8×–229×** higher batched throughput than `0.9.1` multi-env), together with PyTorch / DLPack zero-copy GPU tensor views, bucketed PCG CUDA Graphs, optional FP32 mixed-precision PCG, an exact zero-fill sparse tree Block-Schur ABD preconditioner, and drop-in IsaacLab & Holosoma RL bridges — with zero breaking changes to single-world `Engine`.
+
+### Added
+- **Native B-IPC Batched Simulation Engine (`stiff_physics.BatchedEngine`, `BatchedConfig`):**
+  - Freezes a finalized single-world `Engine` as an immutable `SceneTemplate` (shared topology, rest stiffness, METIS/MAS hierarchy, URDF joint graph, and static BVH structure) and replicates only dynamic state across `B = 1 .. 4,096` parallel worlds in `i * B + e` environment-contiguous coalesced layout.
+  - Per-environment static/refit LBVH narrow-phase without cross-environment global radix sorting, pre-folded invariant sparse Block-CSR elastic Hessian + dynamically pruned contact/joint low-rank pullback PCG, and asynchronous `Refill` sliding-window Newton scheduling (`schedule="refill" | "lockstep"`).
+  - Guarantees strict zero cross-environment leakage (`C1`), zero penetration (`d > 0` across all `B` worlds via per-world exact CCD + independent backtracking line search, `C2`), and automatic per-world quarantine / zero frozen neighbors (`C3`).
+- **PyTorch / DLPack zero-copy GPU RL views & stackless GPU kinematic-tree state takeover:**
+  - Persistent DLPack zero-copy GPU views (`dlpack_abd_poses`, `dlpack_abd_velocities`, `dlpack_joint_q`, `dlpack_joint_qd`, `dlpack_fem_positions`, `dlpack_fem_velocities`, `dlpack_contact_forces`, plus zero-copy GPU control setters for joint targets, root targets, external wrenches, and FEM soft-pin targets).
+  - Stackless GPU topological kinematic-tree Forward Kinematics (`set_articulation_state_from_cuda`) with analytical joint velocity projection (`get_joint_qd_to_cuda`), selective per-world GPU reset (`reset_envs_from_cuda` with automatic friction-anchor clearing and `Refill` window state reset), and variational implicit SI physical joint PD (`kp`, `kd`, `armature`, torque limits).
+- **Drop-in IsaacLab & Holosoma RL adapters (`stiff_physics.rl_backend`, `BatchedArticulationView`, `BatchedSoftBodyView`):**
+  - IsaacLab-compatible vectorized GPU views (`root_physx_view` / `nodal_physx_view` drop-in API) and `StiffGipcHoloBackend` for 29-DOF humanoid whole-body motion tracking, object manipulation, locomotion, and dexterous hand + deformable FEM soft-body manipulation.
+
+### Performance
+- **Exact zero-fill sparse tree Block-Schur ABD preconditioner & 32-lane warp-cooperative ABD pullback:**
+  - Exploits acyclic URDF kinematic trees via `O(N_body)` upward leaf-to-root exact `12×12` Schur elimination and root-to-leaf back-substitution inside `BatchedEngine`, cutting 31-body humanoid + contact PCG iterations from `155` (block-Jacobi) to `3–4` (**18.5×** articulated step speedup).
+  - Replaced single-thread `12×12` ABD low-rank pullback loops with 32-lane warp-cooperative register broadcasts (`STACK: 0 B, LOCAL: 0 B`).
+- **Device-side round compaction, bucketed 8-step unrolled PCG CUDA Graph, and optional FP32 mixed-precision PCG:**
+  - `BatchedConfig(use_cuda_graph=True)` captures power-of-two active-world buckets (`1, 2, 4, ..., B`) into reusable 8-iteration unrolled CUDA Graphs without host synchronization inside the inner solve.
+  - `BatchedConfig(pcg_fp32=True)` runs the inner preconditioned conjugate gradient recurrence (`r, z, p, q`) in FP32 while keeping outer energy, gradient, exact CCD, and backtracking line search in FP64 with an automatic `p^T A p <= 0` SPD restart guard (**1.21×** faster inner PCG with `< 1e-4` trajectory drift).
+- **`Engine(multienv_mode="isolated")` multi-env pipeline overhaul (`3.1×–6.4×` faster than `0.9.1`):**
+  - Fused per-environment `r · z` dot products into `MASPreconditioner::Preconditioning_segmented`, added `SegPcgGraphSig` segmented PCG CUDA Graph caching, enabled merged env-major LBVH refit and line-search CCD superset reuse across multi-env worlds, moved per-env telemetry onto the GPU, and pruned converged environments inside segmented MAS sweeps.
+
 ## [0.9.1] — 2026-12-10
 
 Phase-2 CUDA architectural performance release delivering an additional **2.44× geomean speedup over 0.9.0** (**2.72× cumulative over 0.8.5.5**) across the 33-scene solid/cloth benchmark suite and **1.92× geomean speedup across all 85/85 public Python examples** on NVIDIA Hopper (`sm_90`), with zero API breaking changes and full parity across rigid, soft FEM, cloth, multi-env, MPM liquid, FSI, and MPM solid cutting.

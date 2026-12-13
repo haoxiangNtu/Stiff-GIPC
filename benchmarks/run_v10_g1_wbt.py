@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Non-destructive Stiff-GIPC v0.10.0 BatchedEngine runner & scorer for G1 29-DOF Whole-Body Motion Tracking.
+"""Non-destructive Stiff-GIPC v0.9.2 BatchedEngine runner & scorer for G1 29-DOF Whole-Body Motion Tracking.
 
 Modes (set via ``WBT_MODE=train|eval|score``):
 - ``WBT_MODE=train``: Runs ``holosoma.train_agent.main()`` (e.g. ``exp:g1-29dof-wbt`` or
   ``exp:g1-29dof-wbt-fast-sac`` or ``exp:g1-29dof-wbt-fast-sac-w-object``) directly inside
-  ``Stiff-GIPC v0.10.0 BatchedEngine``.
+  ``Stiff-GIPC v0.9.2 BatchedEngine``.
 - ``WBT_MODE=eval``:  Runs ``/root/loco/scripts/rec_agent.py`` deterministic tracking rollout
-  inside ``Stiff-GIPC v0.10.0 BatchedEngine`` and computes quantitative tracking errors + C2 audit.
+  inside ``Stiff-GIPC v0.9.2 BatchedEngine`` and computes quantitative tracking errors + C2 audit.
 - ``WBT_MODE=score``: Computes quantitative tracking metrics on saved ``.npz`` rollout files.
 """
 
