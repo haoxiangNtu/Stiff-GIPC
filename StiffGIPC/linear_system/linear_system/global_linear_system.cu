@@ -446,6 +446,13 @@ gipc::SizeT GlobalLinearSystem::solve_linear_system()
     }
     const SizeT n_full = m_b.size();
     const SizeT n_live = live_prefix_for_solve(n_full);
+    // [v0.9.3] Enable graph-invariant device-count SpMV on fast single-world solves
+    static const bool s_no_devcount = (std::getenv("STIFF_NO_SPMV_DEVCOUNT") != nullptr)
+                                   || (std::getenv("STIFF_SPMV_DET") != nullptr);
+    const bool use_devcount = !s_no_devcount && !n_live && !m_s4_active && gipc_global_triplet != nullptr;
+    m_spmv.enable_dev_count(use_devcount);
+    if(use_devcount)
+        m_spmv.set_dev_triplet_count(gipc_global_triplet->h_unique_key_number);
     SizeT       iter   = 0;
     if(n_live && getenv("STIFF_PCG_LIVE_VERIFY"))
     {
@@ -475,6 +482,44 @@ gipc::SizeT GlobalLinearSystem::solve_linear_system()
     }
     distribute_solution();
     return iter;
+}
+
+bool GlobalLinearSystem::try_get_small_abd_pcg(SizeT                   total_dofs,
+                                               const Eigen::Matrix3d*& vals,
+                                               const int*&             rows,
+                                               const int*&             cols,
+                                               int&                    n_trip,
+                                               const Matrix12x12*&     inv_diag,
+                                               const double*&          coupled_inv) const
+{
+    if(m_s4_active || m_spmv_live_blocks > 0 || !gipc_global_triplet)
+        return false;
+    if(total_dofs < 12 || total_dofs > 288)
+        return false;
+    bool found = false;
+    for(const auto& p : m_local_preconditioners)
+    {
+        int n_bodies = 0;
+        if(p->get_small_abd_ptrs(n_bodies, inv_diag, coupled_inv)
+           && (SizeT)n_bodies * 12 == total_dofs
+           && p->m_subsystem->dof_offset()[0] == 0)
+        {
+            found = true;
+            break;
+        }
+    }
+    if(!found)
+        return false;
+    vals   = gipc_global_triplet->block_values();
+    rows   = gipc_global_triplet->block_row_indices();
+    cols   = gipc_global_triplet->block_col_indices();
+    n_trip = (m_spmv_triplets >= 0) ? m_spmv_triplets : gipc_global_triplet->h_unique_key_number;
+    return n_trip > 0 && n_trip <= 1536;
+}
+
+gipc::SizeT GlobalLinearSystem::flush_pending_iters()
+{
+    return m_solver ? m_solver->flush_pending_iters() : 0;
 }
 
 Json GlobalLinearSystem::as_json() const
@@ -556,7 +601,10 @@ uint64_t GlobalLinearSystem::pcg_graph_signature() const
         mix((uint64_t)(uintptr_t)gipc_global_triplet->block_values());
         mix((uint64_t)(uintptr_t)gipc_global_triplet->block_row_indices());
         mix((uint64_t)(uintptr_t)gipc_global_triplet->block_col_indices());
-        mix((uint64_t)n_trip);
+        if(!m_spmv.dev_count_enabled())
+            mix((uint64_t)n_trip);
+        else
+            mix(0x504d56444556434eULL ^ (uint64_t)m_spmv.fixed_grid());
     }
     mix((uint64_t)m_spmv_live_blocks);
     mix((uint64_t)(uintptr_t)m_s4_active);

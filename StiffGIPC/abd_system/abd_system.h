@@ -82,6 +82,13 @@ class ABDSystem
     muda::DeviceDenseVector<double>       temp_system_gradient;
     muda::DeviceDoubletVector<double, 12> doublet_system_gradient;
     muda::DeviceBuffer<Matrix12x12>       abd_system_diag_preconditioner;
+    // [v0.9.3] Exact coupled ABD block-12x12 Gauss-Jordan inverse preconditioner (for articulated chains N<=64)
+    muda::DeviceBuffer<double>             m_abd_coupled_A;     // [D*D] row-major scratch for H_ABD
+    muda::DeviceBuffer<double>             m_abd_coupled_inv;   // [D*D] row-major exact H_ABD^{-1}
+    muda::DeviceBuffer<double>             m_abd_coupled_Pbuf;  // [144] pivot inverse scratch
+    muda::DeviceBuffer<unsigned long long> m_abd_coupled_masks; // [128] 64-bit block sparsity bitmasks (maskA[64], maskB[64])
+    bool                                   m_abd_coupled_active = false;
+    int                                    m_abd_coupled_dim    = 0;
 
     // [multi-env determinism 4.3] binned accumulators for the ABD assembly (system_gradient,
     // body_hessian, wrench) — replace muda atomic_add with order-independent binned deposits

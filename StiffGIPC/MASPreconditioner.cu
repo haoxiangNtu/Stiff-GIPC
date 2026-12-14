@@ -2317,6 +2317,22 @@ void MASPreconditioner::BuildCollisionConnection(unsigned int* connectionMsk,
 #endif
 }
 #include <fstream>
+static inline int2 _mas_read_levelsize_pinned(const int2* d_ptr)
+{
+    static thread_local int2*       s_h_sz = nullptr;
+    static thread_local cudaEvent_t s_evt  = nullptr;
+    if(!s_h_sz)
+    {
+        CUDA_SAFE_CALL(cudaHostAlloc((void**)&s_h_sz, sizeof(int2), cudaHostAllocDefault));
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&s_evt, cudaEventDisableTiming));
+    }
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        s_h_sz, d_ptr, sizeof(int2), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaEventRecord(s_evt, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaEventSynchronize(s_evt));
+    return *s_h_sz;
+}
+
 int MASPreconditioner::ReorderRealtime(int cpNum)
 {
     CUDA_SAFE_CALL(cudaMemsetAsync(d_levelSize, 0, levelnum * sizeof(int2)));
@@ -2342,7 +2358,7 @@ int MASPreconditioner::ReorderRealtime(int cpNum)
         if(cpNum)
             BuildCollisionConnection(d_nextConnectMask, d_coarseSpaceTables, level, cpNum);
 
-        CUDA_SAFE_CALL(cudaMemcpy(&h_clevelSize, d_levelSize + level, sizeof(int2), cudaMemcpyDeviceToHost));
+        h_clevelSize = _mas_read_levelsize_pinned(d_levelSize + level);
 
         NextLevelCluster(level);
 
@@ -2354,7 +2370,7 @@ int MASPreconditioner::ReorderRealtime(int cpNum)
 
     }
 
-    CUDA_SAFE_CALL(cudaMemcpy(&h_clevelSize, d_levelSize + levelnum, sizeof(int2), cudaMemcpyDeviceToHost));
+    h_clevelSize = _mas_read_levelsize_pinned(d_levelSize + levelnum);
 
     totalNumberClusters = h_clevelSize.y;
 

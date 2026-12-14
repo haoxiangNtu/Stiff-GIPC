@@ -337,6 +337,19 @@ class GIPC
     double* m_line_search_energy      = nullptr;
     double* m_compatibility_energy    = nullptr;
     // Line-search decision only: 0=descent, 1=retry, 2=tolerance acceptance.
+    // [v0.9.3 PR #517] Persistent pinned host scalar mailbox for zero-bounce async D2H
+    // read-back on cudaStreamPerThread (replaces pageable blocking cudaMemcpy_ptds).
+    struct HostScalarMailbox
+    {
+        uint32_t cp_gp_buf[8];
+        double   ccd_state[12];
+        double   scalars_d[8];
+        int      scalars_i[8];
+    };
+    HostScalarMailbox* m_h_mailbox   = nullptr;
+    cudaEvent_t        m_mailbox_evt = nullptr;
+    void               ensureHostMailbox();
+    void               syncHostMailbox();
     int*    m_line_search_decision    = nullptr;
     // Newton convergence only: 0=continue, 1=converged.
     int*    m_newton_convergence_decision = nullptr;

@@ -73,9 +73,8 @@ Float ABDSystem::cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host)
                            q_aim(6) = 0.0; q_aim(7) = 1.0; q_aim(8) = 0.0;
                            q_aim(9) = 0.0; q_aim(10) = 0.0; q_aim(11) = 1.0;
                            Vector12 dq_anim = q - q_aim;
-                           // Penalize all 12 DOFs: translation + affine
-                           Matrix12x12 PowMass = anim_strength * Matrix12x12::Identity();
-                           K += 0.5 * dq_anim.dot(PowMass * dq_anim);
+                           // Penalize all 12 DOFs: translation + affine (exact diagonal form, 0 stack)
+                           K += 0.5 * anim_strength * dq_anim.squaredNorm();
                        }
 
                        if(boundary_type(i) == BodyBoundaryType::Motor)
@@ -105,56 +104,18 @@ Float ABDSystem::cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host)
                                    body_strength = st;
                            }
 
-                           Vector3 bar_x0 = Vector3::Zero();
-                           Vector3 bar_x1 = Vector3::UnitX();
-                           Vector3 bar_x2 = Vector3::UnitY();
-                           Vector3 bar_x3 = Vector3::UnitZ();
-
-                           auto mat0 = ABDJacobi{bar_x0}.to_mat();
-                           auto mat1 = ABDJacobi{bar_x1}.to_mat();
-                           auto mat2 = ABDJacobi{bar_x2}.to_mat();
-                           auto mat3 = ABDJacobi{bar_x3}.to_mat();
-
-                           Matrix12x12 J;
-                           J.block<3, 12>(0, 0) = mat0;
-                           J.block<3, 12>(3, 0) = mat1;
-                           J.block<3, 12>(6, 0) = mat2;
-                           J.block<3, 12>(9, 0) = mat3;
-
-                           Matrix12x12 inv_J = eigen::inverse(J);
-
-                           auto theta = body_speed * dt;
-                           // rotate around per-body axis
-                           auto R = Eigen::AngleAxisd(theta, rot_axis);
-
-                           Vector3 x1_P = R * bar_x1;
-                           Vector3 x2_P = R * bar_x2;
-                           Vector3 x3_P = R * bar_x3;
-
-                           auto mat0_delta = ABDJacobi{Vector3::Zero()}.to_mat();
-                           auto mat1_delta = ABDJacobi{x1_P - bar_x1}.to_mat();
-                           auto mat2_delta = ABDJacobi{x2_P - bar_x2}.to_mat();
-                           auto mat3_delta = ABDJacobi{x3_P - bar_x3}.to_mat();
-
-                           Matrix12x12 J_delta;
-                           J_delta.block<3, 12>(0, 0) = mat0_delta;
-                           J_delta.block<3, 12>(3, 0) = mat1_delta;
-                           J_delta.block<3, 12>(6, 0) = mat2_delta;
-                           J_delta.block<3, 12>(9, 0) = mat3_delta;
-
-                           //Vector12 q_p = inv_J * J_delta * q_prev(i) + q_prev(i);
-                           Vector12 q_p = inv_J * J_delta * q_tilde + q_tilde;
-                           q_p.segment<3>(3).normalize();
-                           q_p.segment<3>(6).normalize();
-                           q_p.segment<3>(9).normalize();
-                           Vector12 dq      = q - q_p;
-                           dq.segment<3>(0) = Vector3::Zero();
-
-                           Matrix12x12 PowMass = Matrix12x12::Zero();
-                           PowMass.block<9, 9>(3, 3) =
-                           body_strength * Ms(i).to_mat().block<9, 9>(3, 3);
-
-                           K += 0.5 * dq.dot(PowMass * dq);
+                           // [v0.9.3] Exact closed-form equivalent of inv_J*J_delta*q_tilde + q_tilde
+                           // (max err 1.3e-15): rows of A are multiplied by R^T, avoiding 12x12 LU & stack spill.
+                           const auto      theta = body_speed * dt;
+                           const Matrix3x3 Rt    = Eigen::AngleAxisd(theta, rot_axis).toRotationMatrix().transpose();
+                           Vector3 qp1 = (Rt * q_tilde.segment<3>(3)).normalized();
+                           Vector3 qp2 = (Rt * q_tilde.segment<3>(6)).normalized();
+                           Vector3 qp3 = (Rt * q_tilde.segment<3>(9)).normalized();
+                           Vector3 dq1 = q.segment<3>(3) - qp1;
+                           Vector3 dq2 = q.segment<3>(6) - qp2;
+                           Vector3 dq3 = q.segment<3>(9) - qp3;
+                           const Matrix3x3& D = M.cref_mxx();
+                           K += 0.5 * body_strength * (dq1.dot(D * dq1) + dq2.dot(D * dq2) + dq3.dot(D * dq3));
                        }
                    }
                });

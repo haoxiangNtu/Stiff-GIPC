@@ -63,12 +63,21 @@ uint32_t* LocalPreconditioner::calculate_subsystem_bcoo_indices(int& number) con
         m_system->gipc_global_triplet->d_assembly_scratch_count,
         m_system->gipc_global_triplet->h_unique_key_number);
 
-    int h_count;
-    CUDA_SAFE_CALL(cudaMemcpy(&h_count,
-                              m_system->gipc_global_triplet->d_assembly_scratch_count,
-                              sizeof(int),
-                              cudaMemcpyDeviceToHost));
-    number = h_count;
+    static thread_local int*        s_h_cnt = nullptr;
+    static thread_local cudaEvent_t s_evt   = nullptr;
+    if(!s_h_cnt)
+    {
+        CUDA_SAFE_CALL(cudaHostAlloc((void**)&s_h_cnt, sizeof(int), cudaHostAllocDefault));
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&s_evt, cudaEventDisableTiming));
+    }
+    CUDA_SAFE_CALL(cudaMemcpyAsync(s_h_cnt,
+                                   m_system->gipc_global_triplet->d_assembly_scratch_count,
+                                   sizeof(int),
+                                   cudaMemcpyDeviceToHost,
+                                   cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaEventRecord(s_evt, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaEventSynchronize(s_evt));
+    number = *s_h_cnt;
     return index_output;
 }
 

@@ -6,10 +6,127 @@
 namespace gipc
 {
 
+// [v0.9.3] Fixed-grid warp-contiguous grid-stride symmetric BCOO SpMV reading
+// triplet count from device memory (*d_triplet_count). Keeping gridDim.x constant
+// across Newton steps eliminates CUDA Graph recaptures when contact count varies.
+static __global__ void _spmv_sym_fast_devcount_k(double                         a,
+                                                 const Eigen::Matrix3d* __restrict__ Mats3,
+                                                 const int* __restrict__        rows,
+                                                 const int* __restrict__        cols,
+                                                 const int* __restrict__        d_triplet_count,
+                                                 const double* __restrict__     x,
+                                                 double* __restrict__           y,
+                                                 double* __restrict__           seg_dot,
+                                                 int                            seg_ng)
+{
+    using WarpReduceFloat = cub::WarpReduce<double, 32>;
+    __shared__ typename WarpReduceFloat::TempStorage temp_storage_float[8];
+
+    const int tc      = *d_triplet_count;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int stride  = gridDim.x * 256;
+
+    for(int base = blockIdx.x * 256; base < tc; base += stride)
+    {
+        const int  idx   = base + threadIdx.x;
+        const bool valid = (idx < tc);
+
+        int    i      = -1;
+        int    prev_i = -1;
+        double vx = 0.0, vy = 0.0, vz = 0.0;
+        double dotc = 0.0;
+
+        if(valid)
+        {
+            i = rows[idx];
+            const int j = cols[idx];
+            if(idx > 0)
+                prev_i = rows[idx - 1];
+
+            const Eigen::Matrix3d M = Mats3[idx];
+            const double xj0 = x[j * 3 + 0];
+            const double xj1 = x[j * 3 + 1];
+            const double xj2 = x[j * 3 + 2];
+            vx = M(0, 0) * xj0 + M(0, 1) * xj1 + M(0, 2) * xj2;
+            vy = M(1, 0) * xj0 + M(1, 1) * xj1 + M(1, 2) * xj2;
+            vz = M(2, 0) * xj0 + M(2, 1) * xj1 + M(2, 2) * xj2;
+
+            if(i != j)
+            {
+                const double xi0 = x[i * 3 + 0];
+                const double xi1 = x[i * 3 + 1];
+                const double xi2 = x[i * 3 + 2];
+                const double lx = a * (M(0, 0) * xi0 + M(1, 0) * xi1 + M(2, 0) * xi2);
+                const double ly = a * (M(0, 1) * xi0 + M(1, 1) * xi1 + M(2, 1) * xi2);
+                const double lz = a * (M(0, 2) * xi0 + M(1, 2) * xi1 + M(2, 2) * xi2);
+                atomicAdd(&y[j * 3 + 0], lx);
+                atomicAdd(&y[j * 3 + 1], ly);
+                atomicAdd(&y[j * 3 + 2], lz);
+                if(seg_dot)
+                    dotc = a * (xi0 * vx + xi1 * vy + xi2 * vz)
+                           + (xj0 * lx + xj1 * ly + xj2 * lz);
+            }
+            else if(seg_dot)
+            {
+                dotc = a * (xj0 * vx + xj1 * vy + xj2 * vz);
+            }
+        }
+
+        if(seg_dot && dotc != 0.0 && seg_ng < 0)
+            atomicAdd(&seg_dot[blockIdx.x & 255], dotc);
+
+        const char flags = (!valid || lane_id == 0 || prev_i != i) ? 1 : 0;
+        vx = WarpReduceFloat(temp_storage_float[warp_id])
+                 .HeadSegmentedReduce(vx, flags, [](double u, double v) { return u + v; });
+        vy = WarpReduceFloat(temp_storage_float[warp_id])
+                 .HeadSegmentedReduce(vy, flags, [](double u, double v) { return u + v; });
+        vz = WarpReduceFloat(temp_storage_float[warp_id])
+                 .HeadSegmentedReduce(vz, flags, [](double u, double v) { return u + v; });
+
+        if(valid && flags)
+        {
+            atomicAdd(&y[i * 3 + 0], a * vx);
+            atomicAdd(&y[i * 3 + 1], a * vy);
+            atomicAdd(&y[i * 3 + 2], a * vz);
+        }
+    }
+}
+
 Spmv::~Spmv()
 {
     if(m_ybin)
         cudaFree(m_ybin);
+    if(m_d_triplet_count)
+        cudaFree(m_d_triplet_count);
+    if(m_h_triplet_count)
+        cudaFreeHost(m_h_triplet_count);
+}
+
+void Spmv::set_dev_triplet_count(int n_trip)
+{
+    static int s_max_grid = 0;
+    if(!m_d_triplet_count)
+    {
+        cudaMalloc((void**)&m_d_triplet_count, sizeof(int));
+        cudaHostAlloc((void**)&m_h_triplet_count, sizeof(int), cudaHostAllocDefault);
+        int dev = 0, num_sms = 78;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+        s_max_grid = num_sms * 4;
+        if(s_max_grid < 64) s_max_grid = 64;
+        if(s_max_grid > 512) s_max_grid = 512;
+    }
+    // Monotone coarse bucket {16, 64, 192, max_grid}: avoids launching 312 empty blocks
+    // on tiny rigid scenes while keeping 100% WHILE-graph cache hit across frames.
+    const int need = (n_trip + 255) / 256;
+    int bucket = (need <= 16) ? 16 : (need <= 64 ? 64 : (need <= 192 ? 192 : s_max_grid));
+    if(bucket > s_max_grid) bucket = s_max_grid;
+    if(bucket > m_fixed_grid)
+        m_fixed_grid = bucket;
+    *m_h_triplet_count = n_trip;
+    cudaMemcpyAsync(m_d_triplet_count, m_h_triplet_count, sizeof(int),
+                    cudaMemcpyHostToDevice, cudaStreamPerThread);
 }
 
 void Spmv::warp_reduce_sym_spmv(Float                         a,
@@ -84,6 +201,15 @@ void Spmv::warp_reduce_sym_spmv(Float                         a,
     double* seg_dot = m_seg_dot_partials;
     int     seg_ng  = m_seg_dot_ng;
     m_seg_dot_partials = nullptr;
+
+    // [v0.9.3] Graph-invariant fixed-grid path when single-world fast non-det mode is active
+    if(m_use_dev_count && fast && !det && !s4_active && live_blocks == 0 && m_d_triplet_count)
+    {
+        _spmv_sym_fast_devcount_k<<<m_fixed_grid, 256, 0, cudaStreamPerThread>>>(
+            a, triplet_values, row_ids, col_ids, m_d_triplet_count,
+            x.data(), y.data(), seg_dot, seg_ng);
+        return;
+    }
 
     muda::Launch(block_count, block_dim)
         .kernel_name(__FUNCTION__)

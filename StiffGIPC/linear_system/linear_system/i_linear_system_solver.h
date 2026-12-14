@@ -42,6 +42,7 @@ class IterativeSolver
      */
     virtual SizeT solve(muda::DenseVectorView<Float>  x,
                         muda::CDenseVectorView<Float> b) = 0;
+    virtual SizeT flush_pending_iters() { return 0; }
 
     void spmv(Float a, muda::CDenseVectorView<Float> x, Float b, muda::DenseVectorView<Float> y);
     void spmv(muda::CDenseVectorView<Float> x, muda::DenseVectorView<Float> y)

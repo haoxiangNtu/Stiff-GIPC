@@ -6,6 +6,25 @@
 #include <gipc/utils/parallel_algorithm/fast_segmental_reduce.h>
 #include <linear_system/utils/binned_reduce.cuh>
 
+namespace
+{
+inline int read_dev_int_pinned(const void* d_ptr)
+{
+    static thread_local int*        s_h_val = nullptr;
+    static thread_local cudaEvent_t s_evt   = nullptr;
+    if(!s_h_val)
+    {
+        CUDA_SAFE_CALL(cudaHostAlloc((void**)&s_h_val, sizeof(int), cudaHostAllocDefault));
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&s_evt, cudaEventDisableTiming));
+    }
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        s_h_val, d_ptr, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaEventRecord(s_evt, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaEventSynchronize(s_evt));
+    return *s_h_val;
+}
+}  // namespace
+
 namespace gipc
 {
 
@@ -125,10 +144,7 @@ void Converter::_make_unique_indices(GIPCTripletMatrix& global_triplets,
                                          global_triplets.d_unique_key_number,
                                          length);
 
-    CUDA_SAFE_CALL(cudaMemcpy(&(global_triplets.h_unique_key_number),
-                              global_triplets.d_unique_key_number,
-                              sizeof(int),
-                              cudaMemcpyDeviceToHost));
+    global_triplets.h_unique_key_number = read_dev_int_pinned(global_triplets.d_unique_key_number);
 
     muda::ParallelFor(256)
         .kernel_name(__FUNCTION__)
@@ -202,15 +218,12 @@ void Converter::_make_unique_block_warp_reduction(GIPCTripletMatrix& global_trip
                });
 
 
-    CUDA_SAFE_CALL(cudaMemcpy(&(global_triplets.h_unique_key_number),
-                              sorted_partition_output + length - 1,
-                              sizeof(int),
-                              cudaMemcpyDeviceToHost));
-    global_triplets.h_unique_key_number += 1;
+    global_triplets.h_unique_key_number = read_dev_int_pinned(sorted_partition_output + length - 1) + 1;
 
-    CUDA_SAFE_CALL(cudaMemset(global_triplets.block_values(start),
-                              0,
-                              global_triplets.h_unique_key_number * sizeof(Eigen::Matrix3d)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(global_triplets.block_values(start),
+                                   0,
+                                   global_triplets.h_unique_key_number * sizeof(Eigen::Matrix3d),
+                                   cudaStreamPerThread));
 
     // [multi-env determinism 4.3 #4] DETERMINISTIC merge of duplicate (i,j) blocks. The old
     // FastSegmentalReduce summed each segment in sorted-array (= stable-sort = emission) order,
@@ -368,11 +381,7 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                        }
                    });
     }
-    CUDA_SAFE_CALL(cudaMemcpy(&(global_triplets.h_unique_key_number),
-                              uid + length - 1,
-                              sizeof(int),
-                              cudaMemcpyDeviceToHost));
-    global_triplets.h_unique_key_number += 1;
+    global_triplets.h_unique_key_number = read_dev_int_pinned(uid + length - 1) + 1;
     const int nuniq = global_triplets.h_unique_key_number;
 
     // 4. sum each segment in sorted (stable = emission) order, reading through the permutation
@@ -393,7 +402,7 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                                    scratch,
                                    (size_t)nuniq * sizeof(Eigen::Matrix3d),
                                    cudaMemcpyDeviceToDevice,
-                                   0));
+                                   cudaStreamPerThread));
 }
 
 Converter::~Converter()
@@ -462,10 +471,7 @@ void Converter::ge2sym(GIPCTripletMatrix& global_triplets)
                });
 
 
-    CUDA_SAFE_CALL(cudaMemcpy(&(global_triplets.h_unique_key_number),
-                              global_triplets.d_unique_key_number,
-                              sizeof(int),
-                              cudaMemcpyDeviceToHost));
+    global_triplets.h_unique_key_number = read_dev_int_pinned(global_triplets.d_unique_key_number);
 }
 
 }  // namespace gipc

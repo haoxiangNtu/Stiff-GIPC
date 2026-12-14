@@ -28,6 +28,7 @@ class ABDPreconditioner : public LocalPreconditioner
     void arm_scalar_dot(double* partials, bool subtract_old) override
     { m_sd_partials = partials; m_sd_d2g = nullptr; m_sd_ng = -1; m_sd_subtract_old = subtract_old; }
     uint64_t graph_hash() const override;
+    bool     get_small_abd_ptrs(int& n_bodies, const Matrix12x12*& inv_diag, const double*& coupled_inv) const override;
 
   private:
     double*    m_sd_partials     = nullptr;   // one-shot

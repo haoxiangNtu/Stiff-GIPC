@@ -1,3 +1,4 @@
+#include <gipc/utils/symbol_cache.h>
 //
 // femEnergy.cu
 // GIPC
@@ -2573,7 +2574,7 @@ __device__ double g_bend_phys = 0.0;
 
 void set_bend_phys_scale(double s)
 {
-    cudaError_t err = cudaMemcpyToSymbol(g_bend_phys, &s, sizeof(double));
+    cudaError_t err = gipc_to_symbol_cached(g_bend_phys, &s, sizeof(double));
     if(err != cudaSuccess) printf("[bending] set_bend_phys_scale failed: %s\n", cudaGetErrorString(err));
 }
 

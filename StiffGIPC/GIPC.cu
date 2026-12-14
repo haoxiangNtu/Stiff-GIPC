@@ -7211,6 +7211,23 @@ __global__ void _calFrictionLastH_DistAndTan(const double3*    _vertexes,
 /// <summary>
 ///  host code
 /// </summary>
+void GIPC::ensureHostMailbox()
+{
+    if(!m_h_mailbox)
+    {
+        CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_mailbox, sizeof(HostScalarMailbox), cudaHostAllocDefault));
+        std::memset(m_h_mailbox, 0, sizeof(HostScalarMailbox));
+    }
+    if(!m_mailbox_evt)
+        CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_mailbox_evt, cudaEventDisableTiming));
+}
+
+void GIPC::syncHostMailbox()
+{
+    CUDA_SAFE_CALL(cudaEventRecord(m_mailbox_evt, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaEventSynchronize(m_mailbox_evt));
+}
+
 void GIPC::FREE_DEVICE_MEM()
 {
     CUDA_SAFE_CALL(cudaFree(_MatIndex));
@@ -7337,6 +7354,8 @@ void GIPC::FREE_DEVICE_MEM()
         m_env_ground_trial_invalid = nullptr;
     }
 
+    if(m_mailbox_evt) { CUDA_SAFE_CALL(cudaEventDestroy(m_mailbox_evt)); m_mailbox_evt = nullptr; }
+    if(m_h_mailbox)   { CUDA_SAFE_CALL(cudaFreeHost(m_h_mailbox));       m_h_mailbox   = nullptr; }
     pcg_data.FREE_DEVICE_MEM();
 
     bvh_e.FREE_DEVICE_MEM();
@@ -7430,6 +7449,7 @@ void GIPC::MALLOC_DEVICE_MEM()
     CUDA_SAFE_CALL(cudaMalloc((void**)&m_energy_slots, kEnergySlotCount * sizeof(double)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&m_line_search_energy, 2 * sizeof(double)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&m_compatibility_energy, sizeof(double)));
+    ensureHostMailbox();
     CUDA_SAFE_CALL(cudaMalloc((void**)&m_line_search_decision, sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&m_newton_convergence_decision, sizeof(int)));
     // Device-resident CCD alpha/control chain (see slot layout in GIPC.cuh).
@@ -8021,7 +8041,10 @@ void GIPC::buildFrictionSets()
                                                               m_pergroup_kappa ? m_kappa_group : nullptr,
                                                               m_pergroup_kappa ? m_d_p2g : nullptr);
     }
-    CUDA_SAFE_CALL(cudaMemcpy(h_cpNum_last, _cpNum, 5 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 5 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    std::memcpy(h_cpNum_last, m_h_mailbox->cp_gp_buf, 5 * sizeof(uint32_t));
     if(getenv("STIFF_FRICTION_DBG"))
         printf("[fric-dbg] buildFrictionSets: h_cpNum[0]=%u -> h_cpNum_last[0]=%u (gp: %u -> later)\n",
                (unsigned)h_cpNum[0], (unsigned)h_cpNum_last[0], (unsigned)h_gpNum);
@@ -8169,9 +8192,10 @@ bool GIPC::checkCloseGroundVal()
     _checkGroundCloseVal<<<blockNum, threadNum>>>(
         _vertexes, _groundOffset, _groundNormal, m_close_change_flag, _closeConstraintID, _closeConstraintVal, numbers,
         m_pergroup_kappa ? m_d_close_grp : nullptr, m_pergroup_kappa ? m_d_p2g : nullptr);
-    int isChange = 0;
-    CUDA_SAFE_CALL(cudaMemcpy(&isChange, m_close_change_flag, sizeof(int), cudaMemcpyDeviceToHost));
-    return (isChange == 1);
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], m_close_change_flag, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    return (m_h_mailbox->scalars_i[0] == 1);
 }
 
 double2 GIPC::minMaxGroundDist()
@@ -8186,8 +8210,7 @@ double2 GIPC::minMaxGroundDist()
 
     unsigned int sharedMsize = sizeof(double2) * (threadNum >> 5);
 
-    double2* _queue;
-    CUDA_SAFE_CALL(cudaMalloc((void**)&_queue, numbers * sizeof(double2)));
+    double2* _queue = reinterpret_cast<double2*>(ensure_reduce_scratch(numbers * 2));
     //CUDA_SAFE_CALL(cudaMemcpy(_tempMinMovement, _moveDir, number * sizeof(AABB), cudaMemcpyDeviceToDevice));
     _reduct_MGroundDist<<<blockNum, threadNum, sharedMsize>>>(
         _vertexes, _groundOffset, _groundNormal, _environment_collisionPair, _queue, numbers);
@@ -8204,9 +8227,10 @@ double2 GIPC::minMaxGroundDist()
         blockNum = (numbers + threadNum - 1) / threadNum;
     }
     //cudaMemcpy(_leafBoxes, _tempLeafBox, sizeof(AABB), cudaMemcpyDeviceToDevice);
-    double2 minMaxValue;
-    cudaMemcpy(&minMaxValue, _queue, sizeof(double2), cudaMemcpyDeviceToHost);
-    CUDA_SAFE_CALL(cudaFree(_queue));
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->scalars_d, _queue, sizeof(double2), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    double2 minMaxValue = make_double2(m_h_mailbox->scalars_d[0], m_h_mailbox->scalars_d[1]);
     minMaxValue.x = 1.0 / minMaxValue.x;
     return minMaxValue;
 }
@@ -8267,6 +8291,8 @@ double* GIPC::ensure_reduce_scratch(int count)
     return m_reduce_scratch;
 }
 
+static void throwForInvalidCcdMask(int invalid, const char* context);
+
 double GIPC::self_largestFeasibleStepSize(double slackness, double* mqueue, int numbers)
 {
     if(m_skip_all_collision)
@@ -8299,9 +8325,12 @@ double GIPC::self_largestFeasibleStepSize(double slackness, double* mqueue, int 
         blockNum = (numbers + threadNum - 1) / threadNum;
     }
     //cudaMemcpy(_leafBoxes, _tempLeafBox, sizeof(AABB), cudaMemcpyDeviceToDevice);
-    double minValue;
-    cudaMemcpy(&minValue, mqueue, sizeof(double), cudaMemcpyDeviceToHost);
-    throwIfInvalidCcdAlpha("self CCD reduction");
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_d[0], mqueue, sizeof(double), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], m_ccd_alpha_invalid, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    double minValue = m_h_mailbox->scalars_d[0];
+    throwForInvalidCcdMask(m_h_mailbox->scalars_i[0], "self CCD reduction");
     if(!std::isfinite(minValue) || minValue <= 0.0 || minValue > 1.0)
         throw std::runtime_error("[StiffGIPC] invalid direct self-CCD alpha");
     return minValue;
@@ -8333,8 +8362,10 @@ double GIPC::cfl_largestSpeed(double* mqueue)
         blockNum = (numbers + threadNum - 1) / threadNum;
     }
     //cudaMemcpy(_leafBoxes, _tempLeafBox, sizeof(AABB), cudaMemcpyDeviceToDevice);
-    double minValue;
-    cudaMemcpy(&minValue, mqueue, sizeof(double), cudaMemcpyDeviceToHost);
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_d[0], mqueue, sizeof(double), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    double minValue = m_h_mailbox->scalars_d[0];
     //CUDA_SAFE_CALL(cudaFree(_maxV));
     return minValue;
 }
@@ -8418,9 +8449,12 @@ double GIPC::ground_largestFeasibleStepSize(double slackness, double* mqueue)
         blockNum = (numbers + threadNum - 1) / threadNum;
     }
     //cudaMemcpy(_leafBoxes, _tempLeafBox, sizeof(AABB), cudaMemcpyDeviceToDevice);
-    double minValue;
-    cudaMemcpy(&minValue, mqueue, sizeof(double), cudaMemcpyDeviceToHost);
-    throwIfInvalidCcdAlpha("ground CCD reduction");
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_d[0], mqueue, sizeof(double), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], m_ccd_alpha_invalid, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    double minValue = m_h_mailbox->scalars_d[0];
+    throwForInvalidCcdMask(m_h_mailbox->scalars_i[0], "ground CCD reduction");
     if(!std::isfinite(minValue) || minValue <= 0.0 || minValue > 1.0)
         throw std::runtime_error("[StiffGIPC] invalid direct ground-CCD alpha");
     return minValue;
@@ -8604,8 +8638,10 @@ double GIPC::InjectiveStepSize(double slackness, double errorRate, double* mqueu
         blockNum = (numbers + threadNum - 1) / threadNum;
     }
     //cudaMemcpy(_leafBoxes, _tempLeafBox, sizeof(AABB), cudaMemcpyDeviceToDevice);
-    double minValue;
-    cudaMemcpy(&minValue, mqueue, sizeof(double), cudaMemcpyDeviceToHost);
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_d[0], mqueue, sizeof(double), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    double minValue = m_h_mailbox->scalars_d[0];
     //printf("Injective Time step:   %f\n", 1.0 / minValue);
     //if (1.0 / minValue < 1) {
     //    system("pause");
@@ -8729,7 +8765,7 @@ void GIPC::buildCP()
 
     {   // [9d28824-port] contiguous _cpNum[0:5]+_gpNum[5]: one 6-int D2H.
         uint32_t cp_gp_buf[6];
-        CUDA_SAFE_CALL(cudaMemcpy(cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
         memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
         h_gpNum = cp_gp_buf[5];
     }
@@ -8781,7 +8817,7 @@ void GIPC::buildCP()
             cudaStreamPerThread, m_aux_done_event, 0));
         {   // [9d28824-port] one 6-int D2H
             uint32_t cp_gp_buf[6];
-            CUDA_SAFE_CALL(cudaMemcpy(cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
             memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
             h_gpNum = cp_gp_buf[5];
         }
@@ -8892,7 +8928,7 @@ void GIPC::filterCPFromSuperset()
 
     {
         uint32_t cp_gp_buf[6];
-        CUDA_SAFE_CALL(cudaMemcpy(cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
         memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
         h_gpNum = cp_gp_buf[5];
     }
@@ -8941,7 +8977,7 @@ void GIPC::filterCPFromSuperset()
         }
         GroundCollisionDetect();
         uint32_t cp_gp_buf[6];
-        CUDA_SAFE_CALL(cudaMemcpy(cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
         memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
         h_gpNum = cp_gp_buf[5];
     }
@@ -9067,7 +9103,7 @@ void GIPC::quarantineGroundInfeasibleAtFrameStart()
                                              _ground_skip_body, _ground_body_count,
                                              _gdCollapse);
         int collapsed = 0;
-        CUDA_SAFE_CALL(cudaMemcpy(&collapsed, _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost));
+        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); collapsed = m_h_mailbox->scalars_i[0]; }
         if(collapsed >= 0)
             break;
         const int vertex = -collapsed - 1;
@@ -9091,7 +9127,7 @@ void GIPC::throwIfGroundDistanceInvalid()
         return;
     int collapsed = 0;
     if(h_gpNum > 0)
-        CUDA_SAFE_CALL(cudaMemcpy(&collapsed, _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost));
+        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); collapsed = m_h_mailbox->scalars_i[0]; }
     if(collapsed < 0)
     {
         const int vertex = -collapsed - 1;
@@ -9209,8 +9245,11 @@ void GIPC::throwIfInvalidCcdAlpha(const char* context)
     if(!m_ccd_alpha_invalid)
         return;
     int invalid = 0;
-    CUDA_SAFE_CALL(cudaMemcpy(
-        &invalid, m_ccd_alpha_invalid, sizeof(int), cudaMemcpyDeviceToHost));
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        &m_h_mailbox->scalars_i[0], m_ccd_alpha_invalid, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    invalid = m_h_mailbox->scalars_i[0];
     throwForInvalidCcdMask(invalid, context);
 }
 
@@ -9868,7 +9907,7 @@ void GIPC::buildBVH_and_CP_perenv_CCD(double alpha, const double* alpha_dev)
     }
     if(ccd_par) { for(int k2 = 0; k2 < ccd_K; ++k2) CUDA_SAFE_CALL(cudaStreamSynchronize(m_pool_streams[k2]));
                   cswapIn(bvh_f, cof); cswapIn(bvh_e, coe); }  // restore original scratch
-    CUDA_SAFE_CALL(cudaMemcpy(&h_ccd_cpNum, _cpNum, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); h_ccd_cpNum = m_h_mailbox->cp_gp_buf[0]; }
     // [perenv-parallel #1 FIX] the per-env CCD path (like the merged buildFullCP) MUST grow + redo on
     // overflow — else at the grasp h_ccd_cpNum exceeds the cap and the line-search per-env alpha reads
     // _ccd_collisonPairs OOB → illegal access (the N>4 crash). Emits past cap went to the trash slot.
@@ -9929,7 +9968,7 @@ void GIPC::buildFullCP(const double& alpha, const double* alpha_dev, double gapl
     CUDA_SAFE_CALL(cudaStreamWaitEvent(
         cudaStreamPerThread, m_aux_done_event, 0));
 
-    CUDA_SAFE_CALL(cudaMemcpy(&h_ccd_cpNum, _cpNum, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); h_ccd_cpNum = m_h_mailbox->cp_gp_buf[0]; }
 
     // Overflow → grow CCD pair buffer + redo detection. The swept BVH
     // (ConstructFullCCD) is unchanged, so we only re-run the query into the
@@ -9961,7 +10000,7 @@ void GIPC::buildFullCP(const double& alpha, const double* alpha_dev, double gapl
         CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
         CUDA_SAFE_CALL(cudaStreamWaitEvent(
             cudaStreamPerThread, m_aux_done_event, 0));
-        CUDA_SAFE_CALL(cudaMemcpy(&h_ccd_cpNum, _cpNum, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); h_ccd_cpNum = m_h_mailbox->cp_gp_buf[0]; }
     }
 }
 
@@ -10366,7 +10405,10 @@ void GIPC::buildBVH_and_CP_perenv(double dHat)
     }
     if(par) { for(int k = 0; k < K; ++k) CUDA_SAFE_CALL(cudaStreamSynchronize(m_pool_streams[k]));
               swapIn(bvh_f, of); swapIn(bvh_e, oe); }  // restore original scratch
-    CUDA_SAFE_CALL(cudaMemcpy(&h_cpNum, _cpNum, 5 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 5 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    std::memcpy(h_cpNum, m_h_mailbox->cp_gp_buf, 5 * sizeof(uint32_t));
     // [perenv-parallel #1 FIX] the per-env path (like the merged path) MUST grow the pair buffers on
     // overflow + redo — else at large N the pair count exceeds the cap and consumers (line-search,
     // gradient) read OOB → illegal access. Per-env DCD fills BOTH _collisonPairs and _ccd_collisonPairs
@@ -10401,7 +10443,7 @@ void GIPC::buildBVH_and_CP_perenv(double dHat)
     if(!getenv("STIFF_SKIP_GRND")) GroundCollisionDetect();
     {   // [9d28824-port] one 6-int D2H
         uint32_t cp_gp_buf[6];
-        CUDA_SAFE_CALL(cudaMemcpy(cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
         memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
         h_gpNum = cp_gp_buf[5];
     }
@@ -10568,7 +10610,9 @@ void GIPC::calFrictionHessian(device_TetraData& TetMesh)
     }
 
     numbers = h_gpNum_last;
-    CUDA_SAFE_CALL(cudaMemcpy(_gpNum, &h_gpNum_last, sizeof(uint32_t), cudaMemcpyHostToDevice));
+    ensureHostMailbox();
+    m_h_mailbox->cp_gp_buf[6] = h_gpNum_last;
+    CUDA_SAFE_CALL(cudaMemcpyAsync(_gpNum, &m_h_mailbox->cp_gp_buf[6], sizeof(uint32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
     if(numbers < 1)
         return;
 
@@ -10617,9 +10661,10 @@ bool GIPC::checkSelfCloseVal()
     _checkSelfCloseVal<<<blockNum, threadNum>>>(
         _vertexes, m_close_change_flag, _closeMConstraintID, _closeMConstraintVal, numbers,
         m_pergroup_kappa ? m_d_close_grp : nullptr, m_pergroup_kappa ? m_d_p2g : nullptr);
-    int isChange = 0;
-    CUDA_SAFE_CALL(cudaMemcpy(&isChange, m_close_change_flag, sizeof(int), cudaMemcpyDeviceToHost));
-    return (isChange == 1);
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], m_close_change_flag, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    return (m_h_mailbox->scalars_i[0] == 1);
 }
 
 __global__ void _abd_init_kappa_reduce_k(const double* total_g,
@@ -10673,8 +10718,7 @@ double2 GIPC::minMaxSelfDist()
 
     unsigned int sharedMsize = sizeof(double2) * (threadNum >> 5);
 
-    double2* _queue;
-    CUDA_SAFE_CALL(cudaMalloc((void**)&_queue, numbers * sizeof(double2)));
+    double2* _queue = reinterpret_cast<double2*>(ensure_reduce_scratch(numbers * 2));
     //CUDA_SAFE_CALL(cudaMemcpy(_tempMinMovement, _moveDir, number * sizeof(AABB), cudaMemcpyDeviceToDevice));
     _reduct_MSelfDist<<<blockNum, threadNum, sharedMsize>>>(
         _vertexes, _collisonPairs, _queue, numbers);
@@ -10691,9 +10735,10 @@ double2 GIPC::minMaxSelfDist()
         blockNum = (numbers + threadNum - 1) / threadNum;
     }
     //cudaMemcpy(_leafBoxes, _tempLeafBox, sizeof(AABB), cudaMemcpyDeviceToDevice);
-    double2 minValue;
-    cudaMemcpy(&minValue, _queue, sizeof(double2), cudaMemcpyDeviceToHost);
-    CUDA_SAFE_CALL(cudaFree(_queue));
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->scalars_d, _queue, sizeof(double2), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    double2 minValue = make_double2(m_h_mailbox->scalars_d[0], m_h_mailbox->scalars_d[1]);
     minValue.x = 1.0 / minValue.x;
     return minValue;
 }
@@ -13893,6 +13938,7 @@ int GIPC::calculateMovingDirection(device_TetraData& TetMesh, int cpNum, int pre
 
     if(gipc_write_stats_enabled())
     {
+        iter += (int)m_global_linear_system->flush_pending_iters();
         auto& json = gipc::Statistics::instance().at_current_frame();
         json["newton"].back()["pcg"]["iterations"] = iter;
     }
@@ -14000,8 +14046,11 @@ int GIPC::groundTrialStatus(const int* point_to_group, int group_count)
         group_count,
         surf_vertexNum);
     int status = 0;
-    CUDA_SAFE_CALL(cudaMemcpy(
-        &status, m_ground_trial_invalid, sizeof(int), cudaMemcpyDeviceToHost));
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        &m_h_mailbox->scalars_i[0], m_ground_trial_invalid, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    syncHostMailbox();
+    status = m_h_mailbox->scalars_i[0];
     return status;
 }
 
@@ -14367,10 +14416,11 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         // reference lastEnergyVal is the eager entry computeEnergy (bit-exact original semantics).
     }
 
-    const bool use_ls_superset = !s_no_ls_superset && !s_force_ccd_sanity
-                              && m_ls_superset_valid && !m_perenv_bvh
-                              && TetMesh.n_fem_pins == 0 && !m_liquid
-                              && !(alpha > m_ls_superset_max_alpha);
+    bool use_ls_superset = !s_no_ls_superset && !s_force_ccd_sanity
+                        && m_ls_superset_valid && !m_perenv_bvh
+                        && TetMesh.n_fem_pins == 0 && !m_liquid
+                        && !(alpha > m_ls_superset_max_alpha)
+                        && (m_ls_superset_count <= 250000);
 
     auto run_ls_cp = [&]() {
         if(!use_ls_superset)
@@ -14498,11 +14548,14 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
                                         energy_abs_tol,
                                         energy_rel_tol,
                                         m_line_search_decision);
-            int decision = 0;
-            CUDA_SAFE_CALL(cudaMemcpy(&decision,
-                                      m_line_search_decision,
-                                      sizeof(int),
-                                      cudaMemcpyDeviceToHost));
+            ensureHostMailbox();
+            CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0],
+                                           m_line_search_decision,
+                                           sizeof(int),
+                                           cudaMemcpyDeviceToHost,
+                                           cudaStreamPerThread));
+            syncHostMailbox();
+            int decision = m_h_mailbox->scalars_i[0];
             if(getenv("STIFF_DEVICE_LINESEARCH_VALIDATE"))
             {
                 double h_energy[2] = {0.0, 0.0};
@@ -14578,6 +14631,22 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
     // limit from silently accepting a non-descent step in difficult contact.
     // Exhaustion remains loud because the current engine policy accepts the
     // final candidate so callers can decide whether to abort the simulation.
+    // [v0.9.3] Lazy superset-on-first-backtrack: when CFL/deadband skipped CCD
+    // (m_ls_superset_valid == false) and trial 0 fails energy descent, build the
+    // swept superset ONCE over [start, start + alpha*dir] so subsequent halvings
+    // filter in ~5 us instead of rebuilding the full BVH 20-64 times (E09: 478 BVHs -> ~20!).
+    if(energy_decision == 1 && !use_ls_superset && !s_no_ls_superset && !s_force_ccd_sanity
+       && !m_perenv_bvh && TetMesh.n_fem_pins == 0 && !m_liquid && !m_skip_all_collision
+       && !m_ls_superset_valid && alpha > 0.0)
+    {
+        const double superset_gapl = sqrt(dHat) * (1.0 + 1e-7) + 1e-12;
+        step_forward(TetMesh, 0.0, false);
+        buildBVH_FULLCCD(alpha, nullptr);
+        buildFullCP(alpha, nullptr, superset_gapl);
+        snapshotCcdSuperset(alpha);
+        if(m_ls_superset_count <= 250000)
+            use_ls_superset = true;
+    }
     while(energy_decision == 1 && numOfLineSearch < energy_search_budget)
     {
         //std::cout << "[" << numOfLineSearch << "]   testE:    " << testingE
@@ -15141,10 +15210,14 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                                                  _newton_thr,
                                                  m_newton_convergence_decision);
             int converged = 0;
-            CUDA_SAFE_CALL(cudaMemcpy(&converged,
-                                      m_newton_convergence_decision,
-                                      sizeof(int),
-                                      cudaMemcpyDeviceToHost));
+            ensureHostMailbox();
+            CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0],
+                                           m_newton_convergence_decision,
+                                           sizeof(int),
+                                           cudaMemcpyDeviceToHost,
+                                           cudaStreamPerThread));
+            syncHostMailbox();
+            converged = m_h_mailbox->scalars_i[0];
             if(retain_movement)
                 CUDA_SAFE_CALL(cudaMemcpy(&distToOpt_PN,
                                           pcg_data.squeue,
@@ -15661,8 +15734,10 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         {
             cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
             cfl_computed = true;
-            double tm[2] = {0.0, 0.0};   // slots 2 (temp_alpha) and 3 (max surface |d|)
-            CUDA_SAFE_CALL(cudaMemcpy(tm, m_ccd_alpha_slots + 2, 2 * sizeof(double), cudaMemcpyDeviceToHost));
+            ensureHostMailbox();
+            CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->scalars_d, m_ccd_alpha_slots + 2, 2 * sizeof(double), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            syncHostMailbox();
+            double tm[2] = {m_h_mailbox->scalars_d[0], m_h_mailbox->scalars_d[1]};
             if(tm[1] > 0.0 && (sqrt(dHat) / tm[1]) * 0.5 >= tm[0])
                 ccd_skipped = true;
             else if(tm[1] == 0.0)
@@ -15726,10 +15801,14 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             m_liquid->feasible_alpha_device(TetMesh.vertexes, _moveDir, m_ccd_alpha_slots + 8);
         // One scalar-chain D2H after every global decision and validation bit.
         double h_ccd_state[9] = {1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0};
-        CUDA_SAFE_CALL(cudaMemcpy(h_ccd_state,
-                                  m_ccd_alpha_slots,
-                                  sizeof(h_ccd_state),
-                                  cudaMemcpyDeviceToHost));
+        ensureHostMailbox();
+        CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->ccd_state,
+                                       m_ccd_alpha_slots,
+                                       sizeof(h_ccd_state),
+                                       cudaMemcpyDeviceToHost,
+                                       cudaStreamPerThread));
+        syncHostMailbox();
+        std::memcpy(h_ccd_state, m_h_mailbox->ccd_state, sizeof(h_ccd_state));
         validateFinalCcdStateOrThrow(h_ccd_state, "device CCD chain");
         if(!ccd_skipped && build_ls_superset && std::isfinite(h_ccd_state[2]) && h_ccd_state[2] > 0.0)
         {
@@ -16487,6 +16566,8 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         printf("[phase-time cum-ms] Hess=%.0f PCG=%.0f ccdBVH=%.0f lineSearch=%.0f kappaUpd=%.0f | ls-split[s1=%.0f ls=%.0f] ls-inner[e=%.0f bvh=%.0f cp=%.0f step=%.0f] | this-frame-newton-iters=%d cum-pcg-iters=%lld\n",
                time0, time1, time2, time3, time4, g_t3_s1_ms, g_t3_ls_ms,
                g_ls_e_ms, g_ls_bvh_ms, g_ls_cp_ms, g_ls_step_ms, k, (long long)total_Cg_count);
+    if(m_global_linear_system)
+        total_Cg_count += m_global_linear_system->flush_pending_iters();
     return k;
 }
 

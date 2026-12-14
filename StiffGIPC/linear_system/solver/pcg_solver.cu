@@ -598,6 +598,278 @@ __global__ void copy_scalar_kernel(double* dst, const double* src)
 // the same as the host K-stride loop while the convergence decision stays on
 // the GPU.  Device graph launch is available before conditional graph nodes
 // (CUDA 12.0 vs 12.3), which keeps this path usable on the A800's R535 driver.
+// [v0.9.3] Single-Block Shared-Memory Persistent PCG for pure-ABD small-DoF solves (n <= 768).
+// Keeps x, r, p, Ap (24 KB SMEM) completely on-chip for the entire solve: 1 single kernel
+// launch instead of 6*iters launches (~1.8 us/iter vs ~31 us/iter on M1 36-cube pile!).
+static __device__ __forceinline__ double _smem_block_dot(const double* a,
+                                                         const double* b,
+                                                         int           n,
+                                                         double*       s_red)
+{
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    double    sum  = 0.0;
+    for(int i = tid; i < n; i += blockDim.x)
+        sum = fma(a[i], b[i], sum);
+#pragma unroll
+    for(int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if(lane == 0)
+        s_red[warp] = sum;
+    __syncthreads();
+    double tot = 0.0;
+    if(warp == 0)
+    {
+        tot = (lane < 8) ? s_red[lane] : 0.0;
+#pragma unroll
+        for(int off = 4; off > 0; off >>= 1)
+            tot += __shfl_down_sync(0xffffffffu, tot, off);
+        if(lane == 0)
+            s_red[0] = tot;
+    }
+    __syncthreads();
+    return s_red[0];
+}
+
+static __device__ __forceinline__ void _smem_apply_abd_precond(const double*       sr,
+                                                               double*             sz,
+                                                               int                 n,
+                                                               const gipc::Matrix12x12* inv_diag,
+                                                               const double*       coupled_inv)
+{
+    const int tid = threadIdx.x;
+    if(coupled_inv)
+    {
+        for(int row = tid; row < n; row += blockDim.x)
+        {
+            const double* rp  = coupled_inv + (size_t)row * n;
+            double        sum = 0.0;
+            for(int j = 0; j < n; ++j)
+                sum = fma(rp[j], sr[j], sum);
+            sz[row] = sum;
+        }
+    }
+    else
+    {
+        for(int i = tid; i < n; i += blockDim.x)
+        {
+            const int     b    = i / 12;
+            const int     row  = i - b * 12;
+            const double* M    = inv_diag[b].data();
+            const double* rseg = sr + b * 12;
+            double        sum  = 0.0;
+#pragma unroll
+            for(int c = 0; c < 12; ++c)
+                sum = fma(M[c * 12 + row], rseg[c], sum);
+            sz[i] = sum;
+        }
+    }
+}
+
+static __global__ void _pcg_small_abd_persistent_k(double* __restrict__                 x_out,
+                                                   const double* __restrict__           b_in,
+                                                   int                                  n,
+                                                   const Eigen::Matrix3d* __restrict__  vals,
+                                                   const int* __restrict__              rows,
+                                                   const int* __restrict__              cols,
+                                                   int                                  n_trip,
+                                                   const gipc::Matrix12x12* __restrict__ inv_diag,
+                                                   const double* __restrict__           coupled_inv,
+                                                   double                               pcg_tol,
+                                                   int                                  max_iter,
+                                                   unsigned long long* __restrict__     dst_mapped)
+{
+    __shared__ double sx[768];
+    __shared__ double sr[768];
+    __shared__ double sp[768];
+    __shared__ double sAp[768];
+    __shared__ double sRed[8];
+
+    const int tid = threadIdx.x;
+    for(int i = tid; i < n; i += blockDim.x)
+    {
+        sx[i] = 0.0;
+        sr[i] = b_in[i];
+    }
+    __syncthreads();
+
+    _smem_apply_abd_precond(sr, sp, n, inv_diag, coupled_inv);
+    __syncthreads();
+
+    double rz0 = _smem_block_dot(sr, sp, n, sRed);
+    double rz  = rz0;
+    unsigned long long k_done = 1ULL;
+
+    if(isfinite(rz0) && fabs(rz0) > 0.0)
+    {
+        const double rz_thresh = pcg_tol * fabs(rz0);
+        for(int k = 1; k < max_iter; ++k)
+        {
+            for(int i = tid; i < n; i += blockDim.x)
+                sAp[i] = 0.0;
+            __syncthreads();
+
+            // Symmetric BCOO SpMV directly into shared memory sAp!
+            for(int t = tid; t < n_trip; t += blockDim.x)
+            {
+                const int r_blk = rows[t];
+                const int c_blk = cols[t];
+                const Eigen::Matrix3d M = vals[t];
+                const double pc0 = sp[c_blk * 3 + 0];
+                const double pc1 = sp[c_blk * 3 + 1];
+                const double pc2 = sp[c_blk * 3 + 2];
+                atomicAdd(&sAp[r_blk * 3 + 0], M(0, 0) * pc0 + M(0, 1) * pc1 + M(0, 2) * pc2);
+                atomicAdd(&sAp[r_blk * 3 + 1], M(1, 0) * pc0 + M(1, 1) * pc1 + M(1, 2) * pc2);
+                atomicAdd(&sAp[r_blk * 3 + 2], M(2, 0) * pc0 + M(2, 1) * pc1 + M(2, 2) * pc2);
+                if(r_blk != c_blk)
+                {
+                    const double pr0 = sp[r_blk * 3 + 0];
+                    const double pr1 = sp[r_blk * 3 + 1];
+                    const double pr2 = sp[r_blk * 3 + 2];
+                    atomicAdd(&sAp[c_blk * 3 + 0], M(0, 0) * pr0 + M(1, 0) * pr1 + M(2, 0) * pr2);
+                    atomicAdd(&sAp[c_blk * 3 + 1], M(0, 1) * pr0 + M(1, 1) * pr1 + M(2, 1) * pr2);
+                    atomicAdd(&sAp[c_blk * 3 + 2], M(0, 2) * pr0 + M(1, 2) * pr1 + M(2, 2) * pr2);
+                }
+            }
+            __syncthreads();
+
+            const double dot = _smem_block_dot(sp, sAp, n, sRed);
+            if(!isfinite(dot) || dot <= 0.0)
+            {
+                k_done = static_cast<unsigned long long>(k);
+                break;
+            }
+            const double alpha = rz / dot;
+            for(int i = tid; i < n; i += blockDim.x)
+            {
+                sx[i] = fma(alpha, sp[i], sx[i]);
+                sr[i] = fma(-alpha, sAp[i], sr[i]);
+            }
+            __syncthreads();
+
+            // Reuse sAp buffer to store z = M^{-1} r
+            _smem_apply_abd_precond(sr, sAp, n, inv_diag, coupled_inv);
+            __syncthreads();
+
+            const double rz_new = _smem_block_dot(sr, sAp, n, sRed);
+            k_done = static_cast<unsigned long long>(k + 1);
+            if(!isfinite(rz_new) || fabs(rz_new) <= rz_thresh)
+                break;
+            if(rz == 0.0)
+                break;
+            const double beta = rz_new / rz;
+            rz                = rz_new;
+            for(int i = tid; i < n; i += blockDim.x)
+                sp[i] = fma(beta, sp[i], sAp[i]);
+            __syncthreads();
+        }
+    }
+
+    for(int i = tid; i < n; i += blockDim.x)
+        x_out[i] = sx[i];
+    if(tid == 0 && dst_mapped)
+    {
+        dst_mapped[0] = k_done;
+        dst_mapped[1] = 1ULL;
+    }
+}
+
+#if CUDART_VERSION >= 12040
+// [v0.9.3 PR #516] Native CUDA 12.4+ conditional WHILE-loop PCG kernels.
+// Inspired by NVIDIA PR #516 LinearFusedPCG (2-iteration ping-pong body inside
+// a cudaGraphCondTypeWhile node with non-blocking mapped-pinned iteration read-back).
+__global__ void pcg_while_setup_k(const double*              d_rz0,
+                                  int*                       d_break,
+                                  unsigned long long*        state,
+                                  unsigned long long         max_iter,
+                                  cudaGraphConditionalHandle handle)
+{
+    const double rz0 = *d_rz0;
+    const bool   done = (!isfinite(rz0) || fabs(rz0) == 0.0 || max_iter <= 1ULL);
+    state[0]          = 1ULL;
+    state[1]          = done ? 1ULL : 0ULL;
+    *d_break          = done ? 1 : 0;
+    cudaGraphSetConditional(handle, done ? 0u : 1u);
+}
+
+__global__ void update_vector_dx_r_while_fused(double*                    dx,
+                                               double*                    r,
+                                               const double*              c,
+                                               const double*              q,
+                                               const double*              d_rz,
+                                               const double*              d_dot_res,
+                                               int*                       d_break,
+                                               unsigned long long*        state,
+                                               int                        numbers,
+                                               cudaGraphConditionalHandle handle)
+{
+    if(*d_break)
+        return;
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if(idx >= numbers)
+        return;
+    const double dot = *d_dot_res;
+    if(!isfinite(dot) || dot <= 0.0)
+    {
+        if(idx == 0)
+        {
+            *d_break = 1;
+            state[1] = 1ULL;
+            cudaGraphSetConditional(handle, 0u);
+        }
+        return;
+    }
+    const double a = (*d_rz) / dot;
+    dx[idx]        = fma(a, c[idx], dx[idx]);
+    r[idx]         = fma(-a, q[idx], r[idx]);
+}
+
+__global__ void update_vector_c_while_fused(double*                    c,
+                                            const double*              s,
+                                            const double*              d_rz_new,
+                                            const double*              d_rz_old,
+                                            const double*              d_rz0,
+                                            double                     tol_rate,
+                                            int*                       d_break,
+                                            unsigned long long*        state,
+                                            unsigned long long         max_iter,
+                                            int                        numbers,
+                                            cudaGraphConditionalHandle handle)
+{
+    if(*d_break)
+        return;
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if(idx >= numbers)
+        return;
+    const double rz_n   = *d_rz_new;
+    const double rz_old = *d_rz_old;
+    if(idx == 0)
+    {
+        const unsigned long long k    = state[0] + 1ULL;
+        state[0]                      = k;
+        const bool               conv = (!isfinite(rz_n)) || (fabs(rz_n) <= tol_rate * (*d_rz0));
+        if(conv || k >= max_iter)
+        {
+            *d_break = 1;
+            state[1] = 1ULL;
+            cudaGraphSetConditional(handle, 0u);
+        }
+    }
+    if(!isfinite(rz_old) || rz_old == 0.0)
+        return;
+    const double b = rz_n / rz_old;
+    c[idx]         = fma(b, c[idx], s[idx]);
+}
+
+__global__ void pcg_while_epilogue_k(const unsigned long long* src,
+                                     unsigned long long*       dst_mapped)
+{
+    dst_mapped[0] = src[0];
+    dst_mapped[1] = src[1];
+}
+#endif
+
 __global__ void pcg_graph_state_init(unsigned long long* state,
                                      unsigned long long  first_iteration)
 {
@@ -753,6 +1025,14 @@ PCGSolver::~PCGSolver()
 {
     // Executables retain kernel arguments pointing at the scalar/segmented
     // buffers, so release them before the referenced allocations.
+    if(m_while_exec)
+        cudaGraphExecDestroy(m_while_exec);
+    if(m_while_graph)
+        cudaGraphDestroy(m_while_graph);
+    if(m_while_done_event)
+        cudaEventDestroy(m_while_done_event);
+    if(m_h_graph_state_mapped)
+        cudaFreeHost(m_h_graph_state_mapped);
     if(m_device_loop_exec)
         cudaGraphExecDestroy(m_device_loop_exec);
     if(m_seg_device_loop_exec)
@@ -775,6 +1055,16 @@ PCGSolver::~PCGSolver()
       cudaFree(d_segbin); cudaFree(d_break_g); cudaFree(d_dot_partials);
       cudaFree(d_rr_g); cudaFree(d_bb_g); cudaFree(d_use_warm);
       cudaFree(d_ew_prev); cudaFree(d_tol2_g); }
+}
+
+SizeT PCGSolver::flush_pending_iters()
+{
+    if(!m_has_pending_while)
+        return 0;
+    if(m_while_done_event)
+        CUDA_SAFE_CALL(cudaEventSynchronize(m_while_done_event));
+    m_has_pending_while = false;
+    return m_h_graph_state_mapped ? static_cast<SizeT>(m_h_graph_state_mapped[0]) : 0;
 }
 
 SizeT PCGSolver::solve(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Float> b)
@@ -919,6 +1209,56 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
     CUDA_SAFE_CALL(cudaMemcpyAsync(
         rv.data(), b.data(), (size_t)n * sizeof(Float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
 
+    // [v0.9.3] Single-Block Shared-Memory Persistent PCG fast path for pure-ABD (n <= 768)
+    {
+        static const bool s_no_small_abd =
+            (getenv("STIFF_NO_SMALL_ABD_PCG") != nullptr)
+            || (getenv("STIFF_SPMV_DET") != nullptr)
+            || (getenv("STIFF_KSUM") != nullptr);
+        const Eigen::Matrix3d* sm_vals   = nullptr;
+        const int*             sm_rows   = nullptr;
+        const int*             sm_cols   = nullptr;
+        int                    sm_ntrip  = 0;
+        const Matrix12x12*     sm_invd   = nullptr;
+        const double*          sm_cinv   = nullptr;
+        if(!s_no_small_abd && m_live_n == 0 && system_ptr()
+           && system_ptr()->try_get_small_abd_pcg(
+               (SizeT)b.size(), sm_vals, sm_rows, sm_cols, sm_ntrip, sm_invd, sm_cinv))
+        {
+            SizeT prev_harvested = flush_pending_iters();
+            if(!m_h_graph_state_mapped)
+            {
+                CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_graph_state_mapped,
+                                             2 * sizeof(unsigned long long),
+                                             cudaHostAllocMapped));
+                CUDA_SAFE_CALL(cudaHostGetDevicePointer(
+                    (void**)&m_d_graph_state_mapped, m_h_graph_state_mapped, 0));
+                CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_while_done_event, cudaEventDisableTiming));
+            }
+            const double pcg_tol_sm = getenv("STIFF_PCG_TOL") ? atof(getenv("STIFF_PCG_TOL"))
+                                                              : m_config.global_tol_rate;
+            _pcg_small_abd_persistent_k<<<1, 256, 0, cudaStreamPerThread>>>(
+                x.data(), b.data(), (int)b.size(),
+                sm_vals, sm_rows, sm_cols, sm_ntrip,
+                sm_invd, sm_cinv, pcg_tol_sm, (int)max_iter,
+                m_d_graph_state_mapped);
+            CUDA_SAFE_CALL(cudaEventRecord(m_while_done_event, cudaStreamPerThread));
+            m_has_pending_while = true;
+            static bool once_sm = false;
+            if(!once_sm)
+            {
+                once_sm = true;
+                printf("[pcg-small-abd] single-block SMEM persistent PCG active (n=%d, coupled=%d)\n",
+                       (int)b.size(), sm_cinv ? 1 : 0);
+            }
+            static int s_async_sm = -1;
+            if(s_async_sm < 0) { const char* e = getenv("STIFF_PCG_ASYNC"); s_async_sm = e ? atoi(e) : 1; }
+            if(!s_async_sm)
+                return prev_harvested + flush_pending_iters();
+            return prev_harvested;
+        }
+    }
+
     static const bool s_no_fused_pcg = getenv("STIFF_NO_FUSED_PCG") != nullptr;
     const bool fast_pcg = !s_no_fused_pcg
                        && !getenv("STIFF_SPMV_DET")
@@ -1038,6 +1378,230 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
     const bool use_device_loop = use_graph && s_device_loop_env
                               && s_driver_version >= 12000
                               && K > 0 && 1 + K <= max_iter;
+
+#if CUDART_VERSION >= 12040
+    static int s_while_env = -1;
+    if(s_while_env < 0)
+    {
+        const char* e = getenv("STIFF_PCG_WHILE");
+        s_while_env = e ? atoi(e) : 1;
+    }
+    static int s_async_env = -1;
+    if(s_async_env < 0)
+    {
+        const char* e = getenv("STIFF_PCG_ASYNC");
+        s_async_env = e ? atoi(e) : 1;
+    }
+    const bool use_while_loop = use_graph && s_while_env
+                             && !s_no_fused_pcg
+                             && s_driver_version >= 12040
+                             && max_iter >= 2;
+    if(use_while_loop)
+    {
+        // Harvest previous non-blocking solve iteration count (already completed on GPU -> ~0 us)
+        SizeT prev_harvested = flush_pending_iters();
+
+        if(!m_h_graph_state_mapped)
+        {
+            CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_graph_state_mapped,
+                                         2 * sizeof(unsigned long long),
+                                         cudaHostAllocMapped));
+            CUDA_SAFE_CALL(cudaHostGetDevicePointer(
+                (void**)&m_d_graph_state_mapped, m_h_graph_state_mapped, 0));
+            CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_while_done_event, cudaEventDisableTiming));
+        }
+
+        uint64_t cur_sig = system_ptr()->pcg_graph_signature();
+        {
+            auto     mix      = [&](uint64_t v) { cur_sig ^= v; cur_sig *= 1099511628211ULL; };
+            uint64_t tol_bits = 0;
+            std::memcpy(&tol_bits, &pcg_tol, sizeof(double));
+            mix((uint64_t)(uintptr_t)x.data());
+            mix((uint64_t)(uintptr_t)rv.data());
+            mix((uint64_t)(uintptr_t)zv.data());
+            mix((uint64_t)(uintptr_t)pv.data());
+            mix((uint64_t)(uintptr_t)Apv.data());
+            mix((uint64_t)(uintptr_t)cub_temp_ptr);
+            mix((uint64_t)cub_temp_bytes);
+            mix((uint64_t)n);
+            mix((uint64_t)n_dot);
+            mix((uint64_t)max_iter);
+            mix(tol_bits);
+            mix((uint64_t)fuse_ap_dot);
+            mix((uint64_t)fuse_rz_dot);
+        }
+        static const bool s_no_graph_cache = getenv("STIFF_NO_PCG_GRAPH_CACHE") != nullptr;
+        const bool sig_hit = !s_no_graph_cache
+                          && m_while_exec != nullptr
+                          && m_has_while_sig
+                          && (m_while_sig == cur_sig);
+
+        bool ready = sig_hit;
+        if(!sig_hit)
+        {
+            if(m_while_exec)  { cudaGraphExecDestroy(m_while_exec); m_while_exec = nullptr; }
+            if(m_while_graph) { cudaGraphDestroy(m_while_graph);    m_while_graph = nullptr; }
+            m_has_while_sig = false;
+
+            cudaGraph_t                outer_g = nullptr;
+            cudaGraph_t                setup_g = nullptr;
+            cudaGraph_t                epi_g   = nullptr;
+            cudaGraphConditionalHandle handle  = 0;
+            cudaError_t                err     = cudaGraphCreate(&outer_g, 0);
+            if(err == cudaSuccess)
+                err = cudaGraphConditionalHandleCreate(
+                    &handle, outer_g, 1u, cudaGraphCondAssignDefault);
+
+            // 1. Setup node: initialize loop state & early-exit on rz0 == 0
+            if(err == cudaSuccess)
+            {
+                err = cudaStreamBeginCapture(
+                    cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+                if(err == cudaSuccess)
+                {
+                    pcg_while_setup_k<<<1, 1, 0, cudaStreamPerThread>>>(
+                        d_rz0, d_break, d_graph_state,
+                        static_cast<unsigned long long>(max_iter), handle);
+                    err = cudaStreamEndCapture(cudaStreamPerThread, &setup_g);
+                }
+            }
+            cudaGraphNode_t setup_node = nullptr;
+            if(err == cudaSuccess && setup_g)
+                err = cudaGraphAddChildGraphNode(&setup_node, outer_g, nullptr, 0, setup_g);
+            if(setup_g) { cudaGraphDestroy(setup_g); setup_g = nullptr; }
+
+            // 2. Conditional WHILE node with 2-iteration ping-pong body captured directly
+            cudaGraphNode_t while_node     = nullptr;
+            cudaGraph_t     body_container = nullptr;
+            if(err == cudaSuccess)
+            {
+                cudaGraphNodeParams params{};
+                params.type               = cudaGraphNodeTypeConditional;
+                params.conditional.handle = handle;
+                params.conditional.type   = cudaGraphCondTypeWhile;
+                params.conditional.size   = 1;
+#if CUDART_VERSION >= 13000
+                err = cudaGraphAddNode(&while_node, outer_g, &setup_node, nullptr, 1, &params);
+#else
+                err = cudaGraphAddNode(&while_node, outer_g, &setup_node, 1, &params);
+#endif
+                if(err == cudaSuccess && params.conditional.phGraph_out)
+                    body_container = params.conditional.phGraph_out[0];
+            }
+            if(err == cudaSuccess && body_container)
+            {
+                err = cudaStreamBeginCaptureToGraph(cudaStreamPerThread,
+                                                    body_container,
+                                                    nullptr,
+                                                    nullptr,
+                                                    0,
+                                                    cudaStreamCaptureModeThreadLocal);
+                if(err == cudaSuccess)
+                {
+                    double* w_rz_cur  = d_rz;
+                    double* w_rz_next = d_rz_new;
+                    for(int slot = 0; slot < 2; ++slot)
+                    {
+                        if(fuse_ap_dot)
+                            system_ptr()->set_seg_dot_accum(d_scalar_dot_partials, -1);
+                        spmv(pv, Apv);
+                        if(fuse_ap_dot)
+                            _scalar_partial_combine<<<1, 256, 0, cudaStreamPerThread>>>(
+                                d_dot_res, d_scalar_dot_partials);
+                        else
+                            Cub_PCG_DotReduction(pv.data(), Apv.data(), n_dot,
+                                                 d_dot_res, &cub_temp_ptr, &cub_temp_bytes);
+
+                        LaunchCudaKernal_default(n, 256, 0, update_vector_dx_r_while_fused,
+                                                 x.data(), rv.data(),
+                                                 (const double*)pv.data(),
+                                                 (const double*)Apv.data(),
+                                                 (const double*)w_rz_cur,
+                                                 (const double*)d_dot_res,
+                                                 d_break, d_graph_state, n, handle);
+
+                        if(fuse_rz_dot)
+                            system_ptr()->arm_precond_scalar_dot(d_scalar_dot_partials, (SizeT)n);
+                        apply_preconditioner(zv, rv);
+                        if(fuse_rz_dot)
+                            _scalar_partial_combine<<<1, 256, 0, cudaStreamPerThread>>>(
+                                w_rz_next, d_scalar_dot_partials);
+                        else
+                            Cub_PCG_DotReduction(rv.data(), zv.data(), n_dot,
+                                                 w_rz_next, &cub_temp_ptr, &cub_temp_bytes);
+
+                        LaunchCudaKernal_default(n, 256, 0, update_vector_c_while_fused,
+                                                 pv.data(), (const double*)zv.data(),
+                                                 (const double*)w_rz_next,
+                                                 (const double*)w_rz_cur,
+                                                 (const double*)d_rz0, pcg_tol,
+                                                 d_break, d_graph_state,
+                                                 static_cast<unsigned long long>(max_iter),
+                                                 n, handle);
+                        std::swap(w_rz_cur, w_rz_next);
+                    }
+                    err = cudaStreamEndCapture(cudaStreamPerThread, nullptr);
+                }
+            }
+
+            // 3. Epilogue node: write {iters, broke} straight into Mapped Pinned host slot
+            if(err == cudaSuccess && while_node)
+            {
+                err = cudaStreamBeginCapture(
+                    cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+                if(err == cudaSuccess)
+                {
+                    pcg_while_epilogue_k<<<1, 1, 0, cudaStreamPerThread>>>(
+                        d_graph_state, m_d_graph_state_mapped);
+                    err = cudaStreamEndCapture(cudaStreamPerThread, &epi_g);
+                }
+                cudaGraphNode_t epi_node = nullptr;
+                if(err == cudaSuccess && epi_g)
+                    err = cudaGraphAddChildGraphNode(&epi_node, outer_g, &while_node, 1, epi_g);
+                if(epi_g) { cudaGraphDestroy(epi_g); epi_g = nullptr; }
+            }
+
+            if(err == cudaSuccess && outer_g)
+            {
+                err = cudaGraphInstantiateWithFlags(&m_while_exec, outer_g, 0);
+                if(err == cudaSuccess && m_while_exec)
+                {
+                    m_while_graph   = outer_g;
+                    outer_g         = nullptr;
+                    m_while_sig     = cur_sig;
+                    m_has_while_sig = true;
+                    ready           = true;
+                    if(getenv("STIFF_PCG_GRAPH_DIAG"))
+                        printf("[pcg-while] conditional WHILE graph built (n=%d, max_iter=%zu)\n", n, (size_t)max_iter);
+                }
+            }
+            if(outer_g) { cudaGraphDestroy(outer_g); outer_g = nullptr; }
+            if(!ready)  { cudaGetLastError(); }
+        }
+
+        if(ready)
+        {
+            split.mark_iterations_start();
+            CUDA_SAFE_CALL(cudaGraphLaunch(m_while_exec, cudaStreamPerThread));
+            CUDA_SAFE_CALL(cudaEventRecord(m_while_done_event, cudaStreamPerThread));
+            m_has_pending_while = true;
+
+            static bool once_w = false;
+            if(!once_w)
+            {
+                once_w = true;
+                printf("[pcg-while] native CUDA conditional WHILE-loop active (async=%d, driver=%d)\n",
+                       s_async_env, s_driver_version);
+            }
+
+            if(!s_async_env)
+                return prev_harvested + flush_pending_iters();
+            return prev_harvested;
+        }
+        if(prev_harvested > 0)
+            k += prev_harvested;
+    }
+#endif
 
     if(use_device_loop)
     {

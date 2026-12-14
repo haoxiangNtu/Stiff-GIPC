@@ -36,6 +36,7 @@ class IPreconditioner
     virtual bool scalar_dot_capable() const { return false; }
     virtual void arm_scalar_dot(double* /*partials*/, bool /*subtract_old*/) {}
     virtual uint64_t graph_hash() const { return 0ULL; }
+    virtual bool get_small_abd_ptrs(int& n_bodies, const Matrix12x12*& inv_diag, const double*& coupled_inv) const { return false; }
     // [pcg-graph] whether apply() is CUDA-graph-capturable (no stream sync / alloc
     // inside). Conservative default false — MAS and unknown preconditioners keep
     // the PCG graph OFF (capture of a syncing apply throws

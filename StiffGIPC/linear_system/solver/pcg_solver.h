@@ -55,6 +55,16 @@ class PCGSolver : public IterativeSolver
     cudaGraphExec_t m_seg_device_loop_exec = nullptr;
     uint64_t   m_device_loop_sig     = 0ULL;
     bool       m_has_device_loop_sig = false;
+    // [v0.9.3 PR #516] Native CUDA 12.4+ conditional WHILE-loop graph (2-iter ping-pong)
+    // + non-blocking Mapped Pinned {iters, broke} read-back (zero D2H cudaMemcpy stall)
+    cudaGraph_t         m_while_graph          = nullptr;
+    cudaGraphExec_t     m_while_exec           = nullptr;
+    uint64_t            m_while_sig            = 0ULL;
+    bool                m_has_while_sig        = false;
+    unsigned long long* m_h_graph_state_mapped = nullptr; // cudaHostAllocMapped [2]
+    unsigned long long* m_d_graph_state_mapped = nullptr; // device alias
+    cudaEvent_t         m_while_done_event     = nullptr;
+    bool                m_has_pending_while    = false;
     uint64_t   m_seg_device_loop_sig     = 0ULL;
     bool       m_has_seg_device_loop_sig = false;
     double*    d_scalar_dot_partials = nullptr; // [256] spmv/precond-fused scalar dot partials
@@ -94,6 +104,7 @@ class PCGSolver : public IterativeSolver
 
   protected:
     SizeT solve(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Float> b) override;
+    SizeT flush_pending_iters() override;
 
   private:
     SizeT pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Float> b, SizeT max_iter,

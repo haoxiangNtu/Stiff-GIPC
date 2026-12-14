@@ -61,6 +61,8 @@ class GlobalLinearSystem
      * - distribute the solution to the subsystems
      */
     gipc::SizeT solve_linear_system();
+    gipc::SizeT flush_pending_iters();
+    bool        try_get_small_abd_pcg(SizeT total_dofs, const Eigen::Matrix3d*& vals, const int*& rows, const int*& cols, int& n_trip, const Matrix12x12*& inv_diag, const double*& coupled_inv) const;
 
     Json               as_json() const;
     GIPCTripletMatrix* gipc_global_triplet = nullptr;
