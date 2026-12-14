@@ -1,6 +1,6 @@
 """stiff_physics - Python interface for the StiffGIPC IPC physics engine."""
 
-__version__ = "0.9.3"
+__version__ = "0.9.4"
 
 
 def __getattr__(name):

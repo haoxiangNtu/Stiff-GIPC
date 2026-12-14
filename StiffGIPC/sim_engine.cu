@@ -2186,6 +2186,18 @@ void SimEngine::finalize()
             if(av == -1)
             {
                 local_pos[i] = impl.tetMesh.fem_pin_abd_local_pos[i];
+                // [v0.9.4] Sanity check: verify q.t + A*local_pos matches rest fem_world
+                // (catches callers accidentally passing world coords when ABD COM != 0).
+                const Vec12& q = host_q[bid];
+                const double3& lp = local_pos[i];
+                const double3& fw = host_verts[fem_v_vec[i]];
+                double px = q[0] + q[3] * lp.x + q[4]  * lp.y + q[5]  * lp.z - fw.x;
+                double py = q[1] + q[6] * lp.x + q[7]  * lp.y + q[8]  * lp.z - fw.y;
+                double pz = q[2] + q[9] * lp.x + q[10] * lp.y + q[11] * lp.z - fw.z;
+                double err = sqrt(px * px + py * py + pz * pz);
+                if(err > 1e-3 && i == 0)
+                    printf("[Hybrid][WARN] add_fem_pins_with_local_pos pin[0] rest mismatch = %.4f m "
+                           "(expected body-COM local coords: world - q.t, NOT world coords!)\n", err);
                 continue;
             }
             double3 fem_world = host_verts[fem_v_vec[i]];
@@ -4218,6 +4230,7 @@ void SimEngine::reset_transient_contact_state()
     // cleared). Zeroing it makes the next IPC_Solver re-derive kappa exactly
     // like a fresh process (its first-solve path: Kappa < 1e-16 -> suggestKappa).
     g.Kappa = 0.0;
+    g.m_kappa_gap_floor = 0.0;
     // [fric-anchor] the persistent anchors describe the previous episode's
     // contacts — teleported bodies must not inherit them.
     g.clearFrictionAnchors();

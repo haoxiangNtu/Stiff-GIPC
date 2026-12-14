@@ -252,6 +252,8 @@ class GIPC
     uint32_t h_close_gpNum = 0;
 
     double   Kappa         = 0.0;
+    double   m_kappa_gap_floor = 0.0;   // [v0.9.4] end-of-frame gap-guard floor
+    int*     m_h_gap_crush_flag = nullptr; // mapped pinned int (zero-sync readback)
     double   dHat          = 0.0;
     double   fDhat         = 0.0;
     double   bboxDiagSize2 = 0.0;
@@ -611,7 +613,7 @@ class GIPC
                                                     device_TetraData& TetMesh,
                                                     double* out_slot,
                                                     double* out_penv = nullptr,
-                                                    double energy_kappa = -1.0);
+                                                    double energy_kappa = -1.0, bool prezeroed = false);
     // [multi-env S3] per-env total energy E_g into env_out[kEnvAlphaSlots]
     // (host array). Validates Sum_g E_g == global computeEnergy. Returns global E.
     double computeEnergy_perenv(device_TetraData& TetMesh, std::vector<double>& env_out);

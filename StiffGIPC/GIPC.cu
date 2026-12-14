@@ -1505,13 +1505,19 @@ __device__ double __cal_Friction_gd_energy(const double3* _vertexes,
     double3 VProj  = __GEIGEN__::__minus(
         Vdiff, __GEIGEN__::__s_vec_multiply(normal, __GEIGEN__::__v_vec_dot(Vdiff, normal)));
     double VProjMag2 = __GEIGEN__::__squaredNorm(VProj);
+    // [v0.9.4] Smooth C2 cubic clamping matching self-friction (FrictionUtils.cuh, SFCLAMPING_ORDER=1).
+    // Eliminates the discontinuous Hessian jump at ||VProj|| == eps that caused line-search backtracking spikes.
+    double f0_0;
+    Friction::f0_SF(0.0, eps, f0_0);
     if(VProjMag2 > eps * eps)
     {
-        return lastH * (sqrt(VProjMag2) - eps * 0.5);
+        return lastH * (sqrt(VProjMag2) - f0_0);
     }
     else
     {
-        return lastH * VProjMag2 / eps * 0.5;
+        double f0;
+        Friction::f0_SF(VProjMag2, eps, f0);
+        return lastH * (f0 - f0_0);
     }
 }
 
@@ -1679,42 +1685,41 @@ __global__ void _calFrictionHessian_gd(const double3*   _vertexes,
 
     __GEIGEN__::Matrix2x2d projH;
 
+    // [v0.9.4] Exact analytical PSD 2x2 tangent Hessian for C2 cubic ground friction.
+    // Continuous across ||relDX|| == eps (radial eig -> 0, tangential eig -> multiplier/eps).
     if(relDXSqNorm > eps2)
     {
-        double relDXNorm = sqrt(relDXSqNorm);
-
-        __GEIGEN__::__set_Mat2x2_val_column(projH, make_double2(0, 0), make_double2(0, 0));
-
-        double  eigenValues[2];
-        int     eigenNum = 0;
-        double2 eigenVecs[2];
-        __GEIGEN__::__makePD2x2(
-            relDX.x * relDX.x * -multiplier_vI / relDXSqNorm / relDXNorm
-                + (multiplier_vI / relDXNorm),
-            relDX.x * relDX.y * -multiplier_vI / relDXSqNorm / relDXNorm,
-            relDX.x * relDX.y * -multiplier_vI / relDXSqNorm / relDXNorm,
-            relDX.y * relDX.y * -multiplier_vI / relDXSqNorm / relDXNorm
-                + (multiplier_vI / relDXNorm),
-            eigenValues,
-            eigenNum,
-            eigenVecs);
-        for(int i = 0; i < eigenNum; i++)
-        {
-            if(eigenValues[i] > 0)
-            {
-                __GEIGEN__::Matrix2x2d eigenMatrix =
-                    __GEIGEN__::__v2_vec2_toMat2x2(eigenVecs[i], eigenVecs[i]);
-                eigenMatrix =
-                    __GEIGEN__::__s_Mat2x2_multiply(eigenMatrix, eigenValues[i]);
-                projH = __GEIGEN__::__Mat2x2_add(projH, eigenMatrix);
-            }
-        }
+        double inv_u  = 1.0 / sqrt(relDXSqNorm);
+        double ux     = relDX.x * inv_u;
+        double uy     = relDX.y * inv_u;
+        double c      = multiplier_vI * inv_u;
+        projH.m[0][0] = c * (uy * uy);
+        projH.m[0][1] = -c * (ux * uy);
+        projH.m[1][0] = projH.m[0][1];
+        projH.m[1][1] = c * (ux * ux);
     }
     else
     {
-        __GEIGEN__::__set_Mat2x2_val_column(projH,
-            make_double2(multiplier_vI / eps, 0),
-            make_double2(0, multiplier_vI / eps));
+        double f1_div, f2;
+        Friction::f1_SF_div_relDXNorm(relDXSqNorm, eps, f1_div);
+        Friction::f2_SF(relDXSqNorm, eps, f2);
+        f1_div = fmax(f1_div, 0.0);
+        f2     = fmax(f2, 0.0);
+        if(relDXSqNorm > 0.0 && f2 != f1_div)
+        {
+            double diff_over_u2 = (f1_div - f2) / relDXSqNorm;
+            projH.m[0][0] = multiplier_vI * (f1_div - diff_over_u2 * relDX.x * relDX.x);
+            projH.m[0][1] = multiplier_vI * (-diff_over_u2 * relDX.x * relDX.y);
+            projH.m[1][0] = projH.m[0][1];
+            projH.m[1][1] = multiplier_vI * (f1_div - diff_over_u2 * relDX.y * relDX.y);
+        }
+        else
+        {
+            projH.m[0][0] = multiplier_vI * f1_div;
+            projH.m[0][1] = 0.0;
+            projH.m[1][0] = 0.0;
+            projH.m[1][1] = multiplier_vI * f1_div;
+        }
     }
 
     // Map 2x2 tangent-space Hessian back to 3x3: H = T * projH * T^T
@@ -3431,19 +3436,24 @@ static void set_bar_targets(int t, int a, int b){
     CUDA_SAFE_CALL(gipc_to_symbol_cached(g_bar_trace, &t, sizeof(int)));
     CUDA_SAFE_CALL(gipc_to_symbol_cached(g_tgt0, &a, sizeof(int)));
     CUDA_SAFE_CALL(gipc_to_symbol_cached(g_tgt1, &b, sizeof(int))); }
-__device__ inline void _gfxAdd(int v, int comp, double val)
+__device__ inline void _gfxAddDirect(double3* grad_direct, int v, int comp, double val)
 {
     if(g_bar_trace && (v == g_tgt0 || v == g_tgt1))
         printf("DEP %d %d %.17e\n", v, comp, val);
     if(!g_binned_on)
     {
+        if(grad_direct)
+        {
+            atomicAdd(&(reinterpret_cast<double*>(grad_direct)[(size_t)v * 3 + comp]), val);
+            return;
+        }
         if(g_gbin_direct)
         {
             atomicAdd(&g_gbin_direct[(size_t)v * 3 + comp], val);
             return;
         }
         size_t base0 = ((size_t)v * 3 + comp) * BINNED_K;
-        atomicAdd(&g_gbin[base0], val);  // fast path: raw plain-atomic into bin 0 (correct, non-det order)
+        atomicAdd(&g_gbin[base0], val);
         return;
     }
     double x    = val;
@@ -3451,12 +3461,16 @@ __device__ inline void _gfxAdd(int v, int comp, double val)
 #pragma unroll
     for(int k = 0; k < BINNED_K; ++k)
     {
-        double M  = ldexp(1.5, BINNED_E0 - k * BINNED_W);   // constant args → folded
+        double M  = ldexp(1.5, BINNED_E0 - k * BINNED_W);
         double q  = __dadd_rn(M, x);
         double hi = __dsub_rn(q, M);
-        atomicAdd(&g_gbin[base + k], hi);                   // same-grid exact ⇒ order-free
+        atomicAdd(&g_gbin[base + k], hi);
         x         = __dsub_rn(x, hi);
     }
+}
+__device__ inline void _gfxAdd(int v, int comp, double val)
+{
+    _gfxAddDirect(nullptr, v, comp, val);
 }
 // [4.3] base-pointer binned deposit (for the ABD FEM-pin coupling into g_abd_sysbin).
 extern __device__ double* g_abd_sysbin;
@@ -3599,6 +3613,7 @@ __noinline__ __device__ static void _calBarrierGH_mollified(
     int4             MMCVIDI,
     const double3*   _vertexes,
     const double3*   _rest_vertexes,
+    double3*         _gradient,
     Eigen::Matrix3d* triplet_values,
     int*             row_ids,
     int*             col_ids,
@@ -3707,18 +3722,18 @@ __noinline__ __device__ static void _calBarrierGH_mollified(
         __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
                            __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
     __GEIGEN__::Vector12 gradient_vec = __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
+    _gfxAddDirect(_gradient, MMCVIDI.x, 0, gradient_vec.v[0]);
+    _gfxAddDirect(_gradient, MMCVIDI.x, 1, gradient_vec.v[1]);
+    _gfxAddDirect(_gradient, MMCVIDI.x, 2, gradient_vec.v[2]);
+    _gfxAddDirect(_gradient, MMCVIDI.y, 0, gradient_vec.v[3]);
+    _gfxAddDirect(_gradient, MMCVIDI.y, 1, gradient_vec.v[4]);
+    _gfxAddDirect(_gradient, MMCVIDI.y, 2, gradient_vec.v[5]);
+    _gfxAddDirect(_gradient, MMCVIDI.z, 0, gradient_vec.v[6]);
+    _gfxAddDirect(_gradient, MMCVIDI.z, 1, gradient_vec.v[7]);
+    _gfxAddDirect(_gradient, MMCVIDI.z, 2, gradient_vec.v[8]);
+    _gfxAddDirect(_gradient, MMCVIDI.w, 0, gradient_vec.v[9]);
+    _gfxAddDirect(_gradient, MMCVIDI.w, 1, gradient_vec.v[10]);
+    _gfxAddDirect(_gradient, MMCVIDI.w, 2, gradient_vec.v[11]);
 
     __GEIGEN__::Matrix3x3d Tx, Tz;
     __GEIGEN__::__set_Mat_val(Tx, 0, 0, 0, 0, 0, 1, 0, -1, 0);
@@ -3759,6 +3774,7 @@ __noinline__ __device__ static void _calBarrierG_mollified(
     int4           MMCVIDI,
     const double3* _vertexes,
     const double3* _rest_vertexes,
+    double3*       _gradient,
     double         dHat,
     double         dHat_sqrt,
     double         Kappa,
@@ -3840,18 +3856,18 @@ __noinline__ __device__ static void _calBarrierG_mollified(
         __GEIGEN__::__add9(__GEIGEN__::__s_vec9_multiply(flatten_g1, p1),
                            __GEIGEN__::__s_vec9_multiply(flatten_g2, p2));
     __GEIGEN__::Vector12 gradient_vec = __GEIGEN__::__M12x9_v9_multiply(PFPx, flatten_pk1);
-    _gfxAdd(MMCVIDI.x, 0, gradient_vec.v[0]);
-    _gfxAdd(MMCVIDI.x, 1, gradient_vec.v[1]);
-    _gfxAdd(MMCVIDI.x, 2, gradient_vec.v[2]);
-    _gfxAdd(MMCVIDI.y, 0, gradient_vec.v[3]);
-    _gfxAdd(MMCVIDI.y, 1, gradient_vec.v[4]);
-    _gfxAdd(MMCVIDI.y, 2, gradient_vec.v[5]);
-    _gfxAdd(MMCVIDI.z, 0, gradient_vec.v[6]);
-    _gfxAdd(MMCVIDI.z, 1, gradient_vec.v[7]);
-    _gfxAdd(MMCVIDI.z, 2, gradient_vec.v[8]);
-    _gfxAdd(MMCVIDI.w, 0, gradient_vec.v[9]);
-    _gfxAdd(MMCVIDI.w, 1, gradient_vec.v[10]);
-    _gfxAdd(MMCVIDI.w, 2, gradient_vec.v[11]);
+    _gfxAddDirect(_gradient, MMCVIDI.x, 0, gradient_vec.v[0]);
+    _gfxAddDirect(_gradient, MMCVIDI.x, 1, gradient_vec.v[1]);
+    _gfxAddDirect(_gradient, MMCVIDI.x, 2, gradient_vec.v[2]);
+    _gfxAddDirect(_gradient, MMCVIDI.y, 0, gradient_vec.v[3]);
+    _gfxAddDirect(_gradient, MMCVIDI.y, 1, gradient_vec.v[4]);
+    _gfxAddDirect(_gradient, MMCVIDI.y, 2, gradient_vec.v[5]);
+    _gfxAddDirect(_gradient, MMCVIDI.z, 0, gradient_vec.v[6]);
+    _gfxAddDirect(_gradient, MMCVIDI.z, 1, gradient_vec.v[7]);
+    _gfxAddDirect(_gradient, MMCVIDI.z, 2, gradient_vec.v[8]);
+    _gfxAddDirect(_gradient, MMCVIDI.w, 0, gradient_vec.v[9]);
+    _gfxAddDirect(_gradient, MMCVIDI.w, 1, gradient_vec.v[10]);
+    _gfxAddDirect(_gradient, MMCVIDI.w, 2, gradient_vec.v[11]);
     _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2, MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, gradient_vec.v);
 }
 
@@ -3913,18 +3929,18 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
             const double pk1     = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
             const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-            _gfxAdd(MMCVIDI.x, 0, c[0] * pk1);
-            _gfxAdd(MMCVIDI.x, 1, c[1] * pk1);
-            _gfxAdd(MMCVIDI.x, 2, c[2] * pk1);
-            _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
-            _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
-            _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
-            _gfxAdd(MMCVIDI.z, 0, c[6] * pk1);
-            _gfxAdd(MMCVIDI.z, 1, c[7] * pk1);
-            _gfxAdd(MMCVIDI.z, 2, c[8] * pk1);
-            _gfxAdd(MMCVIDI.w, 0, c[9] * pk1);
-            _gfxAdd(MMCVIDI.w, 1, c[10] * pk1);
-            _gfxAdd(MMCVIDI.w, 2, c[11] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 0, c[0] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 1, c[1] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 2, c[2] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 0, c[3] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 1, c[4] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 2, c[5] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 0, c[6] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 1, c[7] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 2, c[8] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 0, c[9] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 1, c[10] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 2, c[11] * pk1);
 
             const int   Hidx         = matIndex[idx];
             const uint4 global_index = make_uint4(MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
@@ -3933,7 +3949,7 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
         else
         {
             MMCVIDI.w = -MMCVIDI.w - 1;
-            _calBarrierGH_mollified(0, MMCVIDI, _vertexes, _rest_vertexes,
+            _calBarrierGH_mollified(0, MMCVIDI, _vertexes, _rest_vertexes, _gradient,
                                     triplet_values, row_ids, col_ids, matIndex[idx],
                                     dHat, dHat_sqrt, Kappa);
         }
@@ -3949,7 +3965,7 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 MMCVIDI.z = -MMCVIDI.z - 1;
                 MMCVIDI.w = -MMCVIDI.w - 1;
                 MMCVIDI.x = v0I;
-                _calBarrierGH_mollified(1, MMCVIDI, _vertexes, _rest_vertexes,
+                _calBarrierGH_mollified(1, MMCVIDI, _vertexes, _rest_vertexes, _gradient,
                                         triplet_values, row_ids, col_ids, matIndex[idx],
                                         dHat, dHat_sqrt, Kappa);
             }
@@ -3965,12 +3981,12 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 const double pk1     = _barrier_pp_pk1(fnn, I5, Kappa, dHat);
                 const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-                _gfxAdd(v0I, 0, c[0] * pk1);
-                _gfxAdd(v0I, 1, c[1] * pk1);
-                _gfxAdd(v0I, 2, c[2] * pk1);
-                _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
-                _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
-                _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
+                _gfxAddDirect(_gradient, v0I, 0, c[0] * pk1);
+                _gfxAddDirect(_gradient, v0I, 1, c[1] * pk1);
+                _gfxAddDirect(_gradient, v0I, 2, c[2] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 0, c[3] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 1, c[4] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 2, c[5] * pk1);
 
                 const int   Hidx         = matIndex[idx];
                 const uint2 global_index = make_uint2(v0I, MMCVIDI.y);
@@ -3985,7 +4001,7 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 MMCVIDI.y = -MMCVIDI.y - 1;
                 MMCVIDI.x = v0I;
                 MMCVIDI.w = -MMCVIDI.w - 1;
-                _calBarrierGH_mollified(2, MMCVIDI, _vertexes, _rest_vertexes,
+                _calBarrierGH_mollified(2, MMCVIDI, _vertexes, _rest_vertexes, _gradient,
                                         triplet_values, row_ids, col_ids, matIndex[idx],
                                         dHat, dHat_sqrt, Kappa);
             }
@@ -4001,15 +4017,15 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
                 const double pk1     = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
                 const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-                _gfxAdd(v0I, 0, c[0] * pk1);
-                _gfxAdd(v0I, 1, c[1] * pk1);
-                _gfxAdd(v0I, 2, c[2] * pk1);
-                _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
-                _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
-                _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
-                _gfxAdd(MMCVIDI.z, 0, c[6] * pk1);
-                _gfxAdd(MMCVIDI.z, 1, c[7] * pk1);
-                _gfxAdd(MMCVIDI.z, 2, c[8] * pk1);
+                _gfxAddDirect(_gradient, v0I, 0, c[0] * pk1);
+                _gfxAddDirect(_gradient, v0I, 1, c[1] * pk1);
+                _gfxAddDirect(_gradient, v0I, 2, c[2] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 0, c[3] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 1, c[4] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 2, c[5] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 0, c[6] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 1, c[7] * pk1);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 2, c[8] * pk1);
 
                 const int   Hidx         = matIndex[idx];
                 const uint3 global_index = make_uint3(v0I, MMCVIDI.y, MMCVIDI.z);
@@ -4030,18 +4046,18 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
             const double pk1     = fnn * _barrier_pk1_scale(I5, Kappa, dHat);
             const double lambda0 = _barrier_lambda0(I5, dis, gassThreshold, Kappa, dHat);
 
-            _gfxAdd(v0I, 0, c[0] * pk1);
-            _gfxAdd(v0I, 1, c[1] * pk1);
-            _gfxAdd(v0I, 2, c[2] * pk1);
-            _gfxAdd(MMCVIDI.y, 0, c[3] * pk1);
-            _gfxAdd(MMCVIDI.y, 1, c[4] * pk1);
-            _gfxAdd(MMCVIDI.y, 2, c[5] * pk1);
-            _gfxAdd(MMCVIDI.z, 0, c[6] * pk1);
-            _gfxAdd(MMCVIDI.z, 1, c[7] * pk1);
-            _gfxAdd(MMCVIDI.z, 2, c[8] * pk1);
-            _gfxAdd(MMCVIDI.w, 0, c[9] * pk1);
-            _gfxAdd(MMCVIDI.w, 1, c[10] * pk1);
-            _gfxAdd(MMCVIDI.w, 2, c[11] * pk1);
+            _gfxAddDirect(_gradient, v0I, 0, c[0] * pk1);
+            _gfxAddDirect(_gradient, v0I, 1, c[1] * pk1);
+            _gfxAddDirect(_gradient, v0I, 2, c[2] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 0, c[3] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 1, c[4] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 2, c[5] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 0, c[6] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 1, c[7] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 2, c[8] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 0, c[9] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 1, c[10] * pk1);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 2, c[11] * pk1);
 
             const int   Hidx         = matIndex[idx];
             const uint4 global_index = make_uint4(v0I, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w);
@@ -4181,21 +4197,17 @@ __global__ void _calFrictionGradient_gd(const double3* _vertexes,
     double3  VProj  = __GEIGEN__::__minus(
         Vdiff, __GEIGEN__::__s_vec_multiply(normal, __GEIGEN__::__v_vec_dot(Vdiff, normal)));
     double VProjMag2 = __GEIGEN__::__squaredNorm(VProj);
+    double coeff_gd = (vert_mu_gd ? vert_mu_gd[gidx] : coef) * lastH[idx];
     if(VProjMag2 > eps2)
     {
-        double3 gdf =
-            __GEIGEN__::__s_vec_multiply(VProj, (vert_mu_gd ? vert_mu_gd[gidx] : coef) * lastH[idx] / sqrt(VProjMag2));
-        /*_gfxAdd(gidx, 0, gdf.x);
-        _gfxAdd(gidx, 1, gdf.y);
-        _gfxAdd(gidx, 2, gdf.z);*/
+        double3 gdf = __GEIGEN__::__s_vec_multiply(VProj, coeff_gd / sqrt(VProjMag2));
         _gradient[gidx] = __GEIGEN__::__add(_gradient[gidx], gdf);
     }
     else
     {
-        double3 gdf = __GEIGEN__::__s_vec_multiply(VProj, (vert_mu_gd ? vert_mu_gd[gidx] : coef) * lastH[idx] / eps);
-        /*_gfxAdd(gidx, 0, gdf.x);
-        _gfxAdd(gidx, 1, gdf.y);
-        _gfxAdd(gidx, 2, gdf.z);*/
+        double f1_div;
+        Friction::f1_SF_div_relDXNorm(VProjMag2, eps, f1_div);
+        double3 gdf = __GEIGEN__::__s_vec_multiply(VProj, coeff_gd * f1_div);
         _gradient[gidx] = __GEIGEN__::__add(_gradient[gidx], gdf);
     }
 }
@@ -4250,18 +4262,18 @@ __global__ void _calFrictionGradient(const double3*    _vertexes,
             relDX, tanBasis[idx], distCoord[idx].x, distCoord[idx].y, TTTDX);
         TTTDX = __GEIGEN__::__s_vec12_multiply(TTTDX, lastH[idx] * mu);
         {
-            _gfxAdd(MMCVIDI.x, 0, TTTDX.v[0]);
-            _gfxAdd(MMCVIDI.x, 1, TTTDX.v[1]);
-            _gfxAdd(MMCVIDI.x, 2, TTTDX.v[2]);
-            _gfxAdd(MMCVIDI.y, 0, TTTDX.v[3]);
-            _gfxAdd(MMCVIDI.y, 1, TTTDX.v[4]);
-            _gfxAdd(MMCVIDI.y, 2, TTTDX.v[5]);
-            _gfxAdd(MMCVIDI.z, 0, TTTDX.v[6]);
-            _gfxAdd(MMCVIDI.z, 1, TTTDX.v[7]);
-            _gfxAdd(MMCVIDI.z, 2, TTTDX.v[8]);
-            _gfxAdd(MMCVIDI.w, 0, TTTDX.v[9]);
-            _gfxAdd(MMCVIDI.w, 1, TTTDX.v[10]);
-            _gfxAdd(MMCVIDI.w, 2, TTTDX.v[11]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 0, TTTDX.v[0]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 1, TTTDX.v[1]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 2, TTTDX.v[2]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 0, TTTDX.v[3]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 1, TTTDX.v[4]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 2, TTTDX.v[5]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 0, TTTDX.v[6]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 1, TTTDX.v[7]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 2, TTTDX.v[8]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 0, TTTDX.v[9]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 1, TTTDX.v[10]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 2, TTTDX.v[11]);
         }
     }
     else
@@ -4295,12 +4307,12 @@ __global__ void _calFrictionGradient(const double3*    _vertexes,
             Friction::liftRelDXTanToMesh_PP(relDX, tanBasis[idx], TTTDX);
             TTTDX = __GEIGEN__::__s_vec6_multiply(TTTDX, lastH[idx] * mu);
             {
-                _gfxAdd(MMCVIDI.x, 0, TTTDX.v[0]);
-                _gfxAdd(MMCVIDI.x, 1, TTTDX.v[1]);
-                _gfxAdd(MMCVIDI.x, 2, TTTDX.v[2]);
-                _gfxAdd(MMCVIDI.y, 0, TTTDX.v[3]);
-                _gfxAdd(MMCVIDI.y, 1, TTTDX.v[4]);
-                _gfxAdd(MMCVIDI.y, 2, TTTDX.v[5]);
+                _gfxAddDirect(_gradient, MMCVIDI.x, 0, TTTDX.v[0]);
+                _gfxAddDirect(_gradient, MMCVIDI.x, 1, TTTDX.v[1]);
+                _gfxAddDirect(_gradient, MMCVIDI.x, 2, TTTDX.v[2]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 0, TTTDX.v[3]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 1, TTTDX.v[4]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 2, TTTDX.v[5]);
             }
         }
         else if(MMCVIDI.w < 0)
@@ -4331,15 +4343,15 @@ __global__ void _calFrictionGradient(const double3*    _vertexes,
             Friction::liftRelDXTanToMesh_PE(relDX, tanBasis[idx], distCoord[idx].x, TTTDX);
             TTTDX = __GEIGEN__::__s_vec9_multiply(TTTDX, lastH[idx] * mu);
             {
-                _gfxAdd(MMCVIDI.x, 0, TTTDX.v[0]);
-                _gfxAdd(MMCVIDI.x, 1, TTTDX.v[1]);
-                _gfxAdd(MMCVIDI.x, 2, TTTDX.v[2]);
-                _gfxAdd(MMCVIDI.y, 0, TTTDX.v[3]);
-                _gfxAdd(MMCVIDI.y, 1, TTTDX.v[4]);
-                _gfxAdd(MMCVIDI.y, 2, TTTDX.v[5]);
-                _gfxAdd(MMCVIDI.z, 0, TTTDX.v[6]);
-                _gfxAdd(MMCVIDI.z, 1, TTTDX.v[7]);
-                _gfxAdd(MMCVIDI.z, 2, TTTDX.v[8]);
+                _gfxAddDirect(_gradient, MMCVIDI.x, 0, TTTDX.v[0]);
+                _gfxAddDirect(_gradient, MMCVIDI.x, 1, TTTDX.v[1]);
+                _gfxAddDirect(_gradient, MMCVIDI.x, 2, TTTDX.v[2]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 0, TTTDX.v[3]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 1, TTTDX.v[4]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 2, TTTDX.v[5]);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 0, TTTDX.v[6]);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 1, TTTDX.v[7]);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 2, TTTDX.v[8]);
             }
         }
         else
@@ -4374,18 +4386,18 @@ __global__ void _calFrictionGradient(const double3*    _vertexes,
                 relDX, tanBasis[idx], distCoord[idx].x, distCoord[idx].y, TTTDX);
             TTTDX = __GEIGEN__::__s_vec12_multiply(TTTDX, lastH[idx] * mu);
 
-            _gfxAdd(MMCVIDI.x, 0, TTTDX.v[0]);
-            _gfxAdd(MMCVIDI.x, 1, TTTDX.v[1]);
-            _gfxAdd(MMCVIDI.x, 2, TTTDX.v[2]);
-            _gfxAdd(MMCVIDI.y, 0, TTTDX.v[3]);
-            _gfxAdd(MMCVIDI.y, 1, TTTDX.v[4]);
-            _gfxAdd(MMCVIDI.y, 2, TTTDX.v[5]);
-            _gfxAdd(MMCVIDI.z, 0, TTTDX.v[6]);
-            _gfxAdd(MMCVIDI.z, 1, TTTDX.v[7]);
-            _gfxAdd(MMCVIDI.z, 2, TTTDX.v[8]);
-            _gfxAdd(MMCVIDI.w, 0, TTTDX.v[9]);
-            _gfxAdd(MMCVIDI.w, 1, TTTDX.v[10]);
-            _gfxAdd(MMCVIDI.w, 2, TTTDX.v[11]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 0, TTTDX.v[0]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 1, TTTDX.v[1]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 2, TTTDX.v[2]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 0, TTTDX.v[3]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 1, TTTDX.v[4]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 2, TTTDX.v[5]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 0, TTTDX.v[6]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 1, TTTDX.v[7]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 2, TTTDX.v[8]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 0, TTTDX.v[9]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 1, TTTDX.v[10]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 2, TTTDX.v[11]);
         }
     }
 }
@@ -4464,25 +4476,25 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
             for(int k = 0; k < 12; ++k)
                 g[k] *= pk1;
 
-            _gfxAdd(MMCVIDI.x, 0, g[0]);
-            _gfxAdd(MMCVIDI.x, 1, g[1]);
-            _gfxAdd(MMCVIDI.x, 2, g[2]);
-            _gfxAdd(MMCVIDI.y, 0, g[3]);
-            _gfxAdd(MMCVIDI.y, 1, g[4]);
-            _gfxAdd(MMCVIDI.y, 2, g[5]);
-            _gfxAdd(MMCVIDI.z, 0, g[6]);
-            _gfxAdd(MMCVIDI.z, 1, g[7]);
-            _gfxAdd(MMCVIDI.z, 2, g[8]);
-            _gfxAdd(MMCVIDI.w, 0, g[9]);
-            _gfxAdd(MMCVIDI.w, 1, g[10]);
-            _gfxAdd(MMCVIDI.w, 2, g[11]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 0, g[0]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 1, g[1]);
+            _gfxAddDirect(_gradient, MMCVIDI.x, 2, g[2]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 0, g[3]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 1, g[4]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 2, g[5]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 0, g[6]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 1, g[7]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 2, g[8]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 0, g[9]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 1, g[10]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 2, g[11]);
             _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
                      MMCVIDI.x, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, g);
         }
         else
         {
             MMCVIDI.w = -MMCVIDI.w - 1;
-            _calBarrierG_mollified(0, idx, MMCVIDI, _vertexes, _rest_vertexes,
+            _calBarrierG_mollified(0, idx, MMCVIDI, _vertexes, _rest_vertexes, _gradient,
                                    dHat, dHat_sqrt, Kappa, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2);
         }
     }
@@ -4497,7 +4509,7 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
                 MMCVIDI.z = -MMCVIDI.z - 1;
                 MMCVIDI.w = -MMCVIDI.w - 1;
                 MMCVIDI.x = v0I;
-                _calBarrierG_mollified(1, idx, MMCVIDI, _vertexes, _rest_vertexes,
+                _calBarrierG_mollified(1, idx, MMCVIDI, _vertexes, _rest_vertexes, _gradient,
                                        dHat, dHat_sqrt, Kappa, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2);
             }
             else
@@ -4514,12 +4526,12 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
                 for(int k = 0; k < 6; ++k)
                     g[k] *= pk1;
 
-                _gfxAdd(v0I, 0, g[0]);
-                _gfxAdd(v0I, 1, g[1]);
-                _gfxAdd(v0I, 2, g[2]);
-                _gfxAdd(MMCVIDI.y, 0, g[3]);
-                _gfxAdd(MMCVIDI.y, 1, g[4]);
-                _gfxAdd(MMCVIDI.y, 2, g[5]);
+                _gfxAddDirect(_gradient, v0I, 0, g[0]);
+                _gfxAddDirect(_gradient, v0I, 1, g[1]);
+                _gfxAddDirect(_gradient, v0I, 2, g[2]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 0, g[3]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 1, g[4]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 2, g[5]);
                 _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
                          v0I, MMCVIDI.y, 0, 0, 2, g);
             }
@@ -4531,7 +4543,7 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
                 MMCVIDI.y = -MMCVIDI.y - 1;
                 MMCVIDI.x = v0I;
                 MMCVIDI.w = -MMCVIDI.w - 1;
-                _calBarrierG_mollified(2, idx, MMCVIDI, _vertexes, _rest_vertexes,
+                _calBarrierG_mollified(2, idx, MMCVIDI, _vertexes, _rest_vertexes, _gradient,
                                        dHat, dHat_sqrt, Kappa, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2);
             }
             else
@@ -4548,15 +4560,15 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
                 for(int k = 0; k < 9; ++k)
                     g[k] *= pk1;
 
-                _gfxAdd(v0I, 0, g[0]);
-                _gfxAdd(v0I, 1, g[1]);
-                _gfxAdd(v0I, 2, g[2]);
-                _gfxAdd(MMCVIDI.y, 0, g[3]);
-                _gfxAdd(MMCVIDI.y, 1, g[4]);
-                _gfxAdd(MMCVIDI.y, 2, g[5]);
-                _gfxAdd(MMCVIDI.z, 0, g[6]);
-                _gfxAdd(MMCVIDI.z, 1, g[7]);
-                _gfxAdd(MMCVIDI.z, 2, g[8]);
+                _gfxAddDirect(_gradient, v0I, 0, g[0]);
+                _gfxAddDirect(_gradient, v0I, 1, g[1]);
+                _gfxAddDirect(_gradient, v0I, 2, g[2]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 0, g[3]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 1, g[4]);
+                _gfxAddDirect(_gradient, MMCVIDI.y, 2, g[5]);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 0, g[6]);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 1, g[7]);
+                _gfxAddDirect(_gradient, MMCVIDI.z, 2, g[8]);
                 _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
                          v0I, MMCVIDI.y, MMCVIDI.z, 0, 3, g);
             }
@@ -4576,18 +4588,18 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
             for(int k = 0; k < 12; ++k)
                 g[k] *= pk1;
 
-            _gfxAdd(v0I, 0, g[0]);
-            _gfxAdd(v0I, 1, g[1]);
-            _gfxAdd(v0I, 2, g[2]);
-            _gfxAdd(MMCVIDI.y, 0, g[3]);
-            _gfxAdd(MMCVIDI.y, 1, g[4]);
-            _gfxAdd(MMCVIDI.y, 2, g[5]);
-            _gfxAdd(MMCVIDI.z, 0, g[6]);
-            _gfxAdd(MMCVIDI.z, 1, g[7]);
-            _gfxAdd(MMCVIDI.z, 2, g[8]);
-            _gfxAdd(MMCVIDI.w, 0, g[9]);
-            _gfxAdd(MMCVIDI.w, 1, g[10]);
-            _gfxAdd(MMCVIDI.w, 2, g[11]);
+            _gfxAddDirect(_gradient, v0I, 0, g[0]);
+            _gfxAddDirect(_gradient, v0I, 1, g[1]);
+            _gfxAddDirect(_gradient, v0I, 2, g[2]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 0, g[3]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 1, g[4]);
+            _gfxAddDirect(_gradient, MMCVIDI.y, 2, g[5]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 0, g[6]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 1, g[7]);
+            _gfxAddDirect(_gradient, MMCVIDI.z, 2, g[8]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 0, g[9]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 1, g[10]);
+            _gfxAddDirect(_gradient, MMCVIDI.w, 2, g[11]);
             _ec_emit(idx, _ec_out_pair, _ec_out_force, _ec_pbid, _ec_inv_dt2,
                      v0I, MMCVIDI.y, MMCVIDI.z, MMCVIDI.w, 4, g);
         }
@@ -4683,9 +4695,9 @@ __global__ void _computeSoftConstraintGradientAndHessian(const double3* vertexes
     //printf("%f\n", dis);
     double d = motionRate;
     {
-        _gfxAdd(vInd, 0, d * rate * rate * (x - a));
-        _gfxAdd(vInd, 1, d * rate * rate * (y - b));
-        _gfxAdd(vInd, 2, d * rate * rate * (z - c));
+        _gfxAddDirect(gradient, vInd, 0, d * rate * rate * (x - a));
+        _gfxAddDirect(gradient, vInd, 1, d * rate * rate * (y - b));
+        _gfxAddDirect(gradient, vInd, 2, d * rate * rate * (z - c));
     }
     __GEIGEN__::Matrix3x3d Hpg;
     Hpg.m[0][0] = rate * rate * d;
@@ -4754,9 +4766,9 @@ __global__ void _computeSoftConstraintGradient(const double3*  vertexes,
     //printf("%f\n", dis);
     double d = motionRate;
     {
-        _gfxAdd(vInd, 0, d * rate * rate * (x - a));
-        _gfxAdd(vInd, 1, d * rate * rate * (y - b));
-        _gfxAdd(vInd, 2, d * rate * rate * (z - c));
+        _gfxAddDirect(gradient, vInd, 0, d * rate * rate * (x - a));
+        _gfxAddDirect(gradient, vInd, 1, d * rate * rate * (y - b));
+        _gfxAddDirect(gradient, vInd, 2, d * rate * rate * (z - c));
     }
 }
 
@@ -4947,9 +4959,9 @@ __global__ void _computeGroundGradientAndHessian(const double3* vertexes,
     double3 grad = __GEIGEN__::__s_vec_multiply(normal, Kappa * g_b * 2 * dist);
 
     {
-        _gfxAdd(gidx, 0, grad.x);
-        _gfxAdd(gidx, 1, grad.y);
-        _gfxAdd(gidx, 2, grad.z);
+        _gfxAddDirect(gradient, gidx, 0, grad.x);
+        _gfxAddDirect(gradient, gidx, 1, grad.y);
+        _gfxAddDirect(gradient, gidx, 2, grad.z);
     }
 
     // [PSD clamp] the log-barrier's curvature coefficient goes NEGATIVE in part
@@ -5006,9 +5018,9 @@ __global__ void _computeGroundGradient(const double3* vertexes,
     double3 grad = __GEIGEN__::__s_vec_multiply(normal, Kappa * g_b * 2 * dist);
 
     {
-        _gfxAdd(gidx, 0, grad.x);
-        _gfxAdd(gidx, 1, grad.y);
-        _gfxAdd(gidx, 2, grad.z);
+        _gfxAddDirect(gradient, gidx, 0, grad.x);
+        _gfxAddDirect(gradient, gidx, 1, grad.y);
+        _gfxAddDirect(gradient, gidx, 2, grad.z);
     }
 }
 
@@ -5036,6 +5048,24 @@ __global__ void _computeGroundCloseVal(const double3* vertexes,
         _closeConstraintID[tidx]  = gidx;
         _closeConstraintVal[tidx] = dist2;
     }
+}
+
+// [v0.9.4] End-of-frame contact gap-guard kernels: flag if any active contact
+// compressed below gap_thresh2 = (ratio * d_hat)^2, preventing low-Kappa 1/d^2 blowup.
+__global__ void _checkGroundGapCrush_k(const double3*  vertexes,
+                                       const double*   g_offset,
+                                       const double3*  g_normal,
+                                       const uint32_t* env_cp,
+                                       double          gap_thresh2,
+                                       int*            flag,
+                                       int             number)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if(idx >= number || *flag)
+        return;
+    double dist = __GEIGEN__::__v_vec_dot(*g_normal, vertexes[env_cp[idx]]) - *g_offset;
+    if(dist * dist < gap_thresh2)
+        *flag = 1;
 }
 
 __global__ void _checkGroundCloseVal(const double3* vertexes,
@@ -7339,6 +7369,7 @@ void GIPC::FREE_DEVICE_MEM()
     if(m_ls_superset_pairs)   { CUDA_SAFE_CALL(cudaFree(m_ls_superset_pairs));   m_ls_superset_pairs = nullptr; }
     if(m_ls_superset_obj_idx) { CUDA_SAFE_CALL(cudaFree(m_ls_superset_obj_idx)); m_ls_superset_obj_idx = nullptr; }
     if(m_close_change_flag)   { CUDA_SAFE_CALL(cudaFree(m_close_change_flag));   m_close_change_flag = nullptr; }
+    if(m_h_gap_crush_flag)    { CUDA_SAFE_CALL(cudaFreeHost(m_h_gap_crush_flag)); m_h_gap_crush_flag = nullptr; }
     m_ls_superset_count = 0; m_ls_superset_cap = 0;
     m_ls_superset_max_alpha = 0.0; m_ls_superset_valid = false;
     m_e0_cache_valid = false; m_perenv_e0_cache_valid = false;
@@ -11843,10 +11874,8 @@ void GIPC::initKappa(device_TetraData& TetMesh)
         {
             set_binned_on(0);
             set_det_reduce(0);
-            set_gbin_direct(reinterpret_cast<double*>(_gc));
             computeGroundGradient(_gc, 1.0, false);
             calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false);
-            set_gbin_direct(nullptr);
         }
 
         int fem_offset = abd_fem_count_info.fem_point_offset;
@@ -11907,6 +11936,10 @@ void GIPC::initKappa(device_TetraData& TetMesh)
         if(Kappa < minKappa)
         {
             Kappa = minKappa;
+        }
+        if(m_kappa_gap_floor > Kappa)
+        {
+            Kappa = m_kappa_gap_floor;
         }
         upperBoundKappa(Kappa);
         {   // [diag] STIFF_PRINT_KAPPA=1 prints the adaptive barrier stiffness per step; STIFF_FIXED_KAPPA=<value> pins it (experiment)
@@ -12288,13 +12321,8 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
     CUDA_SAFE_CALL(cudaMemsetAsync(TetMesh.fb, 0, vertexNum * sizeof(double3)));
     if(s_det_grad)
     {
-        set_gbin_direct(nullptr);
         CUDA_SAFE_CALL(cudaMemsetAsync(g_grad_binned, 0,
                                        3 * (size_t)vertexNum * BINNED_K * sizeof(double)));
-    }
-    else
-    {
-        set_gbin_direct(reinterpret_cast<double*>(TetMesh.fb));
     }
 
     // [multi-env determinism 4.3] zero the reserved-but-unwritten triplet slots (block values +
@@ -13528,7 +13556,8 @@ void GIPC::Energy_Add_Reduction_Algorithm_DeviceOut(int               type,
                                                      device_TetraData& TetMesh,
                                                      double*           out_slot,
                                                      double*           out_penv,
-                                                     double            energy_kappa)
+                                                     double            energy_kappa,
+                                                     bool              prezeroed)
 {
     // [multi-env S3] per-env energy bucket for this term (size kEnvAlphaSlots) and
     // the global point_to_group; passed to the kernels when out_penv != nullptr.
@@ -13554,8 +13583,9 @@ void GIPC::Energy_Add_Reduction_Algorithm_DeviceOut(int               type,
 
     if(numbers == 0)
     {
-        // Match original `return 0;` behavior — pre-zero the slot.
-        CUDA_SAFE_CALL(cudaMemsetAsync(out_slot, 0, sizeof(double)));
+        // Match original `return 0;` behavior — pre-zero the slot unless caller already zeroed it.
+        if(!prezeroed)
+            CUDA_SAFE_CALL(cudaMemsetAsync(out_slot, 0, sizeof(double), cudaStreamPerThread));
         return;
     }
 
@@ -13700,23 +13730,23 @@ __global__ void _global_energy_combine(const double* slots,
 
 void GIPC::computeEnergy_DeviceOut(device_TetraData& TetMesh, double* out_scalar)
 {
+    // [v0.9.4] Single contiguous memset for all 16 energy slots (eliminates ~14 tiny per-slot memsets/eval).
+    CUDA_SAFE_CALL(cudaMemsetAsync(m_energy_slots, 0, kEnergySlotCount * sizeof(double), cudaStreamPerThread));
     // slots: 0..8 FEM/contact, 9..14 ABD in the exact order consumed above.
-    Energy_Add_Reduction_Algorithm_DeviceOut(0,  TetMesh, m_energy_slots + 0);
-    Energy_Add_Reduction_Algorithm_DeviceOut(1,  TetMesh, m_energy_slots + 1);
-    Energy_Add_Reduction_Algorithm_DeviceOut(8,  TetMesh, m_energy_slots + 2);
-    Energy_Add_Reduction_Algorithm_DeviceOut(10, TetMesh, m_energy_slots + 3);
-    Energy_Add_Reduction_Algorithm_DeviceOut(9,  TetMesh, m_energy_slots + 4);
-    Energy_Add_Reduction_Algorithm_DeviceOut(2,  TetMesh, m_energy_slots + 5);
-    Energy_Add_Reduction_Algorithm_DeviceOut(4,  TetMesh, m_energy_slots + 6);
+    Energy_Add_Reduction_Algorithm_DeviceOut(0,  TetMesh, m_energy_slots + 0, nullptr, -1.0, true);
+    Energy_Add_Reduction_Algorithm_DeviceOut(1,  TetMesh, m_energy_slots + 1, nullptr, -1.0, true);
+    Energy_Add_Reduction_Algorithm_DeviceOut(8,  TetMesh, m_energy_slots + 2, nullptr, -1.0, true);
+    Energy_Add_Reduction_Algorithm_DeviceOut(10, TetMesh, m_energy_slots + 3, nullptr, -1.0, true);
+    Energy_Add_Reduction_Algorithm_DeviceOut(9,  TetMesh, m_energy_slots + 4, nullptr, -1.0, true);
+    Energy_Add_Reduction_Algorithm_DeviceOut(2,  TetMesh, m_energy_slots + 5, nullptr, -1.0, true);
+    Energy_Add_Reduction_Algorithm_DeviceOut(4,  TetMesh, m_energy_slots + 6, nullptr, -1.0, true);
 #ifdef USE_FRICTION
-    Energy_Add_Reduction_Algorithm_DeviceOut(5,  TetMesh, m_energy_slots + 7);
-    Energy_Add_Reduction_Algorithm_DeviceOut(6,  TetMesh, m_energy_slots + 8);
+    Energy_Add_Reduction_Algorithm_DeviceOut(5,  TetMesh, m_energy_slots + 7, nullptr, -1.0, true);
+    Energy_Add_Reduction_Algorithm_DeviceOut(6,  TetMesh, m_energy_slots + 8, nullptr, -1.0, true);
 #endif
-    m_abd_system->cal_abd_energy_DeviceOut(*m_abd_sim_data, m_energy_slots + 9);
+    m_abd_system->cal_abd_energy_DeviceOut(*m_abd_sim_data, m_energy_slots + 9, true);
     if(m_liquid)
         m_liquid->energy_device_out(TetMesh.vertexes, m_energy_slots + 15);
-    else
-        CUDA_SAFE_CALL(cudaMemsetAsync(m_energy_slots + 15, 0, sizeof(double)));
 
     _global_energy_combine<<<1, 1>>>(m_energy_slots,
                                      IPC_dt * IPC_dt,
@@ -16867,9 +16897,7 @@ void GIPC::snapshotFrictionForce(device_TetraData& TetMesh)
     {
         set_binned_on(0);
         set_det_reduce(0);
-        set_gbin_direct(reinterpret_cast<double*>(m_d_fric_force_snap));
         calFrictionGradient(m_d_fric_force_snap, TetMesh);
-        set_gbin_direct(nullptr);
     }
     m_have_fric_snap = true;
 #else
@@ -17144,9 +17172,50 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     updateVelocities(TetMesh);
 
     computeXTilta(TetMesh, 1);
+
+    // [v0.9.4] End-of-frame Gap-Guard Adaptive Kappa (zero extra GPU syncs):
+    // For pure volumetric 3D FEM scenes (tetrahedraNum > 0, no 2D thin cloth or ABD),
+    // detects severe ground-gap compression (dist < 1% of d_hat, where 1/d^2 barrier
+    // Hessian blows up >1e4x) and raises the persistent floor m_kappa_gap_floor
+    // (capped at upperBoundKappa) between frames so Newton line-search stays exact.
+    bool   check_gap_guard = false;
+    double gap_kappa_max   = 1e300;
+    if(tetrahedraNum > 0 && triangleNum == 0 && abd_fem_count_info.abd_body_num == 0
+       && !m_pergroup_kappa && !getenv("STIFF_NO_KAPPA_GAP_GUARD")
+       && dHat > 0.0 && h_gpNum > 0)
+    {
+        upperBoundKappa(gap_kappa_max);
+        if(Kappa < 0.999 * gap_kappa_max)
+        {
+            if(!m_h_gap_crush_flag)
+                CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_gap_crush_flag, sizeof(int), cudaHostAllocMapped));
+            int* d_gap_flag = nullptr;
+            CUDA_SAFE_CALL(cudaHostGetDevicePointer((void**)&d_gap_flag, m_h_gap_crush_flag, 0));
+            CUDA_SAFE_CALL(cudaMemsetAsync(d_gap_flag, 0, sizeof(int)));
+            const char* ratio_env = getenv("STIFF_KAPPA_GAP_RATIO");
+            const double gap_ratio = (ratio_env && atof(ratio_env) > 0.0) ? atof(ratio_env) : 0.01;
+            const double gap_thresh2 = gap_ratio * gap_ratio * dHat;
+            const unsigned int tnum = default_threads;
+            int bnum = (h_gpNum + tnum - 1) / tnum;
+            _checkGroundGapCrush_k<<<bnum, tnum>>>(
+                TetMesh.vertexes, _groundOffset, _groundNormal,
+                _environment_collisionPair, gap_thresh2, d_gap_flag, h_gpNum);
+            check_gap_guard = true;
+        }
+    }
+
     CUDA_SAFE_CALL(cudaEventRecord(m_frame_end_ev));
     // Engine.step remains synchronous, but only waits for this PTDS chain.
     CUDA_SAFE_CALL(cudaEventSynchronize(m_frame_end_ev));
+    if(check_gap_guard && m_h_gap_crush_flag && *m_h_gap_crush_flag != 0)
+    {
+        const char* mult_env = getenv("STIFF_KAPPA_GAP_MULT");
+        const double gap_mult = (mult_env && atof(mult_env) > 1.0) ? atof(mult_env) : 10.0;
+        double next_floor = std::max(m_kappa_gap_floor, Kappa) * gap_mult;
+        if(next_floor > gap_kappa_max) next_floor = gap_kappa_max;
+        m_kappa_gap_floor = next_floor;
+        if(Kappa < m_kappa_gap_floor) Kappa = m_kappa_gap_floor;
+    }
     float tttime = 0.0f;
     CUDA_SAFE_CALL(cudaEventElapsedTime(&tttime, m_frame_start_ev, m_frame_end_ev));
     totalTime += tttime;

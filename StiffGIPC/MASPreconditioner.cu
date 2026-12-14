@@ -2453,6 +2453,14 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
 
                             _invMatrix[cPid].M[index] = H;
                         }
+                        else
+                        {
+                            int bvRid = vertRid % BANKSIZE;
+                            int bvCid = vertCid % BANKSIZE;
+                            int index = BANKSIZE * bvCid - bvCid * (bvCid + 1) / 2 + bvRid;
+
+                            _invMatrix[cPid].M[index] = H.transpose();
+                        }
                     }
                     else
                     {

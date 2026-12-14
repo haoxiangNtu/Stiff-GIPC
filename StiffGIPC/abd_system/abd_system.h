@@ -406,7 +406,7 @@ class ABDSystem
     // Launch all six ABD energy reductions and queue their scalar results into
     // out_six[0..5] (kinetic, shape, joint, revolute drive, prismatic,
     // prismatic drive).  No device-to-host transfer is performed.
-    void cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six);
+    void cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six, bool prezeroed = false);
 
     // [multi-env S3] per-env ABD energy. Calls the 6 energy terms (filling their
     // per-element arrays), then segment-sums each by env (env = body_to_group of

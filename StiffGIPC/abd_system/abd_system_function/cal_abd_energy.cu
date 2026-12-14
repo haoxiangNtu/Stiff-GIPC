@@ -190,27 +190,34 @@ Float ABDSystem::cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host)
     return copy_to_host ? Float(m_joint_energy) : 0.0;
 }
 
-void ABDSystem::cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six)
+void ABDSystem::cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six, bool prezeroed)
 {
     const auto abd_count = sim_data.abd_fem_count_info().abd_body_num;
 
-    cal_abd_kinetic_energy(sim_data, false);
-    cal_abd_shape_energy(sim_data, false);
-    cal_abd_joint_energy(sim_data, false);
-    cal_abd_revolute_driving_energy(sim_data, false);
-    cal_abd_prismatic_energy(sim_data, false);
-    cal_abd_prismatic_driving_energy(sim_data, false);
+    if(abd_count > 0)
+    {
+        cal_abd_kinetic_energy(sim_data, false);
+        cal_abd_shape_energy(sim_data, false);
+    }
+    if(m_num_joints > 0)
+        cal_abd_joint_energy(sim_data, false);
+    if(m_num_revolute_driving > 0)
+        cal_abd_revolute_driving_energy(sim_data, false);
+    if(m_num_prismatic > 0)
+        cal_abd_prismatic_energy(sim_data, false);
+    if(m_num_prismatic_driving > 0)
+        cal_abd_prismatic_driving_energy(sim_data, false);
 
-    // Keep zero-size terms explicit: their DeviceVars may retain the previous
-    // scene/step value because no reduction was launched for them.
-    auto stage = [out_six](int i, const Float* src, bool present) {
+    // Keep zero-size terms explicit unless caller already zeroed out_six.
+    auto stage = [out_six, prezeroed](int i, const Float* src, bool present) {
         if(present)
             CUDA_SAFE_CALL(cudaMemcpyAsync(out_six + i,
                                            src,
                                            sizeof(Float),
-                                           cudaMemcpyDeviceToDevice));
-        else
-            CUDA_SAFE_CALL(cudaMemsetAsync(out_six + i, 0, sizeof(Float)));
+                                           cudaMemcpyDeviceToDevice,
+                                           cudaStreamPerThread));
+        else if(!prezeroed)
+            CUDA_SAFE_CALL(cudaMemsetAsync(out_six + i, 0, sizeof(Float), cudaStreamPerThread));
     };
     stage(0, m_kinetic_energy.data(), abd_count > 0);
     stage(1, m_shape_energy.data(), abd_count > 0);

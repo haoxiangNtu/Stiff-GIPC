@@ -3435,29 +3435,52 @@ __global__ void k_scatter_contacts_deterministic(DeviceSceneTemplate T,
             const double3 vp = __GEIGEN__::__minus(
                 vd, __GEIGEN__::__s_vec_multiply(nrm, __GEIGEN__::__v_vec_dot(vd, nrm)));
             const double vp2 = __GEIGEN__::__squaredNorm(vp);
-            const double gs  = (vp2 > eps2) ? (mult / sqrt(vp2)) : (mult / eps);
-            add_vec3(W.y_all, vid, e, Bs, __GEIGEN__::__s_vec_multiply(vp, gs));
-
-            double p00 = 0.0, p01 = 0.0, p11 = 0.0;
+            double gs = 0.0;
             if(vp2 > eps2)
             {
-                const double rx  = __GEIGEN__::__v_vec_dot(t1, vp);
-                const double ry  = __GEIGEN__::__v_vec_dot(t2, vp);
-                const double rn  = sqrt(vp2);
-                const double inv = mult / (vp2 * rn);
-                const double m00 = (mult / rn) - rx * rx * inv;
-                const double m01 = -rx * ry * inv;
-                const double m11 = (mult / rn) - ry * ry * inv;
-                double l0, l1; double2 v0, v1;
-                bfric::sym_eig_pd_2x2(m00, m01, m11, l0, v0, l1, v1);
-                p00 = l0 * v0.x * v0.x + l1 * v1.x * v1.x;
-                p01 = l0 * v0.x * v0.y + l1 * v1.x * v1.y;
-                p11 = l0 * v0.y * v0.y + l1 * v1.y * v1.y;
+                gs = mult / sqrt(vp2);
             }
             else
             {
-                p00 = mult / eps;
-                p11 = mult / eps;
+                double f1_div;
+                bfric::f1_SF_div_relDXNorm(vp2, eps, f1_div);
+                gs = mult * f1_div;
+            }
+            add_vec3(W.y_all, vid, e, Bs, __GEIGEN__::__s_vec_multiply(vp, gs));
+
+            // [v0.9.4] Exact analytical PSD 2x2 tangent Hessian for C2 cubic ground friction
+            double p00 = 0.0, p01 = 0.0, p11 = 0.0;
+            const double rx = __GEIGEN__::__v_vec_dot(t1, vp);
+            const double ry = __GEIGEN__::__v_vec_dot(t2, vp);
+            if(vp2 > eps2)
+            {
+                const double inv_u = 1.0 / sqrt(vp2);
+                const double ux    = rx * inv_u;
+                const double uy    = ry * inv_u;
+                const double c     = mult * inv_u;
+                p00 = c * (uy * uy);
+                p01 = -c * (ux * uy);
+                p11 = c * (ux * ux);
+            }
+            else
+            {
+                double f1_div, f2;
+                bfric::f1_SF_div_relDXNorm(vp2, eps, f1_div);
+                bfric::f2_SF(vp2, eps, f2);
+                f1_div = fmax(f1_div, 0.0);
+                f2     = fmax(f2, 0.0);
+                if(vp2 > 0.0 && f2 != f1_div)
+                {
+                    const double d_u2 = (f1_div - f2) / vp2;
+                    p00 = mult * (f1_div - d_u2 * rx * rx);
+                    p01 = mult * (-d_u2 * rx * ry);
+                    p11 = mult * (f1_div - d_u2 * ry * ry);
+                }
+                else
+                {
+                    p00 = mult * f1_div;
+                    p11 = mult * f1_div;
+                }
             }
 
             Matrix3x3 H3;
@@ -6478,8 +6501,19 @@ __global__ void k_eval_total_energy_chunks(DeviceSceneTemplate T,
                 const double3 vp = __GEIGEN__::__minus(
                     vd, __GEIGEN__::__s_vec_multiply(nrm, __GEIGEN__::__v_vec_dot(vd, nrm)));
                 const double vp2 = __GEIGEN__::__squaredNorm(vp);
-                const double egf = (vp2 > eps2) ? (lastH * (sqrt(vp2) - 0.5 * eps))
-                                                : (lastH * 0.5 * vp2 / eps);
+                double f0_0;
+                bfric::f0_SF(0.0, eps, f0_0);
+                double egf = 0.0;
+                if(vp2 > eps2)
+                {
+                    egf = lastH * (sqrt(vp2) - f0_0);
+                }
+                else
+                {
+                    double f0;
+                    bfric::f0_SF(vp2, eps, f0);
+                    egf = lastH * (f0 - f0_0);
+                }
                 esum += mu_gd * egf;
             }
         }
