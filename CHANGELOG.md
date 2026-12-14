@@ -4,6 +4,22 @@ All notable changes to **stiff-physics** are documented here. This project
 follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/).
 
+## [0.9.3] — 2026-12-14
+
+Single-world CUDA solver & runtime performance release closing the remaining NVIDIA PR #516 / #517 single-world gaps and eliminating ABD register-spill, articulated-chain preconditioning, and host-sync bottlenecks — delivering **1.44× geomean speedup over 0.9.2** (**1.47× median**, **3.32× cumulative over 0.8.5.5**) across all **31/31 flagship public examples** (beating `libuipc 40d9d4b1` by **2.09× geomean** aligned and **1.35× geomean** default), **1.33× faster than `libuipc 40d9d4b1` on `balls01`** (`13.15 ms` vs `17.54 ms`) and **1.11× faster on `case2`** (`97.94 ms` vs `109.05 ms`), with **0.00 mm ground penetration, 0 inverted tets, 0 cloth self-intersections**, and zero regression on `BatchedEngine` (`B = 4,096`, all `C1/C2/C3` gates passed).
+
+### Performance
+- **CUDA 12.4+/13.1 Conditional WHILE-Loop PCG + Non-Blocking Mapped Read-Back (`STIFF_PCG_WHILE=1`, `STIFF_PCG_ASYNC=1`):**
+  - Replaced host-polled PCG step loops with a single device-driven `cudaGraphConditionalHandle` 2-iteration ping-pong WHILE-loop Graph paired with adaptive coarse-grid device-count BCOO SpMV (`_spmv_sym_fast_devcount_k`, maintaining 100% Graph cache hit across dynamic contact counts) and mapped pinned completion telemetry (`flush_pending_iters()`), inspired by upstream NVIDIA PR #516 patterns.
+  - Added single-block shared-memory persistent PCG (`_pcg_small_abd_persistent_k<<<1, 256>>>`) for small pure-ABD systems (`12 <= total_dofs <= 288`, `n_trip <= 1536`), executing the entire solve on-chip in one kernel launch.
+- **ABD Register/Stack Overhaul & Articulated Coupled Preconditioner (`STIFF_ABD_COUPLED_PRECOND=1`):**
+  - Replaced `Matrix12x12` stack temporaries and 9×9 iterative EVD PSD projection in `cal_abd_energy.cu` and `setup_abd_system_gradient_and_hessian.cu` with exact analytical `3×3` SVD PSD projection (`make_pd_ortho_shape`, `< 8.7e-15` rel err) and analytical `R^T * q_tilde` motor/animated projections (`< 1.4e-15` abs err), cutting `cal_abd_kinetic_energy` stack from `4,232 B` to `184 B` (**80×+ faster**) and `_cal_abd_body_gradient_and_hessian` stack from `7,752 B` to `584 B` (**8×–25× faster**).
+  - Added cooperative sparse-bitmask Block-12×12 Gauss-Jordan coupled ABD preconditioner (`_blk12_gj_sparse_coop_k`, `1.8e-15` accuracy) with 1-warp-per-row DGEMV apply (`2.9 µs`) for pure-ABD articulated chains (`2 <= N <= 64`, cutting URDF robot PCG iterations from `106` to `4`), and upgraded standard block-diagonal ABD preconditioning to 12 threads/body (`5×` faster apply).
+- **Single-World Zero-Sync Scalar Mailbox, Async Symbol Ring & Lazy Backtrack Superset:**
+  - Replaced hot pageable synchronous `cudaMemcpy` / `cudaMemcpyToSymbol` stalls across `GIPC.cu`, `symbol_cache.h`, `converter.cu`, `i_preconditioner.cu`, and `MASPreconditioner.cu` with a persistent pinned `HostScalarMailbox` + non-timing `cudaEvent` sync and a 1024-slot × 64B pinned `cudaMemcpyToSymbolAsync` ring buffer (eliminating `990–3,003` synchronous symbol pipeline drains per run and slashing `M2` `cudaMemcpy_ptds` by **21.5×**), inspired by upstream NVIDIA PR #517 patterns.
+  - Eliminated dynamic `cudaMalloc`/`cudaFree` in `minMaxGroundDist` and `minMaxSelfDist` via `ensure_reduce_scratch()`.
+  - Added lazy swept-superset construction on first backtracking trial when CFL/deadband skipped CCD (slashing `E09` line-search BVH rebuilds from `478` to `~20`, `2.20×` speedup), with a `250k`-pair guard to avoid oversized superset filtering overhead.
+
 ## [0.9.2] — 2026-12-14
 
 Batched multi-world B-IPC & GPU-native reinforcement learning release delivering **(1) a 3.1×–6.4× speedup on existing `Engine(multienv_mode="isolated")` workloads** and **(2) the native B-IPC `BatchedEngine` (`Sharing Structure, Not Decisions`) scaling to `B = 4,096` parallel environments on a single GPU at up to `25,948 env-steps/s`** (**97.8×–229×** higher batched throughput than `0.9.1` multi-env), together with PyTorch / DLPack zero-copy GPU tensor views, bucketed PCG CUDA Graphs, optional FP32 mixed-precision PCG, an exact zero-fill sparse tree Block-Schur ABD preconditioner, and drop-in IsaacLab & Holosoma RL bridges — with zero breaking changes to single-world `Engine`.
