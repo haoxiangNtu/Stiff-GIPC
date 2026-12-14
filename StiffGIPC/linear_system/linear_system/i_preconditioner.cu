@@ -31,8 +31,21 @@ int LocalPreconditioner::get_offset() const
 
 uint32_t* LocalPreconditioner::calculate_subsystem_bcoo_indices(int& number) const
 {
+    const int n_blocks = m_subsystem ? (m_subsystem->m_right_hand_side_dof / 3) : 0;
+    if(n_blocks <= 0)
+    {
+        number = 0;
+        return nullptr;  // Empty subsystem (e.g. pure-ABD): zero kernels, zero sync
+    }
     auto offset = m_subsystem->m_dof_offset / 3;
-    auto end    = offset + m_subsystem->m_right_hand_side_dof / 3;
+    auto end    = offset + n_blocks;
+    // Pure-FEM fast path: subsystem owns 100% of [0, block_rows), so every unique
+    // BCOO triplet belongs to this subsystem with identity index I -> return nullptr.
+    if(offset == 0 && end == m_system->gipc_global_triplet->block_rows())
+    {
+        number = m_system->gipc_global_triplet->h_unique_key_number;
+        return nullptr;
+    }
 
     auto index_input  = m_system->gipc_global_triplet->block_index();
     auto index_output = m_system->gipc_global_triplet->block_sort_index();

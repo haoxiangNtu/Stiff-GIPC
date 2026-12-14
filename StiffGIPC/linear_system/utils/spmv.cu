@@ -9,6 +9,29 @@ namespace gipc
 // [v0.9.3] Fixed-grid warp-contiguous grid-stride symmetric BCOO SpMV reading
 // triplet count from device memory (*d_triplet_count). Keeping gridDim.x constant
 // across Newton steps eliminates CUDA Graph recaptures when contact count varies.
+// Register-only interleaved warp head-segmented reduction (zero shared memory;
+// inspired by Apache-2.0 libuipc PR #516 spmv_segmented_sum).
+static __device__ __forceinline__ void _spmv_warp_seg_sum3(
+    double& vx, double& vy, double& vz, int is_head, int lane_id)
+{
+    const unsigned int head_mask = __ballot_sync(0xffffffffu, is_head != 0);
+    const unsigned int next_mask = head_mask & (~((1u << (lane_id + 1)) - 1u));
+    const int          last_lane = next_mask ? (__ffs(next_mask) - 2) : 31;
+#pragma unroll
+    for(int off = 1; off < 32; off <<= 1)
+    {
+        const double ox = __shfl_down_sync(0xffffffffu, vx, off);
+        const double oy = __shfl_down_sync(0xffffffffu, vy, off);
+        const double oz = __shfl_down_sync(0xffffffffu, vz, off);
+        if(lane_id + off <= last_lane)
+        {
+            vx += ox;
+            vy += oy;
+            vz += oz;
+        }
+    }
+}
+
 static __global__ void _spmv_sym_fast_devcount_k(double                         a,
                                                  const Eigen::Matrix3d* __restrict__ Mats3,
                                                  const int* __restrict__        rows,
@@ -19,23 +42,22 @@ static __global__ void _spmv_sym_fast_devcount_k(double                         
                                                  double* __restrict__           seg_dot,
                                                  int                            seg_ng)
 {
-    using WarpReduceFloat = cub::WarpReduce<double, 32>;
-    __shared__ typename WarpReduceFloat::TempStorage temp_storage_float[8];
-
     const int tc      = *d_triplet_count;
-    const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int stride  = gridDim.x * 256;
+    const bool unit_a = (a == 1.0);
+    double     dot_acc = 0.0;
 
     for(int base = blockIdx.x * 256; base < tc; base += stride)
     {
+        if((base + (threadIdx.x & ~31)) >= tc)
+            break;
         const int  idx   = base + threadIdx.x;
         const bool valid = (idx < tc);
 
         int    i      = -1;
         int    prev_i = -1;
         double vx = 0.0, vy = 0.0, vz = 0.0;
-        double dotc = 0.0;
 
         if(valid)
         {
@@ -57,39 +79,46 @@ static __global__ void _spmv_sym_fast_devcount_k(double                         
                 const double xi0 = x[i * 3 + 0];
                 const double xi1 = x[i * 3 + 1];
                 const double xi2 = x[i * 3 + 2];
-                const double lx = a * (M(0, 0) * xi0 + M(1, 0) * xi1 + M(2, 0) * xi2);
-                const double ly = a * (M(0, 1) * xi0 + M(1, 1) * xi1 + M(2, 1) * xi2);
-                const double lz = a * (M(0, 2) * xi0 + M(1, 2) * xi1 + M(2, 2) * xi2);
+                double lx = M(0, 0) * xi0 + M(1, 0) * xi1 + M(2, 0) * xi2;
+                double ly = M(0, 1) * xi0 + M(1, 1) * xi1 + M(2, 1) * xi2;
+                double lz = M(0, 2) * xi0 + M(1, 2) * xi1 + M(2, 2) * xi2;
+                if(!unit_a) { lx *= a; ly *= a; lz *= a; }
                 atomicAdd(&y[j * 3 + 0], lx);
                 atomicAdd(&y[j * 3 + 1], ly);
                 atomicAdd(&y[j * 3 + 2], lz);
                 if(seg_dot)
-                    dotc = a * (xi0 * vx + xi1 * vy + xi2 * vz)
-                           + (xj0 * lx + xj1 * ly + xj2 * lz);
+                {
+                    const double d = xi0 * vx + xi1 * vy + xi2 * vz;
+                    dot_acc += unit_a ? (2.0 * d) : (2.0 * a * d);
+                }
             }
             else if(seg_dot)
             {
-                dotc = a * (xj0 * vx + xj1 * vy + xj2 * vz);
+                const double d = xj0 * vx + xj1 * vy + xj2 * vz;
+                dot_acc += unit_a ? d : (a * d);
             }
         }
 
-        if(seg_dot && dotc != 0.0 && seg_ng < 0)
-            atomicAdd(&seg_dot[blockIdx.x & 255], dotc);
+        const int is_head = (!valid || lane_id == 0 || prev_i != i) ? 1 : 0;
+        _spmv_warp_seg_sum3(vx, vy, vz, is_head, lane_id);
 
-        const char flags = (!valid || lane_id == 0 || prev_i != i) ? 1 : 0;
-        vx = WarpReduceFloat(temp_storage_float[warp_id])
-                 .HeadSegmentedReduce(vx, flags, [](double u, double v) { return u + v; });
-        vy = WarpReduceFloat(temp_storage_float[warp_id])
-                 .HeadSegmentedReduce(vy, flags, [](double u, double v) { return u + v; });
-        vz = WarpReduceFloat(temp_storage_float[warp_id])
-                 .HeadSegmentedReduce(vz, flags, [](double u, double v) { return u + v; });
-
-        if(valid && flags)
+        if(valid && is_head)
         {
-            atomicAdd(&y[i * 3 + 0], a * vx);
-            atomicAdd(&y[i * 3 + 1], a * vy);
-            atomicAdd(&y[i * 3 + 2], a * vz);
+            if(!unit_a) { vx *= a; vy *= a; vz *= a; }
+            atomicAdd(&y[i * 3 + 0], vx);
+            atomicAdd(&y[i * 3 + 1], vy);
+            atomicAdd(&y[i * 3 + 2], vz);
         }
+    }
+
+    // Single warp-reduced atomicAdd per warp (fixes 256-way FP64 atomicAdd contention!)
+    if(seg_dot && seg_ng < 0)
+    {
+#pragma unroll
+        for(int off = 16; off > 0; off >>= 1)
+            dot_acc += __shfl_down_sync(0xffffffffu, dot_acc, off);
+        if(lane_id == 0 && dot_acc != 0.0)
+            atomicAdd(&seg_dot[blockIdx.x & 255], dot_acc);
     }
 }
 
@@ -113,14 +142,18 @@ void Spmv::set_dev_triplet_count(int n_trip)
         int dev = 0, num_sms = 78;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
-        s_max_grid = num_sms * 4;
-        if(s_max_grid < 64) s_max_grid = 64;
-        if(s_max_grid > 512) s_max_grid = 512;
+        s_max_grid = num_sms * 16;
+        if(s_max_grid < 256) s_max_grid = 256;
+        if(s_max_grid > 2048) s_max_grid = 2048;
     }
-    // Monotone coarse bucket {16, 64, 192, max_grid}: avoids launching 312 empty blocks
-    // on tiny rigid scenes while keeping 100% WHILE-graph cache hit across frames.
+    // Monotone coarse bucket {16, 64, 192, 512, 1024, max_grid}: saturates HBM3 bandwidth
+    // on large meshes (M3/E24) while keeping 100% WHILE-graph cache hit across frames.
     const int need = (n_trip + 255) / 256;
-    int bucket = (need <= 16) ? 16 : (need <= 64 ? 64 : (need <= 192 ? 192 : s_max_grid));
+    int bucket = (need <= 16) ? 16
+               : (need <= 64) ? 64
+               : (need <= 192) ? 192
+               : (need <= 512) ? 512
+               : (need <= 1024) ? 1024 : s_max_grid;
     if(bucket > s_max_grid) bucket = s_max_grid;
     if(bucket > m_fixed_grid)
         m_fixed_grid = bucket;

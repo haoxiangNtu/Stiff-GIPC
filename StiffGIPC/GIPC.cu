@@ -7662,6 +7662,36 @@ GIPC::~GIPC()
         cudaEventDestroy(m_aux_reset_event);
         m_aux_reset_event = nullptr;
     }
+    if(m_bvh_construct_exec)
+    {
+        cudaGraphExecDestroy(m_bvh_construct_exec);
+        m_bvh_construct_exec = nullptr;
+    }
+    if(m_bvh_refit_exec)
+    {
+        cudaGraphExecDestroy(m_bvh_refit_exec);
+        m_bvh_refit_exec = nullptr;
+    }
+    if(m_bvh_join_ev)
+    {
+        cudaEventDestroy(m_bvh_join_ev);
+        m_bvh_join_ev = nullptr;
+    }
+    if(m_bvh_fork_ev)
+    {
+        cudaEventDestroy(m_bvh_fork_ev);
+        m_bvh_fork_ev = nullptr;
+    }
+    if(m_bvh_aux_stream)
+    {
+        cudaStreamDestroy(m_bvh_aux_stream);
+        m_bvh_aux_stream = nullptr;
+    }
+    if(m_bvh_graph_stream)
+    {
+        cudaStreamDestroy(m_bvh_graph_stream);
+        m_bvh_graph_stream = nullptr;
+    }
     if(m_aux_stream)
     {
         cudaStreamDestroy(m_aux_stream);
@@ -8652,6 +8682,12 @@ double GIPC::InjectiveStepSize(double slackness, double errorRate, double* mqueu
 
 void GIPC::buildCP()
 {
+    buildCP_core(false, nullptr);
+}
+
+void GIPC::buildCP_core(bool check_ground_trial, int* out_ground_trial_status)
+{
+    if(out_ground_trial_status) *out_ground_trial_status = 0;
     if(m_skip_all_collision)
     {
         memset(h_cpNum, 0, sizeof(h_cpNum));
@@ -8690,6 +8726,8 @@ void GIPC::buildCP()
         if(m_perenv_bvh_groups == 0)
             buildPerEnvBVHIndex(m_active_group_count, m_d_p2g);
         buildBVH_and_CP_perenv(dHat);
+        if(check_ground_trial && out_ground_trial_status)
+            *out_ground_trial_status = groundTrialStatus(nullptr, 0);
         return;
     }
 
@@ -8757,17 +8795,42 @@ void GIPC::buildCP()
     if(getenv("STIFF_STACK_DIAG")) { CUDA_SAFE_CALL(cudaDeviceSynchronize());
         static int _sd=0; if(_sd++<3) printf("[stack] max traversal depth = %d (cap 2048)\n", get_max_stack()); }
     GroundCollisionDetect();
+    const bool do_gt_fused = check_ground_trial && surf_vertexNum > 0 && m_ground_trial_invalid;
+    if(do_gt_fused)
+    {
+        CUDA_SAFE_CALL(cudaMemsetAsync(m_ground_trial_invalid, 0, sizeof(int), cudaStreamPerThread));
+        const int gt_threads = 256;
+        _markGroundTrialInvalid<<<(surf_vertexNum + gt_threads - 1) / gt_threads, gt_threads>>>(
+            _vertexes, _surfVerts, _groundOffset, _groundNormal,
+            _point_body_id, _ground_skip_body, _ground_body_count,
+            nullptr, nullptr, m_ground_trial_invalid, 0, surf_vertexNum);
+    }
     // Join the auxiliary detector back into PTDS without blocking the host.
-    // The following count D2H remains the algorithmic host-control wait.
+    // The following count D2H batches _cpNum[0:5]+_gpNum[5], _gdCollapse, and
+    // optional m_ground_trial_invalid into ONE single host sync.
     CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
     CUDA_SAFE_CALL(cudaStreamWaitEvent(
         cudaStreamPerThread, m_aux_done_event, 0));
 
-    {   // [9d28824-port] contiguous _cpNum[0:5]+_gpNum[5]: one 6-int D2H.
-        uint32_t cp_gp_buf[6];
-        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
-        memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
-        h_gpNum = cp_gp_buf[5];
+    int gd_collapse_val = 0;
+    int gt_status_val   = 0;
+    {
+        ensureHostMailbox();
+        CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        if(_gdCollapse)
+            CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        if(do_gt_fused)
+            CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[1], m_ground_trial_invalid, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        syncHostMailbox();
+        memcpy(h_cpNum, m_h_mailbox->cp_gp_buf, 5 * sizeof(uint32_t));
+        h_gpNum         = m_h_mailbox->cp_gp_buf[5];
+        gd_collapse_val = _gdCollapse ? m_h_mailbox->scalars_i[0] : 0;
+        gt_status_val   = do_gt_fused ? m_h_mailbox->scalars_i[1] : 0;
+    }
+    if(do_gt_fused && gt_status_val != 0)
+    {
+        if(out_ground_trial_status) *out_ground_trial_status = gt_status_val;
+        return;  // Caller (lineSearch) will backtrack alpha *= 0.5
     }
 
     // Overflow → grow DCD pair buffers + redo detection (BVH unchanged, no pairs
@@ -8815,16 +8878,21 @@ void GIPC::buildCP()
         CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
         CUDA_SAFE_CALL(cudaStreamWaitEvent(
             cudaStreamPerThread, m_aux_done_event, 0));
-        {   // [9d28824-port] one 6-int D2H
-            uint32_t cp_gp_buf[6];
-            { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
-            memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
-            h_gpNum = cp_gp_buf[5];
+        {
+            ensureHostMailbox();
+            CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            if(_gdCollapse)
+                CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            syncHostMailbox();
+            memcpy(h_cpNum, m_h_mailbox->cp_gp_buf, 5 * sizeof(uint32_t));
+            h_gpNum         = m_h_mailbox->cp_gp_buf[5];
+            gd_collapse_val = _gdCollapse ? m_h_mailbox->scalars_i[0] : 0;
         }
     }
 
     snapshotDcdCcdPairs();   // [narrow-self snapshot] before buildFullCP clobbers the mirror
-    throwIfGroundDistanceInvalid();
+    if(h_gpNum > 0 && gd_collapse_val < 0)
+        throwIfGroundDistanceInvalid();
 }
 
 // [narrow-self snapshot] copy the DCD-time CCD mirror (first h_cpNum[0] slots of
@@ -8879,6 +8947,12 @@ __global__ void _addEnvOffset(double3* out, const double3* v, const double3* off
 
 void GIPC::filterCPFromSuperset()
 {
+    filterCPFromSuperset_core(false, nullptr);
+}
+
+void GIPC::filterCPFromSuperset_core(bool check_ground_trial, int* out_ground_trial_status)
+{
+    if(out_ground_trial_status) *out_ground_trial_status = 0;
     if(m_skip_all_collision)
     {
         memset(h_cpNum, 0, sizeof(h_cpNum));
@@ -8903,7 +8977,7 @@ void GIPC::filterCPFromSuperset()
     if(skip_self)
     {
         buildBVH();
-        buildCP();
+        buildCP_core(check_ground_trial, out_ground_trial_status);
         return;
     }
 
@@ -8925,12 +8999,36 @@ void GIPC::filterCPFromSuperset()
                           0);
     }
     GroundCollisionDetect();
-
+    const bool do_gt_fused = check_ground_trial && surf_vertexNum > 0 && m_ground_trial_invalid;
+    if(do_gt_fused)
     {
-        uint32_t cp_gp_buf[6];
-        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
-        memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
-        h_gpNum = cp_gp_buf[5];
+        CUDA_SAFE_CALL(cudaMemsetAsync(m_ground_trial_invalid, 0, sizeof(int), cudaStreamPerThread));
+        const int gt_threads = 256;
+        _markGroundTrialInvalid<<<(surf_vertexNum + gt_threads - 1) / gt_threads, gt_threads>>>(
+            _vertexes, _surfVerts, _groundOffset, _groundNormal,
+            _point_body_id, _ground_skip_body, _ground_body_count,
+            nullptr, nullptr, m_ground_trial_invalid, 0, surf_vertexNum);
+    }
+
+    int gd_collapse_val = 0;
+    int gt_status_val   = 0;
+    {
+        ensureHostMailbox();
+        CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        if(_gdCollapse)
+            CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        if(do_gt_fused)
+            CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[1], m_ground_trial_invalid, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        syncHostMailbox();
+        memcpy(h_cpNum, m_h_mailbox->cp_gp_buf, 5 * sizeof(uint32_t));
+        h_gpNum         = m_h_mailbox->cp_gp_buf[5];
+        gd_collapse_val = _gdCollapse ? m_h_mailbox->scalars_i[0] : 0;
+        gt_status_val   = do_gt_fused ? m_h_mailbox->scalars_i[1] : 0;
+    }
+    if(do_gt_fused && gt_status_val != 0)
+    {
+        if(out_ground_trial_status) *out_ground_trial_status = gt_status_val;
+        return;
     }
 
     while((int)h_cpNum[0] > MAX_COLLITION_PAIRS_NUM)
@@ -8976,14 +9074,19 @@ void GIPC::filterCPFromSuperset()
                               0);
         }
         GroundCollisionDetect();
-        uint32_t cp_gp_buf[6];
-        { ensureHostMailbox(); CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread)); syncHostMailbox(); std::memcpy(cp_gp_buf, m_h_mailbox->cp_gp_buf, 6 * sizeof(uint32_t)); }
-        memcpy(h_cpNum, cp_gp_buf, 5 * sizeof(uint32_t));
-        h_gpNum = cp_gp_buf[5];
+        ensureHostMailbox();
+        CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->cp_gp_buf, _cpNum, 6 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        if(_gdCollapse)
+            CUDA_SAFE_CALL(cudaMemcpyAsync(&m_h_mailbox->scalars_i[0], _gdCollapse, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        syncHostMailbox();
+        memcpy(h_cpNum, m_h_mailbox->cp_gp_buf, 5 * sizeof(uint32_t));
+        h_gpNum         = m_h_mailbox->cp_gp_buf[5];
+        gd_collapse_val = _gdCollapse ? m_h_mailbox->scalars_i[0] : 0;
     }
 
     snapshotDcdCcdPairs();
-    throwIfGroundDistanceInvalid();
+    if(h_gpNum > 0 && gd_collapse_val < 0)
+        throwIfGroundDistanceInvalid();
 }
 
 // IPC's invariant is ground distance d > 0, maintained by
@@ -10043,20 +10146,122 @@ void GIPC::buildBVH()
                        && ((m_bvh_updates_in_frame & 7) != 0)
                        && bvh_f.can_refit() && bvh_e.can_refit();
 
-    CUDA_SAFE_CALL(cudaEventRecord(m_aux_reset_event, cudaStreamPerThread));
-    CUDA_SAFE_CALL(cudaStreamWaitEvent(m_aux_stream, m_aux_reset_event, 0));
-    if(do_refit)
+    static const bool s_no_bvh_graph = [] {
+        const char* e = getenv("STIFF_BVH_GRAPH");
+        return e && e[0] == '0';
+    }();
+    static const bool s_spmv_det = (getenv("STIFF_SPMV_DET") != nullptr);
+    const bool can_graph = !s_no_bvh_graph && !s_spmv_det && !m_liquid
+                        && !bvh_f._active_idx && !bvh_e._active_idx
+                        && (bvh_f.face_number > 0) && (bvh_e.edge_number > 0)
+                        && bvh_f._scene_valid
+                        && (bvh_f._sort_tmp != nullptr) && (bvh_e._sort_tmp != nullptr)
+                        && ((int)bvh_f.face_number <= bvh_f._sort_cap)
+                        && ((int)bvh_e.edge_number <= bvh_e._sort_cap)
+                        && (!do_refit || (bvh_f.can_refit() && bvh_e.can_refit()));
+
+    if(can_graph)
     {
-        bvh_f.Refit(0);
-        bvh_e.Refit(m_aux_stream);
+        auto mix64 = [](uint64_t& h, uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        uint64_t h0 = 0x517cc1b727220a95ULL;
+        uint64_t h1 = 0x94d049bb133111ebULL;
+        auto add_ptr = [&](const void* p) {
+            uint64_t v = reinterpret_cast<uintptr_t>(p);
+            mix64(h0, v);
+            mix64(h1, v ^ 0xa0761d6478bd642fULL);
+        };
+        auto add_u64 = [&](uint64_t v) {
+            mix64(h0, v);
+            mix64(h1, v * 0x2545f4914f6cdd1dULL);
+        };
+        add_u64((uint64_t)vertexNum);
+        add_u64((uint64_t)m_has_env_offset);
+        add_ptr(_vertexes); add_ptr(d_bvh_vertexes); add_ptr(d_env_offset);
+        add_ptr(bvh_f._vertexes); add_ptr(bvh_f._faces); add_ptr(bvh_f._bvs);
+        add_ptr(bvh_f._tempLeafBox); add_ptr(bvh_f._nodes); add_ptr(bvh_f._MChash);
+        add_ptr(bvh_f._indices); add_ptr(bvh_f._meta); add_ptr(bvh_f._flags);
+        add_ptr(bvh_f._bodyId); add_ptr(bvh_f._btype); add_ptr(bvh_f._collision_skip_matrix);
+        add_ptr(bvh_f._sort_tmp); add_ptr(bvh_f._mch_alt); add_ptr(bvh_f._idx_alt);
+        add_ptr(bvh_f.m_prim_env); add_ptr(bvh_f.m_prim_localid); add_ptr(bvh_f.m_env_offset);
+        add_ptr(bvh_f.m_prim_v0); add_ptr(bvh_f.m_node_env);
+        add_u64((uint64_t)bvh_f.face_number); add_u64((uint64_t)bvh_f._collision_body_count);
+        add_ptr(bvh_e._vertexes); add_ptr(bvh_e._edges); add_ptr(bvh_e._bvs);
+        add_ptr(bvh_e._tempLeafBox); add_ptr(bvh_e._nodes); add_ptr(bvh_e._MChash);
+        add_ptr(bvh_e._indices); add_ptr(bvh_e._meta); add_ptr(bvh_e._flags);
+        add_ptr(bvh_e._bodyId); add_ptr(bvh_e._btype); add_ptr(bvh_e._collision_skip_matrix);
+        add_ptr(bvh_e._sort_tmp); add_ptr(bvh_e._mch_alt); add_ptr(bvh_e._idx_alt);
+        add_ptr(bvh_e.m_prim_env); add_ptr(bvh_e.m_prim_localid); add_ptr(bvh_e.m_env_offset);
+        add_ptr(bvh_e.m_prim_v0); add_ptr(bvh_e.m_node_env);
+        add_u64((uint64_t)bvh_e.edge_number); add_u64((uint64_t)bvh_e._collision_body_count);
+
+        cudaGraphExec_t& exec = do_refit ? m_bvh_refit_exec : m_bvh_construct_exec;
+        uint64_t*        sig  = do_refit ? m_bvh_refit_sig  : m_bvh_construct_sig;
+        if(!exec || sig[0] != h0 || sig[1] != h1)
+        {
+            if(exec)
+            {
+                CUDA_SAFE_CALL(cudaGraphExecDestroy(exec));
+                exec = nullptr;
+            }
+            if(!m_bvh_graph_stream)
+                CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_bvh_graph_stream, cudaStreamNonBlocking));
+            if(!m_bvh_aux_stream)
+                CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_bvh_aux_stream, cudaStreamNonBlocking));
+            if(!m_bvh_fork_ev)
+                CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_bvh_fork_ev, cudaEventDisableTiming));
+            if(!m_bvh_join_ev)
+                CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_bvh_join_ev, cudaEventDisableTiming));
+
+            cudaGraph_t graph = nullptr;
+            CUDA_SAFE_CALL(cudaStreamBeginCapture(m_bvh_graph_stream, cudaStreamCaptureModeThreadLocal));
+            CUDA_SAFE_CALL(cudaEventRecord(m_bvh_fork_ev, m_bvh_graph_stream));
+            CUDA_SAFE_CALL(cudaStreamWaitEvent(m_bvh_aux_stream, m_bvh_fork_ev, 0));
+            if(do_refit)
+            {
+                bvh_f.Refit(m_bvh_graph_stream);
+                bvh_e.Refit(m_bvh_aux_stream);
+            }
+            else
+            {
+                bvh_f.Construct(m_bvh_graph_stream);
+                bvh_e.Construct(m_bvh_aux_stream);
+            }
+            CUDA_SAFE_CALL(cudaEventRecord(m_bvh_join_ev, m_bvh_aux_stream));
+            CUDA_SAFE_CALL(cudaStreamWaitEvent(m_bvh_graph_stream, m_bvh_join_ev, 0));
+            CUDA_SAFE_CALL(cudaStreamEndCapture(m_bvh_graph_stream, &graph));
+            CUDA_SAFE_CALL(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            CUDA_SAFE_CALL(cudaGraphDestroy(graph));
+            sig[0] = h0;
+            sig[1] = h1;
+        }
+        CUDA_SAFE_CALL(cudaGraphLaunch(exec, cudaStreamPerThread));
+        if(!do_refit)
+        {
+            bvh_f._built_leaf_count = (int)bvh_f.face_number;
+            bvh_f._built_active_idx = nullptr;
+            bvh_e._built_leaf_count = (int)bvh_e.edge_number;
+            bvh_e._built_active_idx = nullptr;
+        }
     }
     else
     {
-        bvh_f.Construct(0);
-        bvh_e.Construct(m_aux_stream);
+        CUDA_SAFE_CALL(cudaEventRecord(m_aux_reset_event, cudaStreamPerThread));
+        CUDA_SAFE_CALL(cudaStreamWaitEvent(m_aux_stream, m_aux_reset_event, 0));
+        if(do_refit)
+        {
+            bvh_f.Refit(0);
+            bvh_e.Refit(m_aux_stream);
+        }
+        else
+        {
+            bvh_f.Construct(0);
+            bvh_e.Construct(m_aux_stream);
+        }
+        CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
+        CUDA_SAFE_CALL(cudaStreamWaitEvent(cudaStreamPerThread, m_aux_done_event, 0));
     }
-    CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
-    CUDA_SAFE_CALL(cudaStreamWaitEvent(cudaStreamPerThread, m_aux_done_event, 0));
     ++m_bvh_updates_in_frame;
 }
 
@@ -11830,11 +12035,14 @@ void GIPC::partitionContactHessian()
     gipc_global_triplet.ensure_capacity_preserve(contact_triplet_count,
                                                  2 * contact_triplet_count);
 
+    // Hash values are strictly in {0,1,2,3} (2 bits) -> 1 radix pass instead of 8.
     muda::DeviceRadixSort().SortPairs(gipc_global_triplet.block_hash_value(),
                                       gipc_global_triplet.block_sort_hash_value(),
                                       gipc_global_triplet.block_index(),
                                       gipc_global_triplet.block_sort_index(),
-                                      gipc_global_triplet.global_collision_triplet_offset);
+                                      gipc_global_triplet.global_collision_triplet_offset,
+                                      0,
+                                      2);
 
     int threadNum = 256;
 
@@ -11857,10 +12065,10 @@ void GIPC::partitionContactHessian()
     //gipc_global_triplet.d_fem_abd_contact_start_id = -1;
     //gipc_global_triplet.d_fem_fem_contact_start_id = -1;
 
-    CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.d_abd_abd_contact_start_id, -1, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.d_abd_fem_contact_start_id, -1, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.d_fem_abd_contact_start_id, -1, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemset(gipc_global_triplet.d_fem_fem_contact_start_id, -1, sizeof(int)));
+    CUDA_SAFE_CALL(cudaMemsetAsync(gipc_global_triplet.d_contact_start_block,
+                                   -1,
+                                   4 * sizeof(int),
+                                   cudaStreamPerThread));
 
     size_t shareMem = (threadNum + 1) * sizeof(int);
     LaunchCudaKernal_default(gipc_global_triplet.global_collision_triplet_offset,
@@ -11887,15 +12095,17 @@ void GIPC::partitionContactHessian()
 
     // ②-D2H: single batched copy of the 4 contiguous start-ids (block[0..3])
     // replaces 4 separate blocking D2H (each of which drains the GPU).
-    int h_csb[4];
-    CUDA_SAFE_CALL(cudaMemcpy(h_csb,
-                              gipc_global_triplet.d_abd_abd_contact_start_id,
-                              4 * sizeof(int),
-                              cudaMemcpyDeviceToHost));
-    gipc_global_triplet.h_abd_abd_contact_start_id = h_csb[0];
-    gipc_global_triplet.h_abd_fem_contact_start_id = h_csb[1];
-    gipc_global_triplet.h_fem_abd_contact_start_id = h_csb[2];
-    gipc_global_triplet.h_fem_fem_contact_start_id = h_csb[3];
+    ensureHostMailbox();
+    CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->scalars_i,
+                                   gipc_global_triplet.d_abd_abd_contact_start_id,
+                                   4 * sizeof(int),
+                                   cudaMemcpyDeviceToHost,
+                                   cudaStreamPerThread));
+    syncHostMailbox();
+    gipc_global_triplet.h_abd_abd_contact_start_id = m_h_mailbox->scalars_i[0];
+    gipc_global_triplet.h_abd_fem_contact_start_id = m_h_mailbox->scalars_i[1];
+    gipc_global_triplet.h_fem_abd_contact_start_id = m_h_mailbox->scalars_i[2];
+    gipc_global_triplet.h_fem_fem_contact_start_id = m_h_mailbox->scalars_i[3];
 
 
     if(gipc_global_triplet.h_fem_fem_contact_start_id >= 0)
@@ -11976,22 +12186,25 @@ void GIPC::partitionContactHessian()
         gipc_global_triplet.h_fem_abd_contact_start_id + gipc_global_triplet.fem_abd_contact_num;
 
     CUDA_SAFE_CALL(
-        cudaMemcpy(gipc_global_triplet.block_row_indices(),
-                   gipc_global_triplet.block_row_indices() + gipc_global_triplet.global_collision_triplet_offset,
-                   gipc_global_triplet.global_collision_triplet_offset * sizeof(int),
-                   cudaMemcpyDeviceToDevice));
+        cudaMemcpyAsync(gipc_global_triplet.block_row_indices(),
+                        gipc_global_triplet.block_row_indices() + gipc_global_triplet.global_collision_triplet_offset,
+                        gipc_global_triplet.global_collision_triplet_offset * sizeof(int),
+                        cudaMemcpyDeviceToDevice,
+                        cudaStreamPerThread));
 
     CUDA_SAFE_CALL(
-        cudaMemcpy(gipc_global_triplet.block_col_indices(),
-                   gipc_global_triplet.block_col_indices() + gipc_global_triplet.global_collision_triplet_offset,
-                   gipc_global_triplet.global_collision_triplet_offset * sizeof(int),
-                   cudaMemcpyDeviceToDevice));
+        cudaMemcpyAsync(gipc_global_triplet.block_col_indices(),
+                        gipc_global_triplet.block_col_indices() + gipc_global_triplet.global_collision_triplet_offset,
+                        gipc_global_triplet.global_collision_triplet_offset * sizeof(int),
+                        cudaMemcpyDeviceToDevice,
+                        cudaStreamPerThread));
 
-    CUDA_SAFE_CALL(cudaMemcpy(
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
         gipc_global_triplet.block_values(),
         gipc_global_triplet.block_values() + gipc_global_triplet.global_collision_triplet_offset,
         gipc_global_triplet.global_collision_triplet_offset * sizeof(Eigen::Matrix3d),
-        cudaMemcpyDeviceToDevice));
+        cudaMemcpyDeviceToDevice,
+        cudaStreamPerThread));
 }
 
 static void _dbg_ksum_comm(const char* name, const void* dptr, size_t nbytes);  // [4.3 fwd]
@@ -12307,7 +12520,7 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         int bs = 256, gs = (vertexNum + bs - 1) / bs;
         _gfxToGrad<<<gs, bs>>>(contact_grads, g_grad_binned, vertexNum);
     }
-    else
+    else if(m_liquid != nullptr)
     {
         set_gbin_direct(nullptr);
     }
@@ -12358,11 +12571,44 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
     gipc_global_triplet.global_collision_triplet_offset =
         gipc_global_triplet.global_triplet_offset;
 
-    //CUDA_SAFE_CALL(cudaDeviceSynchronize());
-    gipc_global_triplet.update_hash_value(abd_fem_count_info.abd_point_num);
-    //CUDA_SAFE_CALL(cudaDeviceSynchronize());
-    partitionContactHessian();
-    //CUDA_SAFE_CALL(cudaDeviceSynchronize());
+    // [v0.9.3] Pure-ABD or Pure-FEM scenes have a single contact partition class
+    // (all ABD-ABD when fem_point_num==0, all FEM-FEM when abd_point_num==0).
+    // Bypass _set_hash_value + 8-pass DeviceRadixSort + _reorder_triplets +
+    // _partition_collision_triplets + 4x D2H/D2D sync copies completely.
+    const bool single_domain_contacts =
+        !m_liquid && !s_det_grad
+        && (abd_fem_count_info.fem_point_num == 0 || abd_fem_count_info.abd_point_num == 0);
+    if(single_domain_contacts)
+    {
+        const int n_col = gipc_global_triplet.global_collision_triplet_offset;
+        if(abd_fem_count_info.fem_point_num == 0)
+        {
+            gipc_global_triplet.abd_abd_contact_num        = n_col;
+            gipc_global_triplet.fem_fem_contact_num        = 0;
+            gipc_global_triplet.abd_fem_contact_num        = 0;
+            gipc_global_triplet.fem_abd_contact_num        = 0;
+            gipc_global_triplet.h_fem_fem_contact_start_id = 0;
+            gipc_global_triplet.h_abd_fem_contact_start_id = 0;
+            gipc_global_triplet.h_fem_abd_contact_start_id = 0;
+            gipc_global_triplet.h_abd_abd_contact_start_id = 0;
+        }
+        else
+        {
+            gipc_global_triplet.fem_fem_contact_num        = n_col;
+            gipc_global_triplet.abd_fem_contact_num        = 0;
+            gipc_global_triplet.fem_abd_contact_num        = 0;
+            gipc_global_triplet.abd_abd_contact_num        = 0;
+            gipc_global_triplet.h_fem_fem_contact_start_id = 0;
+            gipc_global_triplet.h_abd_fem_contact_start_id = n_col;
+            gipc_global_triplet.h_fem_abd_contact_start_id = n_col;
+            gipc_global_triplet.h_abd_abd_contact_start_id = n_col;
+        }
+    }
+    else
+    {
+        gipc_global_triplet.update_hash_value(abd_fem_count_info.abd_point_num);
+        partitionContactHessian();
+    }
 
 
     int abd_dofs = abd_fem_count_info.abd_body_num * 4;
@@ -14486,13 +14732,33 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
 
     bool rehash = true;
 
-    if(!use_ls_superset)
-    { _LsSplitTimer _tb(&g_aud_ls_bvh_ms); buildBVH(); }
-
-    int ground_trial_backtracks = 0;
-    int ground_trial_status = groundTrialStatus(nullptr, 0);
+    int  ground_trial_backtracks = 0;
+    int  ground_trial_status     = 0;
+    bool cp_already_built        = false;
+    if(!s_force_ccd_sanity && !s_validate_superset && !m_perenv_bvh)
+    {
+        // [v0.9.3] Fuse trial-0 buildBVH + buildCP/filterSuperset + groundTrialStatus
+        // into ONE single syncHostMailbox() instead of three separate host stalls.
+        if(!use_ls_superset)
+        {
+            { _LsSplitTimer _tb(&g_aud_ls_bvh_ms); buildBVH(); }
+            { _LsSplitTimer _tc(&g_aud_ls_cp_ms); buildCP_core(true, &ground_trial_status); }
+        }
+        else
+        {
+            { _LsSplitTimer _tc(&g_aud_ls_cp_ms); filterCPFromSuperset_core(true, &ground_trial_status); }
+        }
+        cp_already_built = (ground_trial_status == 0);
+    }
+    else
+    {
+        if(!use_ls_superset)
+        { _LsSplitTimer _tb(&g_aud_ls_bvh_ms); buildBVH(); }
+        ground_trial_status = groundTrialStatus(nullptr, 0);
+    }
     while(ground_trial_status != 0 && ground_trial_backtracks < line_search_budget)
     {
+        cp_already_built = false;
         alpha *= 0.5;
         ++ground_trial_backtracks;
         { _LsSplitTimer _ts(&g_aud_ls_step_ms); step_forward(TetMesh, alpha, false); }
@@ -14512,6 +14778,7 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
 
     while(checkInterset && isIntersected(TetMesh))
     {
+        cp_already_built = false;
         if(numOfIntersect >= line_search_budget)
         {
             // After `line_search_budget` halvings the trial state is numerically
@@ -14533,6 +14800,7 @@ bool GIPC::lineSearch(device_TetraData& TetMesh, double& alpha, const double& cf
         //break;
     }
 
+    if(!cp_already_built)
     { _LsSplitTimer _tc(&g_aud_ls_cp_ms); run_ls_cp(); }
 
     double testingE = 0.0;

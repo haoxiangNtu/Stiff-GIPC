@@ -11,6 +11,45 @@ class LinearSystemContext;
 namespace gipc
 {
 class GlobalLinearSystem;
+
+// [v0.9.3] Plain POD descriptor for single-kernel cooperative grid-group persistent PCG
+// fusing RBK SpMV + x/r update + MAS (BuildR / Schwarz+clearCoarseR / CollectZ) + ABD + Diag3.
+struct CoopPcgDesc
+{
+    int                    total_dofs       = 0;
+    const Eigen::Matrix3d* vals             = nullptr;
+    const int*             rows             = nullptr;
+    const int*             cols             = nullptr;
+    int                    n_trip           = 0;
+
+    // Optional ABD local preconditioner slice [abd_dof_offset, abd_dof_offset + abd_bodies*12)
+    int                    abd_dof_offset   = 0;
+    int                    abd_bodies       = 0;
+    const Matrix12x12*     abd_inv_diag     = nullptr;
+    const double*          abd_coupled_inv  = nullptr;
+
+    // Optional MAS local preconditioner slice [fem_dof_offset, fem_dof_offset + mas_total_nodes*3)
+    int                    fem_dof_offset   = 0;
+    int                    mas_total_nodes  = 0;
+    int                    mas_total_map    = 0;
+    int                    mas_total_clust  = 0;
+    int                    mas_cluster_cap  = 0;
+    int                    mas_levelnum     = 0;
+    const void*            mas_pred         = nullptr;  // const __GEIGEN__::MasMatrixSymf*
+    void*                  mas_mR           = nullptr;  // Eigen::Vector3f*
+    void*                  mas_mZ           = nullptr;  // float3*
+    const int*             mas_going_next   = nullptr;
+    const int*             mas_prefix_orig  = nullptr;
+    const unsigned int*    mas_fine_msk     = nullptr;
+    const int*             mas_part_to_real = nullptr;
+    const int*             mas_real_to_part = nullptr;
+    const void*            mas_coarse_table = nullptr;  // const __GEIGEN__::itable*
+
+    // Optional Global Diag3 fallback for any 3-DoF blocks not covered by ABD or MAS
+    const Matrix3x3*       diag_inv3        = nullptr;
+    int                    diag_blocks      = 0;
+    bool                   has_diag_tail    = false;
+};
 class DiagonalSubsystem;
 class LocalPreconditioner;
 class GlobalPreconditioner;
@@ -37,6 +76,8 @@ class IPreconditioner
     virtual void arm_scalar_dot(double* /*partials*/, bool /*subtract_old*/) {}
     virtual uint64_t graph_hash() const { return 0ULL; }
     virtual bool get_small_abd_ptrs(int& n_bodies, const Matrix12x12*& inv_diag, const double*& coupled_inv) const { return false; }
+    virtual bool get_diag3_ptrs(const Matrix3x3*& inv_diag3, int& n_blocks) const { return false; }
+    virtual bool get_mas_coop_ptrs(CoopPcgDesc& out) const { return false; }
     // [pcg-graph] whether apply() is CUDA-graph-capturable (no stream sync / alloc
     // inside). Conservative default false — MAS and unknown preconditioners keep
     // the PCG graph OFF (capture of a syncing apply throws

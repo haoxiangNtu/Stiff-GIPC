@@ -34,6 +34,7 @@ class MAS_Preconditioner : public LocalPreconditioner
         m_sd_subtract_old = subtract_old;
     }
     uint64_t graph_hash() const override;
+    bool get_mas_coop_ptrs(CoopPcgDesc& out) const override;
     double*            masses;
     uint32_t*          cpNum;
     double*            m_scalar_partials = nullptr;

@@ -165,7 +165,7 @@ def main():
         joint_strength_ratio=100.0, revolute_driving_strength_ratio=100.0,
         semi_implicit_enabled=True, semi_implicit_beta_tol=5e-2,
         semi_implicit_min_iter=1, newton_tol=5e-2,
-        preconditioner_type=0, ground_offset=-0.5,
+        preconditioner_type=1, ground_offset=-0.5,
         assets_dir=ASSETS_DIR,
     )
     # CCD buffer scale (default 6, bumped to 64 for FEM_BLOBAL aggressive

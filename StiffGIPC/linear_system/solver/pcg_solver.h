@@ -31,7 +31,9 @@ class PCGSolver : public IterativeSolver
     DeviceDenseVector z;   // preconditioned residual
     DeviceDenseVector r;   // residual
     DeviceDenseVector p;   // search direction
-    DeviceDenseVector Ap;  // A*p
+    DeviceDenseVector Ap;      // A*p (slot 0)
+    DeviceDenseVector Ap_alt;  // A*p (slot 1, ping-pong for cooperative persistent PCG)
+    double*           m_d_coop_scalars = nullptr; // [4]: pAp0, pAp1, rz_new0, rz_new1
 
     // Device-side scalars to keep alpha/beta/rz/dot_res off the host hot path.
     // Each PCG iter previously synced to host twice (one cudaMemcpy per dot

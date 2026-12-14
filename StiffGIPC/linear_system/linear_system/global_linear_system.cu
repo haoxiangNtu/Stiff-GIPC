@@ -517,6 +517,63 @@ bool GlobalLinearSystem::try_get_small_abd_pcg(SizeT                   total_dof
     return n_trip > 0 && n_trip <= 1536;
 }
 
+bool GlobalLinearSystem::try_get_coop_pcg(SizeT total_dofs, CoopPcgDesc& out) const
+{
+    out = CoopPcgDesc{};
+    if(m_s4_active || m_spmv_live_blocks > 0 || !gipc_global_triplet || total_dofs < 12 || (total_dofs % 3) != 0)
+        return false;
+    out.total_dofs = (int)total_dofs;
+    out.vals       = gipc_global_triplet->block_values();
+    out.rows       = gipc_global_triplet->block_row_indices();
+    out.cols       = gipc_global_triplet->block_col_indices();
+    out.n_trip     = (m_spmv_triplets >= 0) ? m_spmv_triplets : gipc_global_triplet->h_unique_key_number;
+    if(!out.vals || !out.rows || !out.cols || out.n_trip <= 0)
+        return false;
+
+    SizeT local_covered = 0;
+    for(const auto& p : m_local_preconditioners)
+    {
+        if(!p || !p->m_subsystem)
+            continue;
+        const SizeT sub_dofs = p->m_subsystem->right_hand_side_dof();
+        if(sub_dofs == 0)
+            continue;
+        int n_bodies = 0;
+        const Matrix12x12* invd = nullptr;
+        const double*      cinv = nullptr;
+        if(p->get_small_abd_ptrs(n_bodies, invd, cinv))
+        {
+            if(out.abd_bodies > 0 || (SizeT)n_bodies * 12 != sub_dofs)
+                return false;
+            out.abd_dof_offset  = (int)p->m_subsystem->dof_offset()[0];
+            out.abd_bodies      = n_bodies;
+            out.abd_inv_diag    = invd;
+            out.abd_coupled_inv = cinv;
+            local_covered += sub_dofs;
+        }
+        else if(p->get_mas_coop_ptrs(out))
+        {
+            if((SizeT)out.mas_total_nodes * 3 != sub_dofs)
+                return false;
+            local_covered += sub_dofs;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    if(local_covered < total_dofs)
+    {
+        if(!m_global_preconditioner
+           || !m_global_preconditioner->get_diag3_ptrs(out.diag_inv3, out.diag_blocks)
+           || (SizeT)out.diag_blocks * 3 < total_dofs)
+            return false;
+        out.has_diag_tail = true;
+    }
+    return true;
+}
+
 gipc::SizeT GlobalLinearSystem::flush_pending_iters()
 {
     return m_solver ? m_solver->flush_pending_iters() : 0;

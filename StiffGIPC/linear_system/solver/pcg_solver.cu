@@ -1,4 +1,6 @@
 #include <linear_system/solver/pcg_solver.h>
+#include <cooperative_groups.h>
+#include <MASPreconditioner.cuh>
 #include <gipc/utils/symbol_cache.h>  // [nv-port 6]
 #include <linear_system/linear_system/global_linear_system.h>   // [P3] system_ptr()->m_s4_*
 #include <linear_system/utils/binned_reduce.cuh>                // [P3] exact per-env dot
@@ -667,6 +669,721 @@ static __device__ __forceinline__ void _smem_apply_abd_precond(const double*    
     }
 }
 
+
+// =============================================================================
+// [v0.9.3] Single-Kernel Persistent Cooperative Grid-Group Fused PCG + MAS + ABD
+// Executes the ENTIRE PCG iteration loop (SpMV + p·Ap + x/r update + MAS
+// BuildR/Schwarz(self-clear coarse R)/CollectZ + ABD 12x12/coupled + Diag3 +
+// r·z + convergence + p update) inside ONE cudaLaunchCooperativeKernel launch
+// using cooperative_groups::this_grid().sync().
+// Eliminates CUDA Graph launch overhead, inter-kernel node transitions, per-iter
+// Ap memset, per-iter MAS mR memset, and separate dot combine kernels.
+// Register-only segmented SpMV and self-clearing Schwarz patterns inspired by
+// Apache-2.0 upstream NVIDIA PR #516 / libuipc.
+// =============================================================================
+static __device__ __forceinline__ void _coop_warp_seg_sum3(
+    double& vx, double& vy, double& vz, int is_head, int lane_id)
+{
+    const unsigned int head_mask = __ballot_sync(0xffffffffu, is_head != 0);
+    const unsigned int next_mask = head_mask & (~((1u << (lane_id + 1)) - 1u));
+    const int          last_lane = next_mask ? (__ffs(next_mask) - 2) : 31;
+#pragma unroll
+    for(int off = 1; off < 32; off <<= 1)
+    {
+        const double ox = __shfl_down_sync(0xffffffffu, vx, off);
+        const double oy = __shfl_down_sync(0xffffffffu, vy, off);
+        const double oz = __shfl_down_sync(0xffffffffu, vz, off);
+        if(lane_id + off <= last_lane)
+        {
+            vx += ox;
+            vy += oy;
+            vz += oz;
+        }
+    }
+}
+
+static __device__ __forceinline__ double _coop_block_sum256(double v, double* sm_red)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for(int off = 16; off > 0; off >>= 1)
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    if(lane == 0)
+        sm_red[warp] = v;
+    __syncthreads();
+    double tot = 0.0;
+    if(warp == 0)
+    {
+        tot = (lane < 8) ? sm_red[lane] : 0.0;
+#pragma unroll
+        for(int off = 4; off > 0; off >>= 1)
+            tot += __shfl_down_sync(0xffffffffu, tot, off);
+    }
+    return tot;
+}
+
+static __device__ __forceinline__ void _coop_mas_build_R(
+    const gipc::CoopPcgDesc& desc,
+    double* __restrict__     x,
+    const double* __restrict__ p,
+    double* __restrict__     r,
+    const double* __restrict__ Ap_cur,
+    double                   alpha,
+    bool                     do_xr_update,
+    float*                   sm_res,     // [256 * 3]
+    int*                     sm_prefix)  // [16]
+{
+    constexpr int kBank = 16;
+    const int total_map = desc.mas_total_map;
+    const int levelNum  = desc.mas_levelnum;
+    const int fem_off   = desc.fem_dof_offset;
+    Eigen::Vector3f*    mas_mR = static_cast<Eigen::Vector3f*>(desc.mas_mR);
+    const int*          goingNext    = desc.mas_going_next;
+    const int*          prefixOrigin = desc.mas_prefix_orig;
+    const unsigned int* fineMsk      = desc.mas_fine_msk;
+    const int*          partToReal   = desc.mas_part_to_real;
+
+    const int laneId      = threadIdx.x & (kBank - 1);
+    const int localWarpId = threadIdx.x >> 4;
+    const int tile_stride = gridDim.x * 256;
+
+    for(int base = blockIdx.x * 256; base < total_map; base += tile_stride)
+    {
+        const int  pdx     = base + threadIdx.x;
+        const bool inRange = (pdx < total_map);
+        const int  gwarpId = pdx >> 4;
+
+        int   idx = inRange ? partToReal[pdx] : -1;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+
+        if(idx >= 0)
+        {
+            const int d0 = fem_off + idx * 3;
+            if(do_xr_update)
+            {
+                const double rn0 = fma(-alpha, Ap_cur[d0 + 0], r[d0 + 0]);
+                const double rn1 = fma(-alpha, Ap_cur[d0 + 1], r[d0 + 1]);
+                const double rn2 = fma(-alpha, Ap_cur[d0 + 2], r[d0 + 2]);
+                x[d0 + 0] = fma(alpha, p[d0 + 0], x[d0 + 0]);
+                x[d0 + 1] = fma(alpha, p[d0 + 1], x[d0 + 1]);
+                x[d0 + 2] = fma(alpha, p[d0 + 2], x[d0 + 2]);
+                r[d0 + 0] = rn0;
+                r[d0 + 1] = rn1;
+                r[d0 + 2] = rn2;
+                r0 = (float)rn0;
+                r1 = (float)rn1;
+                r2 = (float)rn2;
+            }
+            else
+            {
+                r0 = (float)r[d0 + 0];
+                r1 = (float)r[d0 + 1];
+                r2 = (float)r[d0 + 2];
+            }
+        }
+
+        if(inRange)
+        {
+            mas_mR[pdx][0] = r0;
+            mas_mR[pdx][1] = r1;
+            mas_mR[pdx][2] = r2;
+        }
+
+        const unsigned int activeMsk = __ballot_sync(0xffffffffu, idx >= 0);
+        if(laneId == 0)
+            sm_prefix[localWarpId] = inRange ? prefixOrigin[gwarpId] : 1;
+        __syncwarp();
+
+        const bool warpTree = __all_sync(0xffffffffu, sm_prefix[localWarpId] == 1);
+        if(warpTree)
+        {
+            const unsigned int interval = (kBank - 1) - laneId;
+#pragma unroll
+            for(int iter = 1; iter < kBank; iter <<= 1)
+            {
+                const float tx = __shfl_down_sync(0xffffffffu, r0, iter);
+                const float ty = __shfl_down_sync(0xffffffffu, r1, iter);
+                const float tz = __shfl_down_sync(0xffffffffu, r2, iter);
+                if(interval >= (unsigned int)iter)
+                {
+                    r0 += tx;
+                    r1 += ty;
+                    r2 += tz;
+                }
+            }
+            if(laneId == 0 && idx >= 0)
+            {
+                int cur = idx;
+                for(int lvl = 1; lvl < levelNum; ++lvl)
+                {
+                    cur = goingNext[cur];
+                    atomicAdd(&mas_mR[cur][0], r0);
+                    atomicAdd(&mas_mR[cur][1], r1);
+                    atomicAdd(&mas_mR[cur][2], r2);
+                }
+            }
+        }
+        else if(idx >= 0)
+        {
+            const unsigned int connectMsk = fineMsk[idx];
+            sm_res[threadIdx.x]       = r0;
+            sm_res[threadIdx.x + 256] = r1;
+            sm_res[threadIdx.x + 512] = r2;
+            __syncwarp(activeMsk);
+
+            const unsigned int lt_mask = (1u << laneId) - 1u;
+            if(__popc(connectMsk & lt_mask) == 0)
+            {
+                float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                const int b0 = localWarpId * kBank;
+                for(unsigned int m = connectMsk; m; m &= (m - 1u))
+                {
+                    const int l = __ffs(m) - 1;
+                    sx += sm_res[b0 + l];
+                    sy += sm_res[b0 + l + 256];
+                    sz += sm_res[b0 + l + 512];
+                }
+                int cur = idx;
+                for(int lvl = 1; lvl < levelNum; ++lvl)
+                {
+                    cur = goingNext[cur];
+                    atomicAdd(&mas_mR[cur][0], sx);
+                    atomicAdd(&mas_mR[cur][1], sy);
+                    atomicAdd(&mas_mR[cur][2], sz);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+static __device__ __forceinline__ void _coop_mas_schwarz_clearR(
+    const gipc::CoopPcgDesc& desc,
+    float (*sm_mR)[3])
+{
+    constexpr int kBank = 16;
+    const __GEIGEN__::MasMatrixSymf* Pred =
+        static_cast<const __GEIGEN__::MasMatrixSymf*>(desc.mas_pred);
+    Eigen::Vector3f* mas_mR = static_cast<Eigen::Vector3f*>(desc.mas_mR);
+    Precision_T3*    mas_mZ = static_cast<Precision_T3*>(desc.mas_mZ);
+
+    const int clusterCount = desc.mas_total_clust;
+    const int coarseBegin  = desc.mas_total_map;
+    const int matrixCount  = clusterCount >> 4;
+    const int localRow     = threadIdx.x >> 4;
+    const int localCol     = threadIdx.x & 15;
+    const unsigned int interval = 15u - (unsigned int)localCol;
+    const bool upper = (localCol >= localRow);
+    const int  symIdx = upper
+                            ? (kBank * localRow - localRow * (localRow + 1) / 2 + localCol)
+                            : (kBank * localCol - localCol * (localCol + 1) / 2 + localRow);
+
+    for(int c = blockIdx.x; c < matrixCount; c += gridDim.x)
+    {
+        if(threadIdx.x < kBank)
+        {
+            const int node = (c << 4) + threadIdx.x;
+            const Eigen::Vector3f v = mas_mR[node];
+            sm_mR[threadIdx.x][0] = v[0];
+            sm_mR[threadIdx.x][1] = v[1];
+            sm_mR[threadIdx.x][2] = v[2];
+        }
+        __syncthreads();
+
+        // Self-clear coarse residual slots immediately after SMEM load (eliminates per-iter memset!)
+        if(threadIdx.x < kBank)
+        {
+            const int node = (c << 4) + threadIdx.x;
+            if(node >= coarseBegin)
+            {
+                mas_mR[node][0] = 0.0f;
+                mas_mR[node][1] = 0.0f;
+                mas_mR[node][2] = 0.0f;
+            }
+        }
+
+        const Eigen::Vector3f inp(sm_mR[localCol][0], sm_mR[localCol][1], sm_mR[localCol][2]);
+        const Eigen::Matrix3f& M = Pred[c].M[symIdx];
+        Eigen::Vector3f rd; if(upper) rd = M * inp; else rd = M.transpose() * inp;
+
+#pragma unroll
+        for(int off = 1; off < kBank; off <<= 1)
+        {
+            const float x = __shfl_down_sync(0xffffffffu, rd[0], off);
+            const float y = __shfl_down_sync(0xffffffffu, rd[1], off);
+            const float z = __shfl_down_sync(0xffffffffu, rd[2], off);
+            if(interval >= (unsigned int)off)
+            {
+                rd[0] += x;
+                rd[1] += y;
+                rd[2] += z;
+            }
+        }
+
+        if(localCol == 0)
+        {
+            const int row = (c << 4) + localRow;
+            mas_mZ[row] = make_float3(rd[0], rd[1], rd[2]);
+        }
+        __syncthreads();
+    }
+}
+
+static __device__ __forceinline__ double _coop_mas_collect_Z_dot(
+    const gipc::CoopPcgDesc& desc,
+    const double* __restrict__ r,
+    double* __restrict__       z)
+{
+    const Precision_T3*       mas_mZ     = static_cast<const Precision_T3*>(desc.mas_mZ);
+    const __GEIGEN__::itable* coarseTab  = static_cast<const __GEIGEN__::itable*>(desc.mas_coarse_table);
+    const int*                realToPart = desc.mas_real_to_part;
+    const int                 levelnum   = desc.mas_levelnum;
+    const int                 numNodes   = desc.mas_total_nodes;
+    const int                 fem_off    = desc.fem_dof_offset;
+    const int                 stride     = gridDim.x * 256;
+
+    double dot_acc = 0.0;
+    for(int idx = blockIdx.x * 256 + threadIdx.x; idx < numNodes; idx += stride)
+    {
+        const int rdx = realToPart[idx];
+        float cx = mas_mZ[rdx].x;
+        float cy = mas_mZ[rdx].y;
+        float cz = mas_mZ[rdx].z;
+        const int* tptr = coarseTab[idx].index;
+        for(int l = 1; l < levelnum; ++l)
+        {
+            const int now = tptr[l - 1];
+            cx += mas_mZ[now].x;
+            cy += mas_mZ[now].y;
+            cz += mas_mZ[now].z;
+        }
+        const double zx = (double)cx;
+        const double zy = (double)cy;
+        const double zz = (double)cz;
+        const int d0 = fem_off + idx * 3;
+        z[d0 + 0] = zx;
+        z[d0 + 1] = zy;
+        z[d0 + 2] = zz;
+        dot_acc = fma(r[d0 + 0], zx, fma(r[d0 + 1], zy, fma(r[d0 + 2], zz, dot_acc)));
+    }
+    return dot_acc;
+}
+
+static __device__ __forceinline__ double _coop_abd_block12_fused(
+    const gipc::CoopPcgDesc&   desc,
+    double* __restrict__       x,
+    const double* __restrict__ p,
+    double* __restrict__       r,
+    const double* __restrict__ Ap_cur,
+    double* __restrict__       z,
+    double                     alpha,
+    bool                       do_xr_update)
+{
+    // 1 warp (32 threads) per 12-DoF ABD body; lanes 0..11 own rows 0..11.
+    const int total_warps = gridDim.x * 8;
+    const int gwarp       = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane        = threadIdx.x & 31;
+    const int off0        = desc.abd_dof_offset;
+    double    dot_acc     = 0.0;
+
+    for(int b = gwarp; b < desc.abd_bodies; b += total_warps)
+    {
+        double rv = 0.0;
+        const int i = off0 + b * 12 + lane;
+        if(lane < 12)
+        {
+            if(do_xr_update)
+            {
+                x[i] = fma(alpha, p[i], x[i]);
+                rv   = fma(-alpha, Ap_cur[i], r[i]);
+                r[i] = rv;
+            }
+            else
+            {
+                rv = r[i];
+            }
+        }
+        const double* M = desc.abd_inv_diag[b].data();
+        double zv = 0.0;
+#pragma unroll
+        for(int col = 0; col < 12; ++col)
+        {
+            const double rc = __shfl_sync(0xffffffffu, rv, col);
+            if(lane < 12)
+                zv = fma(M[col * 12 + lane], rc, zv);
+        }
+        if(lane < 12)
+        {
+            z[i] = zv;
+            dot_acc = fma(rv, zv, dot_acc);
+        }
+    }
+    return dot_acc;
+}
+
+static __device__ __forceinline__ double _coop_diag3_tail_fused(
+    const gipc::CoopPcgDesc&   desc,
+    double* __restrict__       x,
+    const double* __restrict__ p,
+    double* __restrict__       r,
+    const double* __restrict__ Ap_cur,
+    double* __restrict__       z,
+    double                     alpha,
+    bool                       do_xr_update)
+{
+    const int n_blocks  = desc.total_dofs / 3;
+    const int abd_b0    = desc.abd_dof_offset / 3;
+    const int abd_b1    = abd_b0 + desc.abd_bodies * 4;
+    const int fem_b0    = desc.fem_dof_offset / 3;
+    const int fem_b1    = fem_b0 + desc.mas_total_nodes;
+    const int stride    = gridDim.x * 256;
+    double    dot_acc   = 0.0;
+
+    for(int blk = blockIdx.x * 256 + threadIdx.x; blk < n_blocks; blk += stride)
+    {
+        if((desc.abd_bodies > 0 && blk >= abd_b0 && blk < abd_b1)
+           || (desc.mas_total_nodes > 0 && blk >= fem_b0 && blk < fem_b1))
+            continue;
+        const int d0 = blk * 3;
+        double r0, r1, r2;
+        if(do_xr_update)
+        {
+            x[d0 + 0] = fma(alpha, p[d0 + 0], x[d0 + 0]);
+            x[d0 + 1] = fma(alpha, p[d0 + 1], x[d0 + 1]);
+            x[d0 + 2] = fma(alpha, p[d0 + 2], x[d0 + 2]);
+            r0 = fma(-alpha, Ap_cur[d0 + 0], r[d0 + 0]);
+            r1 = fma(-alpha, Ap_cur[d0 + 1], r[d0 + 1]);
+            r2 = fma(-alpha, Ap_cur[d0 + 2], r[d0 + 2]);
+            r[d0 + 0] = r0;
+            r[d0 + 1] = r1;
+            r[d0 + 2] = r2;
+        }
+        else
+        {
+            r0 = r[d0 + 0];
+            r1 = r[d0 + 1];
+            r2 = r[d0 + 2];
+        }
+        const gipc::Matrix3x3 D = desc.diag_inv3[blk];
+        const double z0 = D(0, 0) * r0 + D(0, 1) * r1 + D(0, 2) * r2;
+        const double z1 = D(1, 0) * r0 + D(1, 1) * r1 + D(1, 2) * r2;
+        const double z2 = D(2, 0) * r0 + D(2, 1) * r1 + D(2, 2) * r2;
+        z[d0 + 0] = z0;
+        z[d0 + 1] = z1;
+        z[d0 + 2] = z2;
+        dot_acc = fma(r0, z0, fma(r1, z1, fma(r2, z2, dot_acc)));
+    }
+    return dot_acc;
+}
+
+template <bool T_MAS, bool T_ABD, bool T_DIAG>
+static __global__ void __launch_bounds__(256, 4) _pcg_coop_persistent_k(
+    gipc::CoopPcgDesc                desc,
+    double* __restrict__             x,
+    const double* __restrict__       b,
+    double* __restrict__             r,
+    double* __restrict__             z,
+    double* __restrict__             p,
+    double* __restrict__             Ap0,
+    double* __restrict__             Ap1,
+    double* __restrict__             scalars,     // [4]: pAp0, pAp1, rz_new0, rz_new1
+    double                           pcg_tol,
+    int                              max_iter,
+    unsigned long long* __restrict__ dst_mapped)
+{
+    namespace cg = cooperative_groups;
+    cg::grid_group grid = cg::this_grid();
+
+    __shared__ union
+    {
+        struct
+        {
+            float res[256 * 3];
+            int   prefix[16];
+        } mas_r;
+        float  mas_schwarz_mR[16][3];
+        double red[8];
+    } smem;
+
+    const int n         = desc.total_dofs;
+    const int n_trip    = desc.n_trip;
+    const int gtid      = blockIdx.x * 256 + threadIdx.x;
+    const int gstride   = gridDim.x * 256;
+    const int lane_id   = threadIdx.x & 31;
+    constexpr bool has_mas  = T_MAS;
+    constexpr bool has_abd  = T_ABD;
+    constexpr bool has_diag = T_DIAG;
+    const bool     abd_coup = (T_ABD && desc.abd_coupled_inv != nullptr);
+
+    // ---- Phase 0: Initialize x=0, r=b, Ap0=Ap1=0, coarse mas_mR=0, scalars=0 ----
+    for(int i = gtid; i < n; i += gstride)
+    {
+        x[i]   = 0.0;
+        r[i]   = b[i];
+        Ap0[i] = 0.0;
+        Ap1[i] = 0.0;
+    }
+    if constexpr(has_mas)
+    {
+        Eigen::Vector3f* mas_mR = static_cast<Eigen::Vector3f*>(desc.mas_mR);
+        for(int c = desc.mas_total_map + gtid; c < desc.mas_total_clust; c += gstride)
+        {
+            mas_mR[c][0] = 0.0f;
+            mas_mR[c][1] = 0.0f;
+            mas_mR[c][2] = 0.0f;
+        }
+    }
+    if(gtid < 4)
+        scalars[gtid] = 0.0;
+    grid.sync();
+
+    // ---- Initial Precondition: z = M^{-1} r, rz0 = r · z -> scalars[2] ----
+    double dot0 = 0.0;
+    if constexpr(has_mas)
+        _coop_mas_build_R(desc, x, p, r, Ap0, 0.0, false, smem.mas_r.res, smem.mas_r.prefix);
+    if(T_ABD && !abd_coup)
+        dot0 += _coop_abd_block12_fused(desc, x, p, r, Ap0, z, 0.0, false);
+    if constexpr(has_diag)
+        dot0 += _coop_diag3_tail_fused(desc, x, p, r, Ap0, z, 0.0, false);
+    if((has_abd && !abd_coup) || has_diag)
+    {
+        __syncthreads();
+        const double bs = _coop_block_sum256(dot0, smem.red);
+        if(threadIdx.x == 0 && bs != 0.0)
+            atomicAdd(&scalars[2], bs);
+    }
+    if constexpr(has_mas)
+    {
+        grid.sync();
+        _coop_mas_schwarz_clearR(desc, smem.mas_schwarz_mR);
+        grid.sync();
+        const double d_mas = _coop_mas_collect_Z_dot(desc, r, z);
+        const double bs    = _coop_block_sum256(d_mas, smem.red);
+        if(threadIdx.x == 0 && bs != 0.0)
+            atomicAdd(&scalars[2], bs);
+    }
+    if(abd_coup)
+    {
+        const int D = desc.abd_bodies * 12;
+        const int off0 = desc.abd_dof_offset;
+        const int gwarp = blockIdx.x * 8 + (threadIdx.x >> 5);
+        const int total_warps = gridDim.x * 8;
+        double d_c = 0.0;
+        for(int row = gwarp; row < D; row += total_warps)
+        {
+            const double* rp = desc.abd_coupled_inv + (size_t)row * D;
+            double s = 0.0;
+            for(int j = lane_id; j < D; j += 32)
+                s = fma(rp[j], r[off0 + j], s);
+#pragma unroll
+            for(int off = 16; off > 0; off >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, off);
+            if(lane_id == 0)
+            {
+                z[off0 + row] = s;
+                d_c = fma(r[off0 + row], s, d_c);
+            }
+        }
+        const double bs = _coop_block_sum256(d_c, smem.red);
+        if(threadIdx.x == 0 && bs != 0.0)
+            atomicAdd(&scalars[2], bs);
+    }
+    grid.sync();
+
+    const double rz0 = scalars[2];
+    double       rz  = rz0;
+    unsigned long long k_done = 1ULL;
+
+    if(isfinite(rz0) && fabs(rz0) > 0.0)
+    {
+        const double rz_thresh = pcg_tol * fabs(rz0);
+        for(int i = gtid; i < n; i += gstride)
+            p[i] = z[i];
+        if(gtid == 0)
+        {
+            scalars[2] = 0.0;
+            scalars[3] = 0.0;
+        }
+        grid.sync();
+
+        for(int k = 1; k < max_iter; ++k)
+        {
+            const int s  = k & 1;
+            const int ns = s ^ 1;
+            double* __restrict__ Ap_cur = (s == 0) ? Ap0 : Ap1;
+            double* __restrict__ Ap_nxt = (s == 0) ? Ap1 : Ap0;
+
+            // ---- Stage 1: Grid-stride RBK Sym SpMV + p·Ap + clear Ap_nxt/pAp_nxt/rz_nxt ----
+            double pAp_local = 0.0;
+            for(int base = blockIdx.x * 256; base < n_trip; base += gstride)
+            {
+                if((base + (threadIdx.x & ~31)) >= n_trip)
+                    break;
+                const int  idx   = base + threadIdx.x;
+                const bool valid = (idx < n_trip);
+
+                int    i = -1, prev_i = -1;
+                double vx = 0.0, vy = 0.0, vz = 0.0;
+
+                if(valid)
+                {
+                    i = desc.rows[idx];
+                    const int j = desc.cols[idx];
+                    if(idx > 0)
+                        prev_i = desc.rows[idx - 1];
+
+                    const Eigen::Matrix3d M = desc.vals[idx];
+                    const double pj0 = p[j * 3 + 0];
+                    const double pj1 = p[j * 3 + 1];
+                    const double pj2 = p[j * 3 + 2];
+                    vx = M(0, 0) * pj0 + M(0, 1) * pj1 + M(0, 2) * pj2;
+                    vy = M(1, 0) * pj0 + M(1, 1) * pj1 + M(1, 2) * pj2;
+                    vz = M(2, 0) * pj0 + M(2, 1) * pj1 + M(2, 2) * pj2;
+
+                    if(i != j)
+                    {
+                        const double pi0 = p[i * 3 + 0];
+                        const double pi1 = p[i * 3 + 1];
+                        const double pi2 = p[i * 3 + 2];
+                        const double lx = M(0, 0) * pi0 + M(1, 0) * pi1 + M(2, 0) * pi2;
+                        const double ly = M(0, 1) * pi0 + M(1, 1) * pi1 + M(2, 1) * pi2;
+                        const double lz = M(0, 2) * pi0 + M(1, 2) * pi1 + M(2, 2) * pi2;
+                        atomicAdd(&Ap_cur[j * 3 + 0], lx);
+                        atomicAdd(&Ap_cur[j * 3 + 1], ly);
+                        atomicAdd(&Ap_cur[j * 3 + 2], lz);
+                        pAp_local = fma(2.0, pi0 * vx + pi1 * vy + pi2 * vz, pAp_local);
+                    }
+                    else
+                    {
+                        pAp_local = fma(1.0, pj0 * vx + pj1 * vy + pj2 * vz, pAp_local);
+                    }
+                }
+
+                const int is_head = (!valid || lane_id == 0 || prev_i != i) ? 1 : 0;
+                _coop_warp_seg_sum3(vx, vy, vz, is_head, lane_id);
+
+                if(valid && is_head)
+                {
+                    atomicAdd(&Ap_cur[i * 3 + 0], vx);
+                    atomicAdd(&Ap_cur[i * 3 + 1], vy);
+                    atomicAdd(&Ap_cur[i * 3 + 2], vz);
+                }
+            }
+
+            // Pipelined clear of opposite Ap & scalar slots
+            for(int i = gtid; i < n; i += gstride)
+                Ap_nxt[i] = 0.0;
+            if(gtid == 0)
+            {
+                scalars[ns]     = 0.0;
+                scalars[2 + ns] = 0.0;
+            }
+            const double pAp_blk = _coop_block_sum256(pAp_local, smem.red);
+            if(threadIdx.x == 0 && pAp_blk != 0.0)
+                atomicAdd(&scalars[s], pAp_blk);
+            grid.sync();
+
+            const double pAp = scalars[s];
+            if(!isfinite(pAp) || pAp <= 0.0)
+            {
+                k_done = static_cast<unsigned long long>(k);
+                break;
+            }
+            const double alpha = rz / pAp;
+
+            // ---- Stage 2: Fused x/r update + MAS BuildR + ABD block12 + Diag3 tail ----
+            double dot_s2 = 0.0;
+            if constexpr(has_mas)
+                _coop_mas_build_R(desc, x, p, r, Ap_cur, alpha, true, smem.mas_r.res, smem.mas_r.prefix);
+            if constexpr(has_abd)
+            {
+                if(!abd_coup)
+                {
+                    dot_s2 += _coop_abd_block12_fused(desc, x, p, r, Ap_cur, z, alpha, true);
+                }
+                else
+                {
+                    const int D    = desc.abd_bodies * 12;
+                    const int off0 = desc.abd_dof_offset;
+                    for(int i = gtid; i < D; i += gstride)
+                    {
+                        const int d = off0 + i;
+                        x[d] = fma(alpha, p[d], x[d]);
+                        r[d] = fma(-alpha, Ap_cur[d], r[d]);
+                    }
+                }
+            }
+            if constexpr(has_diag)
+                dot_s2 += _coop_diag3_tail_fused(desc, x, p, r, Ap_cur, z, alpha, true);
+            if((has_abd && !abd_coup) || has_diag)
+            {
+                __syncthreads();
+                const double bs = _coop_block_sum256(dot_s2, smem.red);
+                if(threadIdx.x == 0 && bs != 0.0)
+                    atomicAdd(&scalars[2 + s], bs);
+            }
+            grid.sync();
+
+            // ---- Stage 3 & 4 (only if MAS or coupled ABD) ----
+            if constexpr(has_mas)
+            {
+                _coop_mas_schwarz_clearR(desc, smem.mas_schwarz_mR);
+                grid.sync();
+                const double d_mas = _coop_mas_collect_Z_dot(desc, r, z);
+                const double bs    = _coop_block_sum256(d_mas, smem.red);
+                if(threadIdx.x == 0 && bs != 0.0)
+                    atomicAdd(&scalars[2 + s], bs);
+            }
+            if(abd_coup)
+            {
+                const int D    = desc.abd_bodies * 12;
+                const int off0 = desc.abd_dof_offset;
+                const int gwarp = blockIdx.x * 8 + (threadIdx.x >> 5);
+                const int total_warps = gridDim.x * 8;
+                double d_c = 0.0;
+                for(int row = gwarp; row < D; row += total_warps)
+                {
+                    const double* rp = desc.abd_coupled_inv + (size_t)row * D;
+                    double acc = 0.0;
+                    for(int j = lane_id; j < D; j += 32)
+                        acc = fma(rp[j], r[off0 + j], acc);
+#pragma unroll
+                    for(int off = 16; off > 0; off >>= 1)
+                        acc += __shfl_down_sync(0xffffffffu, acc, off);
+                    if(lane_id == 0)
+                    {
+                        z[off0 + row] = acc;
+                        d_c = fma(r[off0 + row], acc, d_c);
+                    }
+                }
+                const double bs = _coop_block_sum256(d_c, smem.red);
+                if(threadIdx.x == 0 && bs != 0.0)
+                    atomicAdd(&scalars[2 + s], bs);
+            }
+            if(has_mas || abd_coup)
+                grid.sync();
+
+            // ---- Stage 5: Check convergence & update p = z + beta * p ----
+            const double rz_new = scalars[2 + s];
+            k_done = static_cast<unsigned long long>(k + 1);
+            if(!isfinite(rz_new) || fabs(rz_new) <= rz_thresh || rz == 0.0)
+                break;
+            const double beta = rz_new / rz;
+            rz                = rz_new;
+            for(int i = gtid; i < n; i += gstride)
+                p[i] = fma(beta, p[i], z[i]);
+            grid.sync();
+        }
+    }
+
+    if(gtid == 0 && dst_mapped)
+    {
+        dst_mapped[0] = k_done;
+        dst_mapped[1] = 1ULL;
+    }
+}
+
 static __global__ void _pcg_small_abd_persistent_k(double* __restrict__                 x_out,
                                                    const double* __restrict__           b_in,
                                                    int                                  n,
@@ -1031,6 +1748,8 @@ PCGSolver::~PCGSolver()
         cudaGraphDestroy(m_while_graph);
     if(m_while_done_event)
         cudaEventDestroy(m_while_done_event);
+    if(m_d_coop_scalars)
+        cudaFree(m_d_coop_scalars);
     if(m_h_graph_state_mapped)
         cudaFreeHost(m_h_graph_state_mapped);
     if(m_device_loop_exec)
@@ -1256,6 +1975,124 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
             if(!s_async_sm)
                 return prev_harvested + flush_pending_iters();
             return prev_harvested;
+        }
+    }
+
+    // [v0.9.3] Single-Kernel Persistent Cooperative Grid-Group Fused PCG + MAS + ABD
+    {
+        static const int s_coop_env = [] {
+            const char* e = getenv("STIFF_PCG_COOP");
+            return e ? atoi(e) : 1;
+        }();
+        static const bool s_coop_blocked =
+            (s_coop_env <= 0)
+            || (getenv("STIFF_NO_COOP_PCG") != nullptr)
+            || (getenv("STIFF_SPMV_DET") != nullptr)
+            || (getenv("STIFF_KSUM") != nullptr)
+            || (getenv("STIFF_NO_FUSED_PCG") != nullptr);
+        struct CoopKernelTable
+        {
+            const void* fn[5]         = {};
+            int         max_blocks[5] = {};
+            bool        ok            = false;
+            CoopKernelTable()
+            {
+                int dev = 0, coop_ok = 0, num_sms = 0;
+                cudaGetDevice(&dev);
+                cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev);
+                cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+                if(!coop_ok || num_sms <= 0)
+                    return;
+                fn[0] = (const void*)_pcg_coop_persistent_k<true,  false, false>; // pure MAS (M2/M3/M5/M6/M7/E24)
+                fn[1] = (const void*)_pcg_coop_persistent_k<false, true,  false>; // pure ABD (M1/balls01)
+                fn[2] = (const void*)_pcg_coop_persistent_k<true,  true,  false>; // hybrid ABD+MAS (M4/E15..E31/case2)
+                fn[3] = (const void*)_pcg_coop_persistent_k<false, true,  true>;  // hybrid ABD+Diag (E18 diag)
+                fn[4] = (const void*)_pcg_coop_persistent_k<true,  true,  true>;  // general fallback (MAS+ABD+Diag)
+                for(int i = 0; i < 5; ++i)
+                {
+                    int bpsm = 0;
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, fn[i], 256, 0);
+                    max_blocks[i] = bpsm * num_sms;
+                }
+                ok = true;
+            }
+        };
+        static const CoopKernelTable s_coop_tbl;
+        CoopPcgDesc cdesc;
+        if(!s_coop_blocked && s_coop_tbl.ok && m_live_n == 0 && system_ptr()
+           && system_ptr()->try_get_coop_pcg((SizeT)b.size(), cdesc))
+        {
+            const bool hm = (cdesc.mas_total_nodes > 0);
+            const bool ha = (cdesc.abd_bodies > 0);
+            const bool hd = cdesc.has_diag_tail;
+            int kid = 4;
+            if(hm && !ha && !hd)      kid = 0;
+            else if(!hm && ha && !hd) kid = 1;
+            else if(hm && ha && !hd)  kid = 2;
+            else if(!hm && ha && hd)  kid = 3;
+            const int max_blks = s_coop_tbl.max_blocks[kid];
+            if(max_blks > 0)
+            {
+            SizeT prev_harvested = flush_pending_iters();
+            if(Ap_alt.size() < b.size())
+                Ap_alt.resize(b.size());
+            if(!m_d_coop_scalars)
+                CUDA_SAFE_CALL(cudaMalloc((void**)&m_d_coop_scalars, 4 * sizeof(double)));
+            if(!m_h_graph_state_mapped)
+            {
+                CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_graph_state_mapped,
+                                             2 * sizeof(unsigned long long),
+                                             cudaHostAllocMapped));
+                CUDA_SAFE_CALL(cudaHostGetDevicePointer(
+                    (void**)&m_d_graph_state_mapped, m_h_graph_state_mapped, 0));
+                CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_while_done_event, cudaEventDisableTiming));
+            }
+            const double pcg_tol_c = getenv("STIFF_PCG_TOL") ? atof(getenv("STIFF_PCG_TOL"))
+                                                             : m_config.global_tol_rate;
+            int work_blocks = (cdesc.n_trip + 255) / 256;
+            const int dof_blocks = (cdesc.total_dofs + 255) / 256;
+            const int mas_blocks = cdesc.mas_total_clust / 16;
+            const int abd_blocks = (cdesc.abd_bodies + 7) / 8;
+            if(dof_blocks > work_blocks) work_blocks = dof_blocks;
+            if(mas_blocks > work_blocks) work_blocks = mas_blocks;
+            if(abd_blocks > work_blocks) work_blocks = abd_blocks;
+            if(work_blocks < 1) work_blocks = 1;
+            const int grid_blocks = (work_blocks < max_blks) ? work_blocks : max_blks;
+
+            double*             x_ptr    = x.data();
+            const double*       b_ptr    = b.data();
+            double*             r_ptr    = r.view().data();
+            double*             z_ptr    = z.view().data();
+            double*             p_ptr    = p.view().data();
+            double*             ap0_ptr  = Ap.view().data();
+            double*             ap1_ptr  = Ap_alt.view().data();
+            double*             sc_ptr   = m_d_coop_scalars;
+            double              tol_arg  = pcg_tol_c;
+            int                 max_arg  = (int)max_iter;
+            unsigned long long* map_ptr  = m_d_graph_state_mapped;
+            void* kargs[] = {
+                &cdesc, &x_ptr, &b_ptr, &r_ptr, &z_ptr, &p_ptr,
+                &ap0_ptr, &ap1_ptr, &sc_ptr, &tol_arg, &max_arg, &map_ptr
+            };
+            CUDA_SAFE_CALL(cudaLaunchCooperativeKernel(
+                s_coop_tbl.fn[kid],
+                dim3(grid_blocks), dim3(256), kargs, 0, cudaStreamPerThread));
+            CUDA_SAFE_CALL(cudaEventRecord(m_while_done_event, cudaStreamPerThread));
+            m_has_pending_while = true;
+            static bool once_coop = false;
+            if(!once_coop)
+            {
+                once_coop = true;
+                printf("[pcg-coop] persistent grid-group PCG active (kid=%d, n=%d, ntrip=%d, blocks=%d/%d, mas=%d, abd=%d, diag=%d)\n",
+                       kid, cdesc.total_dofs, cdesc.n_trip, grid_blocks, max_blks,
+                       cdesc.mas_total_nodes, cdesc.abd_bodies, cdesc.has_diag_tail ? 1 : 0);
+            }
+            static int s_async_c = -1;
+            if(s_async_c < 0) { const char* e = getenv("STIFF_PCG_ASYNC"); s_async_c = e ? atoi(e) : 1; }
+            if(!s_async_c)
+                return prev_harvested + flush_pending_iters();
+            return prev_harvested;
+            }
         }
     }
 

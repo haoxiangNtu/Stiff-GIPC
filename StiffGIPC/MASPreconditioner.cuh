@@ -155,5 +155,43 @@ class MASPreconditioner
         return h;
     }
 
+    struct MASCoopPointers
+    {
+        int                             totalNodes          = 0;
+        int                             totalMapNodes       = 0;
+        int                             totalNumberClusters = 0;
+        int                             clusterCap          = 0;
+        int                             levelnum            = 0;
+        const __GEIGEN__::MasMatrixSymf* precondMatMas      = nullptr;
+        Eigen::Vector3f*                multiLevelR         = nullptr;
+        Precision_T3*                   multiLevelZ         = nullptr;
+        const int*                      goingNext           = nullptr;
+        const int*                      prefixOriginal      = nullptr;
+        const unsigned int*             fineConnectMask     = nullptr;
+        const int*                      partId_map_real     = nullptr;
+        const int*                      real_map_partId     = nullptr;
+        const __GEIGEN__::itable*       coarseTable         = nullptr;
+    };
+
+    MASCoopPointers get_coop_pointers() const
+    {
+        MASCoopPointers p;
+        p.totalNodes          = totalNodes;
+        p.totalMapNodes       = totalMapNodes;
+        p.totalNumberClusters = totalNumberClusters;
+        p.clusterCap          = m_clusterCap;
+        p.levelnum            = levelnum;
+        p.precondMatMas       = d_precondMatMas;
+        p.multiLevelR         = d_multiLevelR;
+        p.multiLevelZ         = d_multiLevelZ;
+        p.goingNext           = d_goingNext;
+        p.prefixOriginal      = d_prefixOriginal;
+        p.fineConnectMask     = d_fineConnectMask;
+        p.partId_map_real     = d_partId_map_real;
+        p.real_map_partId     = d_real_map_partId;
+        p.coarseTable         = d_coarseTable;
+        return p;
+    }
+
     void FreeMAS();
 };

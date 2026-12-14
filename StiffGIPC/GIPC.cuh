@@ -508,6 +508,17 @@ class GIPC
     cudaEvent_t  m_frame_start_ev  = nullptr;
     cudaEvent_t  m_frame_end_ev    = nullptr;
 
+    // [v0.9.3 outer-graph] Dedicated capture streams/events + cached 2-branch
+    // CUDA Graph execs for fixed-topology LBVH Construct & Refit.
+    cudaStream_t    m_bvh_graph_stream     = nullptr;
+    cudaStream_t    m_bvh_aux_stream       = nullptr;
+    cudaEvent_t     m_bvh_fork_ev          = nullptr;
+    cudaEvent_t     m_bvh_join_ev          = nullptr;
+    cudaGraphExec_t m_bvh_construct_exec   = nullptr;
+    cudaGraphExec_t m_bvh_refit_exec       = nullptr;
+    uint64_t        m_bvh_construct_sig[2] = {0, 0};
+    uint64_t        m_bvh_refit_sig[2]     = {0, 0};
+
   public:
     GIPC();
     ~GIPC();
@@ -528,6 +539,8 @@ class GIPC
     void init(double m_meanMass, double m_meanVolumn, double3 minConer, double3 maxConer, double buffScale = 1);
 
     void buildCP();
+    void buildCP_core(bool check_ground_trial, int* out_ground_trial_status);
+    void filterCPFromSuperset_core(bool check_ground_trial, int* out_ground_trial_status);
     void buildFullCP(const double& alpha, const double* alpha_dev = nullptr, double gapl_override = 0.0);
     void buildBVH();
     // [multi-env P2] build the per-env face/edge index lists (once; topology static). NG = #groups.

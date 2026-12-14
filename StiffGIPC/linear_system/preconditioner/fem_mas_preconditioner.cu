@@ -39,12 +39,44 @@ uint64_t MAS_Preconditioner::graph_hash() const
     return MAS_Prec.graph_hash();
 }
 
+bool MAS_Preconditioner::get_mas_coop_ptrs(CoopPcgDesc& out) const
+{
+    if(!scalar_dot_capable())
+        return false;
+    auto p = MAS_Prec.get_coop_pointers();
+    if(p.totalNodes < 1 || p.totalMapNodes < 1 || p.totalNumberClusters < 16
+       || (p.totalNumberClusters % 16) != 0 || p.levelnum < 1
+       || static_cast<size_t>(p.totalNumberClusters) > static_cast<size_t>(p.clusterCap) * static_cast<size_t>(p.levelnum)
+       || !p.precondMatMas || !p.multiLevelR || !p.multiLevelZ
+       || !p.goingNext || !p.prefixOriginal || !p.fineConnectMask
+       || !p.partId_map_real || !p.real_map_partId || !p.coarseTable)
+        return false;
+    out.fem_dof_offset   = get_offset() * 3;
+    out.mas_total_nodes  = p.totalNodes;
+    out.mas_total_map    = p.totalMapNodes;
+    out.mas_total_clust  = p.totalNumberClusters;
+    out.mas_cluster_cap  = p.clusterCap;
+    out.mas_levelnum     = p.levelnum;
+    out.mas_pred         = p.precondMatMas;
+    out.mas_mR           = p.multiLevelR;
+    out.mas_mZ           = p.multiLevelZ;
+    out.mas_going_next   = p.goingNext;
+    out.mas_prefix_orig  = p.prefixOriginal;
+    out.mas_fine_msk     = p.fineConnectMask;
+    out.mas_part_to_real = p.partId_map_real;
+    out.mas_real_to_part = p.real_map_partId;
+    out.mas_coarse_table = p.coarseTable;
+    return true;
+}
+
 void MAS_Preconditioner::assemble()
 {
+    int       triplet_number = 0;
+    uint32_t* indices        = calculate_subsystem_bcoo_indices(triplet_number);
+    if(triplet_number <= 0)
+        return;  // Pure-ABD or empty FEM subsystem
     double collision_num = *cpNum;
     gipc::Timer timer{"precomputing mas Preconditioner"};
-    int         triplet_number  = 0;
-    uint32_t*   indices = calculate_subsystem_bcoo_indices(triplet_number);
     const GlobalLinearSystem* sys = system_ptr();
     MAS_Prec.set_active_env_mask(sys ? sys->m_s4_active : nullptr, sys ? sys->m_s4_ng : 0);
     MAS_Prec.setPreconditioner_bcoo(system_bcoo_matrix(),

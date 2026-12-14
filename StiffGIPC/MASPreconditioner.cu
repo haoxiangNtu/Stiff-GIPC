@@ -2431,7 +2431,7 @@ void MASPreconditioner::PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                  indices,
                  triplet_values, row_ids, col_ids] __device__(int I) mutable
                 {
-                    int index                              = indices[I];
+                    int index                              = indices ? indices[I] : I;
                     auto vertRid_real                      = row_ids[index];
                     auto vertCid_real                       = col_ids[index];
                     auto H = triplet_values[index];
@@ -2940,7 +2940,7 @@ void MASPreconditioner::setPreconditioner_bcoo(Eigen::Matrix3d* triplet_values,
             wr("mas_trip_cols", col_ids, (size_t)(offset + triplet_num) * sizeof(int));
             wr("mas_trip_vals", triplet_values,
                (size_t)(offset + triplet_num) * sizeof(Eigen::Matrix3d));
-            wr("mas_trip_idx", indices, (size_t)triplet_num * sizeof(uint32_t));
+            if(indices) wr("mas_trip_idx", indices, (size_t)triplet_num * sizeof(uint32_t));
             wr("mas_prefix0", d_prefixOriginal,
                (size_t)(totalMapNodes / BANKSIZE) * sizeof(int));
             printf("[mas-dump] wrote triplets (offset=%d num=%d banks=%d)\n",
