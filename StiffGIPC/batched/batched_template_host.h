@@ -103,6 +103,7 @@ struct BatchedSceneTemplateHost
     std::vector<uint2>                  tri_edges;
     std::vector<uint2>                  tri_edge_adj;
     std::vector<Eigen::Matrix4d>        quad_bending_Q;
+    bool                                use_dihedral_bending = false;
 
     // METIS MAS 16-vertex cluster mapping for FEM vertices
     int              metis_part_offset = 0;       // number of 16-vertex banks

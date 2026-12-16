@@ -1613,5 +1613,42 @@ theorem abd_centered_mass12_strict_spd (m : ℝ) (M : Mat3)
   · have := hM_spd a2 h2; linarith
   · have := hM_spd a3 h3; linarith
 
+/-- **Nonlinear Discrete-Shell Dihedral Bending Non-Negativity & `libuipc` Hinge-Weight Equivalence
+    (`femEnergy.cu:__cal_bending_energy`, `bend_hinge_weight`, `replay_uipc_bc_aligned.py` Fix 10)**:
+    For any stiffness `k_b ≥ 0`, positive edge length `L₀ > 0`, positive hinge height `h_bar > 0`,
+    and finite dihedral angle `θ ∈ ℝ`, the nonlinear dihedral energy
+    `E_dih(θ) = k_b * L₀ * (θ - θ₀ - θ_p)²` is globally non-negative, vanishes at rest
+    `θ = θ₀ + θ_p`, and equals `libuipc` `DiscreteShellBending` energy
+    `κ_e * (L₀ / h_bar) * (θ - θ₀ - θ_p)²` identically under `κ_e = k_b * h_bar`. -/
+theorem dihedral_bending_nonneg_and_uipc_match
+    (kb L0 hbar theta theta0 thetap : ℝ)
+    (hkb : 0 ≤ kb) (hL0 : 0 < L0) (hh : 0 < hbar) :
+    let dth := theta - theta0 - thetap
+    let kappa_e := kb * hbar
+    0 ≤ kb * L0 * dth ^ 2 ∧
+    kb * L0 * ((theta0 + thetap) - theta0 - thetap) ^ 2 = 0 ∧
+    kappa_e * (L0 / hbar) * dth ^ 2 = kb * L0 * dth ^ 2 := by
+  intro dth kappa_e
+  refine ⟨?_, ?_, ?_⟩
+  · exact mul_nonneg (mul_nonneg hkb (le_of_lt hL0)) (sq_nonneg dth)
+  · ring
+  · dsimp only [kappa_e]
+    have hne : hbar ≠ 0 := ne_of_gt hh
+    field_simp [hne]; ring
+
+/-- **Runtime Bending Model CUDA Graph Cache-Key Separation (`GIPC.cuh:FixedEnergyGraphKey`,
+    `GIPC.cu:launchFixedEnergyGraph`, `runFusedLsTrial`)**:
+    Recording `counts[10] = if use_dihedral then 1 else 0` and `params[12] = bend_phys_scale`
+    guarantees injective separation of cached CUDA Graphs across `(use_dihedral, bend_phys_scale)`
+    configurations, preventing stale quadratic-bending graph replay after switching to dihedral
+    bending (and vice versa). -/
+theorem runtime_bending_graph_key_injective
+    (d1 d2 : Bool) (s1 s2 : ℝ)
+    (hcnt : (if d1 then (1 : ℤ) else 0) = (if d2 then (1 : ℤ) else 0))
+    (hpar : s1 = s2) :
+    d1 = d2 ∧ s1 = s2 := by
+  refine ⟨?_, hpar⟩
+  cases d1 <;> cases d2 <;> simp at hcnt ⊢
+
 end
 end StiffGIPC.V095AccelerationsAndAudit

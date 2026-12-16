@@ -982,6 +982,13 @@ void SimEngine::Impl::apply_config_to_ipc()
     ipc.bendYoungModulus    = cfg.bend_young_modulus;
     ipc.bendYieldAngle      = cfg.bend_yield_angle;
     ipc.bendPlasticRate     = cfg.bend_plastic_rate;
+    {
+        bool dih = cfg.use_dihedral_bending || (cfg.bend_yield_angle > 0.0);
+        if(const char* ed = getenv("STIFF_DIHEDRAL_BENDING"))
+            dih = (atoi(ed) != 0);
+        ipc.use_dihedral_bending = dih;
+    }
+    ipc.bend_phys_scale     = cfg.bend_phys_scale;
     ipc.clothDensity        = cfg.cloth_density;
     ipc.strainRate          = cfg.strain_rate;
     ipc.softMotionRate      = cfg.soft_motion_rate;
@@ -1024,19 +1031,20 @@ void SimEngine::Impl::do_initFEM()
     ipc.stretchStiff = ipc.clothYoungModulus / (2 * (1 + ipc.PoissonRate));
     ipc.bendStiff    = ipc.bendYoungModulus * pow(ipc.clothThickness, 3)
                        / (24 * (1 - ipc.PoissonRate * ipc.PoissonRate));
-#ifndef USE_QUADRATIC_BENDING
-    if(const char* bp = getenv("GIPC_BEND_PHYS"))   // physical discrete-shells hinge weight (femEnergy.cu bend_hinge_weight)
     {
-        double v = atof(bp);
-        if(v == 1.0) v = 3.0 / 3.7;
-        if(v > 0.0)
+        double v = ipc.bend_phys_scale;
+        if(const char* bp = getenv("GIPC_BEND_PHYS"))
+            v = atof(bp);
+        if(v == 1.0)
+            v = 3.0 / 3.7;
+        ipc.bend_phys_scale = (v > 0.0) ? v : 0.0;
+        set_bend_phys_scale(ipc.bend_phys_scale);
+        if(ipc.bend_phys_scale > 0.0 && g_gipc_log_level >= 1)
         {
-            set_bend_phys_scale(v);
-            printf("[bending] GIPC_BEND_PHYS: hinge weight %.4f |e|^2/A_e (legacy |e|), bendStiff %.4e N m -> plate rigidity ~ %.4e N m\n",
-                   v, ipc.bendStiff, 2.0 * ipc.bendStiff);
+            printf("[bending] discrete-shells hinge weight %.4f |e|^2/A_e (legacy |e|), bendStiff %.4e N m -> plate rigidity ~ %.4e N m\n",
+                   ipc.bend_phys_scale, ipc.bendStiff, 2.0 * ipc.bendStiff);
         }
     }
-#endif
     ipc.shearStiff = 0.03 * ipc.stretchStiff * ipc.strainRate;
 
     double massSum   = 0;
@@ -5399,8 +5407,9 @@ void extract_scene_template_from_sim_engine(const SimEngine& eng,
     const int n_te = static_cast<int>(tm.tri_edges.size());
     if(n_te > 0)
     {
-        out.tri_edges    = tm.tri_edges;
-        out.tri_edge_adj = tm.tri_edges_adj_points;
+        out.tri_edges            = tm.tri_edges;
+        out.tri_edge_adj         = tm.tri_edges_adj_points;
+        out.use_dihedral_bending = ipc.use_dihedral_bending;
 #ifdef USE_QUADRATIC_BENDING
         if(dtm.quad_bending_Q)
         {

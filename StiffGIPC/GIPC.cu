@@ -13500,38 +13500,43 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                                            m_aux_stream);
             cur_fem_off += abd_fem_count_info.fem_tet_num * 10;
 #ifdef USE_QUADRATIC_BENDING
-            calculate_quad_bending_gradient_hessian(TetMesh.vertexes,
-                                                    TetMesh.rest_vertexes,
-                                                    TetMesh.tri_edges,
-                                                    TetMesh.tri_edge_adj_vertex,
-                                                    TetMesh.quad_bending_Q,
-                                                    shape_grads,
-                                                    tri_edge_num,
-                                                    bendStiff,
-                                                    cur_fem_off,
-                                                    gipc_global_triplet.block_values(),
-                                                    gipc_global_triplet.block_row_indices(),
-                                                    gipc_global_triplet.block_col_indices(),
-                                                    IPC_dt,
-                                                    fem_global_hessian_index_offset,
-                                                    m_aux_stream);
-#else
-            calculate_bending_gradient_hessian(TetMesh.vertexes,
-                                               TetMesh.rest_vertexes,
-                                               TetMesh.tri_edges,
-                                               TetMesh.tri_edge_adj_vertex,
-                                               shape_grads,
-                                               tri_edge_num,
-                                               bendStiff,
-                                               cur_fem_off,
-                                               gipc_global_triplet.block_values(),
-                                               gipc_global_triplet.block_row_indices(),
-                                               gipc_global_triplet.block_col_indices(),
-                                               IPC_dt,
-                                               fem_global_hessian_index_offset,
-                                               TetMesh.bend_theta_p,
-                                               m_aux_stream);
+            if(!use_dihedral_bending && TetMesh.quad_bending_Q != nullptr)
+            {
+                calculate_quad_bending_gradient_hessian(TetMesh.vertexes,
+                                                        TetMesh.rest_vertexes,
+                                                        TetMesh.tri_edges,
+                                                        TetMesh.tri_edge_adj_vertex,
+                                                        TetMesh.quad_bending_Q,
+                                                        shape_grads,
+                                                        tri_edge_num,
+                                                        bendStiff,
+                                                        cur_fem_off,
+                                                        gipc_global_triplet.block_values(),
+                                                        gipc_global_triplet.block_row_indices(),
+                                                        gipc_global_triplet.block_col_indices(),
+                                                        IPC_dt,
+                                                        fem_global_hessian_index_offset,
+                                                        m_aux_stream);
+            }
+            else
 #endif
+            {
+                calculate_bending_gradient_hessian(TetMesh.vertexes,
+                                                   TetMesh.rest_vertexes,
+                                                   TetMesh.tri_edges,
+                                                   TetMesh.tri_edge_adj_vertex,
+                                                   shape_grads,
+                                                   tri_edge_num,
+                                                   bendStiff,
+                                                   cur_fem_off,
+                                                   gipc_global_triplet.block_values(),
+                                                   gipc_global_triplet.block_row_indices(),
+                                                   gipc_global_triplet.block_col_indices(),
+                                                   IPC_dt,
+                                                   fem_global_hessian_index_offset,
+                                                   TetMesh.bend_theta_p,
+                                                   m_aux_stream);
+            }
             cur_fem_off += tri_edge_num * 10;
             calculate_triangle_fem_gradient_hessian(TetMesh.triDmInverses,
                                                     TetMesh.vertexes,
@@ -13650,36 +13655,41 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         gipc_global_triplet.global_triplet_offset += abd_fem_count_info.fem_tet_num * 10;
 
 #ifdef USE_QUADRATIC_BENDING
-        calculate_quad_bending_gradient_hessian(TetMesh.vertexes,
-                                                TetMesh.rest_vertexes,
-                                                TetMesh.tri_edges,
-                                                TetMesh.tri_edge_adj_vertex,
-                                                TetMesh.quad_bending_Q,
-                                                shape_grads,
-                                                tri_edge_num,
-                                                bendStiff,
-                                                gipc_global_triplet.global_triplet_offset,
-                                                gipc_global_triplet.block_values(),
-                                                gipc_global_triplet.block_row_indices(),
-                                                gipc_global_triplet.block_col_indices(),
-                                                IPC_dt,
-                                                fem_global_hessian_index_offset);
-#else
-        calculate_bending_gradient_hessian(TetMesh.vertexes,
-                                           TetMesh.rest_vertexes,
-                                           TetMesh.tri_edges,
-                                           TetMesh.tri_edge_adj_vertex,
-                                           shape_grads,
-                                           tri_edge_num,
-                                           bendStiff,
-                                           gipc_global_triplet.global_triplet_offset,
-                                           gipc_global_triplet.block_values(),
-                                           gipc_global_triplet.block_row_indices(),
-                                           gipc_global_triplet.block_col_indices(),
-                                           IPC_dt,
-                                           fem_global_hessian_index_offset,
-                                           TetMesh.bend_theta_p);
+        if(!use_dihedral_bending && TetMesh.quad_bending_Q != nullptr)
+        {
+            calculate_quad_bending_gradient_hessian(TetMesh.vertexes,
+                                                    TetMesh.rest_vertexes,
+                                                    TetMesh.tri_edges,
+                                                    TetMesh.tri_edge_adj_vertex,
+                                                    TetMesh.quad_bending_Q,
+                                                    shape_grads,
+                                                    tri_edge_num,
+                                                    bendStiff,
+                                                    gipc_global_triplet.global_triplet_offset,
+                                                    gipc_global_triplet.block_values(),
+                                                    gipc_global_triplet.block_row_indices(),
+                                                    gipc_global_triplet.block_col_indices(),
+                                                    IPC_dt,
+                                                    fem_global_hessian_index_offset);
+        }
+        else
 #endif
+        {
+            calculate_bending_gradient_hessian(TetMesh.vertexes,
+                                               TetMesh.rest_vertexes,
+                                               TetMesh.tri_edges,
+                                               TetMesh.tri_edge_adj_vertex,
+                                               shape_grads,
+                                               tri_edge_num,
+                                               bendStiff,
+                                               gipc_global_triplet.global_triplet_offset,
+                                               gipc_global_triplet.block_values(),
+                                               gipc_global_triplet.block_row_indices(),
+                                               gipc_global_triplet.block_col_indices(),
+                                               IPC_dt,
+                                               fem_global_hessian_index_offset,
+                                               TetMesh.bend_theta_p);
+        }
         gipc_global_triplet.global_triplet_offset += tri_edge_num * 10;
 
         calculate_triangle_fem_gradient_hessian(TetMesh.triDmInverses,
@@ -14269,26 +14279,31 @@ double GIPC::Energy_Add_Reduction_Algorithm(int type, device_TetraData& TetMesh)
             break;
         case 10:
 #ifdef USE_QUADRATIC_BENDING
-            _getQuadBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize>>>(
-                queue,
-                TetMesh.vertexes,
-                TetMesh.rest_vertexes,
-                TetMesh.tri_edges,
-                TetMesh.tri_edge_adj_vertex,
-                TetMesh.quad_bending_Q,
-                numbers,
-                bendStiff);
-#else
-            _getBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize>>>(
-                queue,
-                TetMesh.vertexes,
-                TetMesh.rest_vertexes,
-                TetMesh.tri_edges,
-                TetMesh.tri_edge_adj_vertex,
-                numbers,
-                bendStiff,
-                TetMesh.bend_theta_p);
+            if(!use_dihedral_bending && TetMesh.quad_bending_Q != nullptr)
+            {
+                _getQuadBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize>>>(
+                    queue,
+                    TetMesh.vertexes,
+                    TetMesh.rest_vertexes,
+                    TetMesh.tri_edges,
+                    TetMesh.tri_edge_adj_vertex,
+                    TetMesh.quad_bending_Q,
+                    numbers,
+                    bendStiff);
+            }
+            else
 #endif
+            {
+                _getBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize>>>(
+                    queue,
+                    TetMesh.vertexes,
+                    TetMesh.rest_vertexes,
+                    TetMesh.tri_edges,
+                    TetMesh.tri_edge_adj_vertex,
+                    numbers,
+                    bendStiff,
+                    TetMesh.bend_theta_p);
+            }
             break;
     }
     //CUDA_SAFE_CALL(cudaDeviceSynchronize());
@@ -14430,16 +14445,21 @@ void GIPC::Energy_Add_Reduction_Algorithm_DeviceOut(int               type,
             break;
         case 10:
 #ifdef USE_QUADRATIC_BENDING
-            _getQuadBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize, stream>>>(
-                queue, TetMesh.vertexes, TetMesh.rest_vertexes, TetMesh.tri_edges,
-                TetMesh.tri_edge_adj_vertex, TetMesh.quad_bending_Q, numbers, bendStiff,
-                pe, pe ? p2g : nullptr, ng);
-#else
-            _getBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize, stream>>>(
-                queue, TetMesh.vertexes, TetMesh.rest_vertexes, TetMesh.tri_edges,
-                TetMesh.tri_edge_adj_vertex, numbers, bendStiff, TetMesh.bend_theta_p,
-                pe, pe ? p2g : nullptr, ng);
+            if(!use_dihedral_bending && TetMesh.quad_bending_Q != nullptr)
+            {
+                _getQuadBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize, stream>>>(
+                    queue, TetMesh.vertexes, TetMesh.rest_vertexes, TetMesh.tri_edges,
+                    TetMesh.tri_edge_adj_vertex, TetMesh.quad_bending_Q, numbers, bendStiff,
+                    pe, pe ? p2g : nullptr, ng);
+            }
+            else
 #endif
+            {
+                _getBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize, stream>>>(
+                    queue, TetMesh.vertexes, TetMesh.rest_vertexes, TetMesh.tri_edges,
+                    TetMesh.tri_edge_adj_vertex, numbers, bendStiff, TetMesh.bend_theta_p,
+                    pe, pe ? p2g : nullptr, ng);
+            }
             break;
     }
 
@@ -14546,7 +14566,8 @@ bool GIPC::launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream
     key.counts[6] = m_abd_system->m_num_joints;
     key.counts[7] = m_abd_system->m_num_revolute_driving;
     key.counts[8] = m_abd_system->m_num_prismatic;
-    key.counts[9] = m_abd_system->m_num_prismatic_driving;
+    key.counts[9]  = m_abd_system->m_num_prismatic_driving;
+    key.counts[10] = use_dihedral_bending ? 1 : 0;
     key.params[0]  = IPC_dt;
     key.params[1]  = stretchStiff;
     key.params[2]  = shearStiff;
@@ -14559,6 +14580,7 @@ bool GIPC::launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream
     key.params[9]  = m_abd_system->parms.motor_speed;
     key.params[10] = m_abd_system->parms.motor_strength;
     key.params[11] = m_abd_system->parms.joint_strength_ratio;
+    key.params[12] = bend_phys_scale;
 
     if(!m_fixed_energy_stream)
         CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_fixed_energy_stream, cudaStreamNonBlocking));
@@ -15030,7 +15052,8 @@ bool GIPC::runFusedLsTrial(device_TetraData& TetMesh,
     key.fixed_key.counts[6] = m_abd_system->m_num_joints;
     key.fixed_key.counts[7] = m_abd_system->m_num_revolute_driving;
     key.fixed_key.counts[8] = m_abd_system->m_num_prismatic;
-    key.fixed_key.counts[9] = m_abd_system->m_num_prismatic_driving;
+    key.fixed_key.counts[9]  = m_abd_system->m_num_prismatic_driving;
+    key.fixed_key.counts[10] = use_dihedral_bending ? 1 : 0;
     key.fixed_key.params[0]  = IPC_dt;
     key.fixed_key.params[1]  = stretchStiff;
     key.fixed_key.params[2]  = shearStiff;
@@ -15043,6 +15066,7 @@ bool GIPC::runFusedLsTrial(device_TetraData& TetMesh,
     key.fixed_key.params[9]  = m_abd_system->parms.motor_speed;
     key.fixed_key.params[10] = m_abd_system->parms.motor_strength;
     key.fixed_key.params[11] = m_abd_system->parms.joint_strength_ratio;
+    key.fixed_key.params[12] = bend_phys_scale;
     key.temp_verts         = TetMesh.temp_double3Mem;
     key.move_dir           = _moveDir;
     key.btype              = TetMesh.BoundaryType;

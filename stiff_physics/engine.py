@@ -365,6 +365,14 @@ class Config:
         # STIFF_PERENV_MASK at Engine() time (explicit env vars still win).
         # Only meaningful for multi-env scenes.
         per_env_exit: bool = False,
+        # Runtime cloth bending model:
+        #   False / bending_model="quadratic" (default) — fast constant-Hessian Q(x)I_3
+        #   True  / bending_model="dihedral"            — nonlinear SO(3)-invariant
+        #                                                 DiscreteShell dihedral bending
+        #                                                 (smooth large-angle cloth folds)
+        use_dihedral_bending: bool = False,
+        bending_model: str | None = None,
+        bend_phys_scale: float = 0.0,
         **kwargs,
     ):
         # Multi-env execution tier: "merged" (baseline) / "isolated" (per-env decoupled,
@@ -431,6 +439,21 @@ class Config:
         self._cfg.gravity = np.array(gravity, dtype=np.float64)
         self._cfg.ground_normal = np.array(ground_normal, dtype=np.float64)
         self._cfg.ground_offset = ground_offset
+
+        if bending_model is not None:
+            bm = str(bending_model).strip().lower()
+            if bm in ("dihedral", "discrete_shell", "discreteshell", "nonlinear"):
+                use_dihedral_bending = True
+            elif bm in ("quadratic", "quad", "linear"):
+                use_dihedral_bending = False
+            else:
+                raise ValueError(
+                    f"unknown bending_model {bending_model!r}; use 'quadratic' or 'dihedral'"
+                )
+        if hasattr(self._cfg, "use_dihedral_bending"):
+            self._cfg.use_dihedral_bending = bool(use_dihedral_bending)
+        if hasattr(self._cfg, "bend_phys_scale"):
+            self._cfg.bend_phys_scale = float(bend_phys_scale)
 
         for k, v in kwargs.items():
             if hasattr(self._cfg, k):

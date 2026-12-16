@@ -24,9 +24,11 @@ struct SimEngineConfig
     double gd_friction_rate    = 0.4;
     double cloth_thickness     = 1e-3;
     double cloth_young_modulus = 1e6;
-    double bend_young_modulus  = 1e5;
-    double bend_yield_angle    = 0.0;   // shell plasticity: hinge yield angle (rad), 0 = elastic; needs GIPC_QUADRATIC_BENDING=OFF
-    double bend_plastic_rate   = 1.0;   // 0..1, share of the over-yield hinge angle that becomes permanent each step
+    double bend_young_modulus    = 1e5;
+    double bend_yield_angle      = 0.0;     // shell plasticity: hinge yield angle (rad), 0 = elastic (auto-enables dihedral bending)
+    double bend_plastic_rate     = 1.0;     // 0..1, share of the over-yield hinge angle that becomes permanent each step
+    bool   use_dihedral_bending  = false;   // runtime nonlinear SO(3)-invariant DiscreteShell dihedral bending (vs default linearized quadratic Q(x)I_3)
+    double bend_phys_scale       = 0.0;     // >0 uses discrete-shells hinge weight scale*|e|^2/A_e (1.0 -> calibrated 3/3.7; 0 = legacy |e|)
     double cloth_density       = 2e2;
     double strain_rate         = 100;
     double soft_motion_rate    = 1e0;

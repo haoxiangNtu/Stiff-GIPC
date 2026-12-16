@@ -10026,7 +10026,7 @@ struct BatchedSimEngine::Impl
         t_hinge_color_order.upload(hinge_order, vram_bytes);
 
         d_tmpl.num_hinges           = n_hinges;
-        d_tmpl.use_dihedral_bending = (max_abs_rest_theta > 1.0e-4) ? 1 : 0;
+        d_tmpl.use_dihedral_bending = (h.use_dihedral_bending || max_abs_rest_theta > 1.0e-4) ? 1 : 0;
         d_tmpl.tri_edges            = t_tri_edges.ptr;
         d_tmpl.tri_edge_adj         = t_tri_edge_adj.ptr;
         d_tmpl.quad_bending_Q       = t_quad_bending_Q.ptr;

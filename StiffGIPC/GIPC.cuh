@@ -492,8 +492,10 @@ class GIPC
     double clothThickness          = 0.0;
     double clothYoungModulus       = 0.0;
     double bendYoungModulus        = 0.0;
-    double bendYieldAngle          = 0.0;   // plastic hinge yield (rad); 0 = elastic (dihedral bending build only)
-    double bendPlasticRate         = 1.0;   // fraction of the excess hinge angle converted to permanent set per step
+    double bendYieldAngle          = 0.0;     // plastic hinge yield (rad); 0 = elastic
+    double bendPlasticRate         = 1.0;     // fraction of the excess hinge angle converted to permanent set per step
+    bool   use_dihedral_bending    = false;   // runtime switch: false = quadratic Q(x)I_3, true = nonlinear LibShell dihedral
+    double bend_phys_scale         = 0.0;     // discrete-shells hinge weight scale (0 = legacy |e|)
     void   update_bending_plasticity(device_TetraData& TetMesh);
     bool   tetPlastic = false;             // any FEM body with set_fem_plasticity()
     void   update_tet_plasticity(device_TetraData& TetMesh);
@@ -574,8 +576,8 @@ class GIPC
         const void* abd_vol   = nullptr;
         const void* abd_bt    = nullptr;
         const void* abd_mot   = nullptr;
-        int         counts[10] = {};
-        double      params[12] = {};
+        int         counts[12] = {};
+        double      params[14] = {};
         bool operator==(const FixedEnergyGraphKey& o) const
         {
             return std::memcmp(this, &o, sizeof(FixedEnergyGraphKey)) == 0;

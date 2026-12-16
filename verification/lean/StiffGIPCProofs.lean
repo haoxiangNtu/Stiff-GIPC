@@ -174,3 +174,5 @@ physics formulations) and audits axioms of headline theorems to prove zero
 #print axioms StiffGIPC.V095AccelerationsAndAudit.grid_stride_partition_bijection
 #print axioms StiffGIPC.V095AccelerationsAndAudit.trimesh_centroid_shift_volume_exact
 #print axioms StiffGIPC.V095AccelerationsAndAudit.abd_centered_mass12_strict_spd
+#print axioms StiffGIPC.V095AccelerationsAndAudit.dihedral_bending_nonneg_and_uipc_match
+#print axioms StiffGIPC.V095AccelerationsAndAudit.runtime_bending_graph_key_injective

@@ -4,6 +4,23 @@ All notable changes to **stiff-physics** are documented here. This project
 follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/).
 
+## [0.9.6] — 2026-12-16
+
+Runtime nonlinear Discrete-Shell dihedral cloth bending (`Config(bending_model="dihedral")`) + full-horizon (`300–500` step) 1:1 boundary-condition-aligned validation & Lean 4 formal verification expansion (**189 theorems/lemmas across 9 modules, 0 `sorry`**).
+
+### Cloth Constitutive Models & Runtime Controls
+- **Runtime Nonlinear Discrete-Shell Dihedral Bending (`StiffGIPC/GIPC.cu`, `StiffGIPC/GIPC.cuh`, `StiffGIPC/sim_engine.h`, `StiffGIPC/sim_engine.cu`, `StiffGIPC/batched/batched_ipc.cu`, `bindings/pystiffgipc.cu`, `stiff_physics/engine.py`):**
+  - Added runtime switch `Config(bending_model="dihedral")` (`use_dihedral_bending=True` or `STIFF_DIHEDRAL_BENDING=1`; default `"quadratic"` / `False` preserves bit-identical `v0.9.5` constant-Hessian `Q ⊗ I₃` speed and trajectories) across both single-world `Engine` (`SimEngine`) and native B-IPC `BatchedEngine`.
+  - Eliminates non-`SO(3)`-invariant linearized quadratic-bending origami creases under large (`>45°–90°`) cloth folds and draping (reducing 300-step `recipe_towel_scramble.py` trajectory RMSE vs `libuipc` `DiscreteShellBending` by **41%**, from `16.89 mm` to `9.94 mm`, and smoothing `case_15_xarm_gripper_soft_cube.py` cloth corners to `4.07 mm` RMSE / `0.40 mm` ΔCoM).
+  - Un-gated runtime `bend_phys_scale` (`GIPC_BEND_PHYS`) discrete-shells area-weighted hinge scaling (`s · |e|² / A_e`) and automatic dihedral activation when shell hinge plasticity (`bend_yield_angle > 0`) is enabled, without requiring a separate `GIPC_QUADRATIC_BENDING=OFF` recompile.
+  - Encoded `(use_dihedral_bending, bend_phys_scale)` into `FixedEnergyGraphKey` (`counts[10]`, `params[12]`) to isolate cached line-search and fixed-energy CUDA Graphs across bending models.
+
+### Formal Verification & Full-Horizon (`300–500` Step) Validation
+- **Lean 4 + Mathlib Formal Proofs (`verification/lean/StiffGIPCProofs/V095AccelerationsAndAudit.lean`, `StiffGIPCProofs.lean`):**
+  - Added `dihedral_bending_nonneg_and_uipc_match` (global non-negativity, plastic-offset rest-angle zero, and exact algebraic equivalence with `libuipc` `DiscreteShellBending` under `κ_e = k_b · h_bar`) and `runtime_bending_graph_key_injective` (injective CUDA Graph cache-key separation), expanding the formal verification suite to **189 machine-checked theorems/lemmas (`0 sorry`)**.
+- **Full-Horizon (`300–500` Step) 1:1 BC-Aligned Audit on 8× NVIDIA H20 (`sm_90`):**
+  - Verified **20 / 20 full-horizon (`180–500` step) multi-second episodes** (`L01–L18`, `E29` 180f, `E30` 300f) with **100% PASS** and zero physical defects (`0.00 mm` ground penetration, `0` inverted tets, `0` cloth self-intersections), plus Fix 12 (`kappa_abd = 1e8 Pa`) confirming `0.011 mm` final rigid-impact alignment on `E01`.
+
 ## [0.9.5] — 2026-12-16
 
 Full NVIDIA `libuipc@40d9d4b1` PR #512–#517 parity + outer-loop CUDA Graph, Verlet-cache collision, direct small-ABD Cholesky, and open-mesh ABD inertia correctness release — winning **7 / 7 on `M1..M7`** and **30 / 31 (`96.8%`, `2.56×` geomean) vs strictly 1:1 boundary-condition-aligned `libuipc@40d9d4b1`** (**27 / 31 · `1.64×` geomean** vs `libuipc_default`) on NVIDIA H20 (`sm_90`), with **31 / 31 zero physical defects** (`0.00 mm` ground penetration, `0` inverted tets, `0` cloth self-intersections), **23 / 23 unit tests passing**, **18 / 18 long-horizon (120–200 step) trajectories passing (`1.62×–20.51×` vs `v0.8.5.5`)**, and **9 Lean 4 + Mathlib formal verification modules (187 theorems/lemmas, 0 `sorry`)**.
