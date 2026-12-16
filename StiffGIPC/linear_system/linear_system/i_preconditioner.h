@@ -121,6 +121,17 @@ class LocalPreconditioner : public IPreconditioner
     int                             preconditioner_id;
   protected:
     virtual void assemble(){};
+    virtual void assemble_overlap(cudaStream_t side_stream, cudaEvent_t fork_event)
+    {
+        (void)side_stream;
+        (void)fork_event;
+        assemble();
+    }
+    virtual bool prepare_before_convert(cudaStream_t side_stream)
+    {
+        (void)side_stream;
+        return false;
+    }
     virtual void apply(muda::CDenseVectorView<Float> r, muda::DenseVectorView<Float> z) = 0;
 
   private:

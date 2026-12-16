@@ -69,6 +69,14 @@ bool MAS_Preconditioner::get_mas_coop_ptrs(CoopPcgDesc& out) const
     return true;
 }
 
+bool MAS_Preconditioner::prepare_before_convert(cudaStream_t side_stream)
+{
+    const GlobalLinearSystem* sys = system_ptr();
+    if(sys && sys->m_s4_active && sys->m_s4_ng > 1)
+        return false;
+    return MAS_Prec.prepareReorderAsync(static_cast<int>(*cpNum), side_stream);
+}
+
 void MAS_Preconditioner::assemble()
 {
     int       triplet_number = 0;

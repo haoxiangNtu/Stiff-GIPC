@@ -273,6 +273,82 @@ void Converter::_make_unique_block_warp_reduction(GIPCTripletMatrix& global_trip
     }
 }
 
+// [v0.9.5 PR5] Warp-cooperative head-segmented 3x3 block reduction (libuipc PR 5
+// FastSegmentalReduce pattern). Eliminates both the 1-thread-per-segment serial
+// bottleneck on large duplicate keys (e.g., zero/pinned (0,0) segments) and the
+// mid-pipeline host sync for nuniq before launch. Segments contained in a single
+// warp perform a plain store (zero atomics, zero memset); segments straddling a
+// warp boundary were pre-zeroed by conv_fast_unique and use atomicAdd.
+__global__ void _conv_warp_seg_reduce_k(const Eigen::Matrix3d* __restrict__ src_blocks,
+                                        Eigen::Matrix3d* __restrict__       scratch,
+                                        const uint32_t* __restrict__        idx_sorted,
+                                        const uint32_t* __restrict__        uid,
+                                        int                                 n)
+{
+    const int gid  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+
+    const int u      = (gid < n) ? static_cast<int>(uid[gid]) : -1;
+    const int prev_u = (gid > 0 && gid < n) ? static_cast<int>(uid[gid - 1]) : -2;
+    const int next_u = (gid + 1 < n) ? static_cast<int>(uid[gid + 1]) : -2;
+
+    double v[9];
+    if(gid < n)
+    {
+        const double* p = src_blocks[idx_sorted[gid]].data();
+#pragma unroll
+        for(int k = 0; k < 9; ++k)
+            v[k] = p[k];
+    }
+    else
+    {
+#pragma unroll
+        for(int k = 0; k < 9; ++k)
+            v[k] = 0.0;
+    }
+
+    const bool     is_head      = (lane == 0) || (u != prev_u);
+    const uint32_t head_mask    = __ballot_sync(0xffffffffu, is_head);
+    const uint32_t higher_heads = (lane < 31) ? (head_mask & (~0u << (lane + 1))) : 0u;
+    const int      last_lane    = (higher_heads != 0u) ? (__ffs(higher_heads) - 2) : 31;
+
+#pragma unroll
+    for(int off = 1; off < 32; off <<= 1)
+    {
+        if(!__any_sync(0xffffffffu, lane + off <= last_lane))
+            break;
+        double o[9];
+#pragma unroll
+        for(int k = 0; k < 9; ++k)
+            o[k] = __shfl_down_sync(0xffffffffu, v[k], off);
+        if(lane + off <= last_lane)
+        {
+#pragma unroll
+            for(int k = 0; k < 9; ++k)
+                v[k] += o[k];
+        }
+    }
+
+    const int last_cont = __shfl_sync(0xffffffffu, (next_u == u && gid < n) ? 1 : 0, 31);
+    if(gid < n && is_head)
+    {
+        const bool continues = (lane == 0 && prev_u == u) || (last_lane == 31 && last_cont != 0);
+        double*    dst       = scratch[u].data();
+        if(!continues)
+        {
+#pragma unroll
+            for(int k = 0; k < 9; ++k)
+                dst[k] = v[k];
+        }
+        else
+        {
+#pragma unroll
+            for(int k = 0; k < 9; ++k)
+                atomicAdd(&dst[k], v[k]);
+        }
+    }
+}
+
 void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                                         const int&         start,
                                         const int&         length,
@@ -290,6 +366,12 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
     auto idx_sorted  = global_triplets.block_sort_index();
     auto heads       = global_triplets.block_temp_buffer();  // head flags, then segment starts
     auto uid         = idx_in;
+
+    static const bool s_no_conv_warp = [] {
+        const char* e = std::getenv("STIFF_NO_CONV_WARP");
+        return e && e[0] && e[0] != '0';
+    }();
+    const bool use_warp = !s_no_conv_warp;
 
     const int max_dim = coord_upper_bound;
     static const bool s_no_key32 = std::getenv("STIFF_NO_CONV_KEY32") != nullptr;
@@ -323,7 +405,8 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
         ParallelFor(256)
             .kernel_name("conv_fast_unique32")
             .apply(length,
-                   [row_indices, col_indices, keys32_sorted, uid, seg_start = heads, bits, mask] __device__(int i) mutable
+                   [row_indices, col_indices, keys32_sorted, uid, seg_start = heads, scratch,
+                    n = length, use_warp, bits, mask] __device__(int i) mutable
                    {
                        const int u = uid[i];
                        if(i == 0 || u != uid[i - 1])
@@ -331,7 +414,16 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                            const uint32_t key = keys32_sorted[i];
                            row_indices[u]     = static_cast<int>(key >> bits);
                            col_indices[u]     = static_cast<int>(key & mask);
-                           seg_start[u]       = i;
+                           if(use_warp)
+                           {
+                               const int w_end = (i | 31) + 1;
+                               if(w_end < n && uid[w_end] == u)
+                                   scratch[u].setZero();
+                           }
+                           else
+                           {
+                               seg_start[u] = i;
+                           }
                        }
                    });
     }
@@ -369,7 +461,8 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
         ParallelFor(256)
             .kernel_name("conv_fast_unique")
             .apply(length,
-                   [row_indices, col_indices, keys_sorted, uid, seg_start = heads, shift, mask] __device__(int i) mutable
+                   [row_indices, col_indices, keys_sorted, uid, seg_start = heads, scratch,
+                    n = length, use_warp, shift, mask] __device__(int i) mutable
                    {
                        const int u = uid[i];
                        if(i == 0 || u != uid[i - 1])
@@ -377,26 +470,49 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                            const uint64_t key = keys_sorted[i];
                            row_indices[u]     = (int)(key >> shift);
                            col_indices[u]     = (int)(key & mask);
-                           seg_start[u]       = i;
+                           if(use_warp)
+                           {
+                               const int w_end = (i | 31) + 1;
+                               if(w_end < n && uid[w_end] == u)
+                                   scratch[u].setZero();
+                           }
+                           else
+                           {
+                               seg_start[u] = i;
+                           }
                        }
                    });
     }
-    global_triplets.h_unique_key_number = read_dev_int_pinned(uid + length - 1) + 1;
-    const int nuniq = global_triplets.h_unique_key_number;
 
-    // 4. sum each segment in sorted (stable = emission) order, reading through the permutation
-    ParallelFor(256)
-        .kernel_name("conv_fast_segment_sum")
-        .apply(nuniq,
-               [src_blocks, scratch, idx_sorted, seg_start = heads, nuniq, n = length] __device__(int u) mutable
-               {
-                   const int b = seg_start[u];
-                   const int e = (u + 1 < nuniq) ? seg_start[u + 1] : n;
-                   Eigen::Matrix3d s = src_blocks[idx_sorted[b]];
-                   for(int i = b + 1; i < e; ++i)
-                       s += src_blocks[idx_sorted[i]];
-                   scratch[u] = s;
-               });
+    int nuniq = 0;
+    if(use_warp)
+    {
+        const int tn = 256;
+        const int bn = (length + tn - 1) / tn;
+        _conv_warp_seg_reduce_k<<<bn, tn, 0, cudaStreamPerThread>>>(
+            src_blocks, scratch, idx_sorted, uid, length);
+        global_triplets.h_unique_key_number = read_dev_int_pinned(uid + length - 1) + 1;
+        nuniq                               = global_triplets.h_unique_key_number;
+    }
+    else
+    {
+        global_triplets.h_unique_key_number = read_dev_int_pinned(uid + length - 1) + 1;
+        nuniq                               = global_triplets.h_unique_key_number;
+
+        // 4. sum each segment in sorted (stable = emission) order, reading through the permutation
+        ParallelFor(256)
+            .kernel_name("conv_fast_segment_sum")
+            .apply(nuniq,
+                   [src_blocks, scratch, idx_sorted, seg_start = heads, nuniq, n = length] __device__(int u) mutable
+                   {
+                       const int b = seg_start[u];
+                       const int e = (u + 1 < nuniq) ? seg_start[u + 1] : n;
+                       Eigen::Matrix3d s = src_blocks[idx_sorted[b]];
+                       for(int i = b + 1; i < e; ++i)
+                           s += src_blocks[idx_sorted[i]];
+                       scratch[u] = s;
+                   });
+    }
     // 5. results back to [start, start + nuniq) (the input was still being read by step 4)
     CUDA_SAFE_CALL(cudaMemcpyAsync(src_blocks,
                                    scratch,

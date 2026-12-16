@@ -240,11 +240,43 @@ class GIPC
     uint32_t  m_ls_superset_count     = 0;
     int       m_ls_superset_cap       = 0;
     double    m_ls_superset_max_alpha = 0.0;
+    double    m_ls_superset_skin      = 0.0;   // [v0.9.5 PR2] extra detection skin for cross-Newton reuse
+    double    m_ls_superset_drift     = 0.0;   // [v0.9.5 PR2] accumulated per-axis drift since superset build
     bool      m_ls_superset_valid     = false;
+    bool      m_ls_superset_reused    = false; // [v0.9.5 PR2] current Newton iter reused previous superset
+    bool      m_fem_pins_synced       = false; // [v0.9.5 PR2] pinned FEM verts synced with ABD q via apply_fem_pins
     bool      m_e0_cache_valid        = false;
     bool      m_perenv_e0_cache_valid = false;
     int*      m_close_change_flag     = nullptr;
-    void      snapshotCcdSuperset(double max_alpha);
+    void      snapshotCcdSuperset(double max_alpha, double skin = 0.0);
+    inline void invalidateLsSuperset()
+    {
+        m_ls_superset_valid  = false;
+        m_ls_superset_skin   = 0.0;
+        m_ls_superset_drift  = 0.0;
+        m_ls_superset_reused = false;
+    }
+    // [v0.9.5 PR2] Stored-pair Verlet cache between BVH refreshes (libuipc 3704967c Part 3)
+    int4*     m_verlet_pairs      = nullptr;
+    uint32_t* m_verlet_ee_obj_idx = nullptr;
+    AABB*     m_verlet_vert_bvs   = nullptr;
+    int*      m_verlet_miss_dev   = nullptr;
+    uint32_t  m_verlet_count      = 0;
+    int       m_verlet_cap        = 0;
+    int       m_verlet_vert_cap   = 0;
+    double    m_verlet_gapl       = 0.0;
+    double    m_verlet_pad_scale  = 3.0;
+    int       m_verlet_hits       = 0;
+    bool      m_verlet_valid      = false;
+    inline void invalidateVerletCache()
+    {
+        m_verlet_valid     = false;
+        m_verlet_count     = 0;
+        m_verlet_gapl      = 0.0;
+        m_verlet_hits      = 0;
+        m_verlet_pad_scale = 3.0;
+    }
+    void      buildFullCPWithVerletCache(const double& alpha, const double* alpha_dev, double gapl, double hint_disp);
     void      filterCPFromSuperset();
     uint32_t h_gpNum     = 0;
 
@@ -521,6 +553,129 @@ class GIPC
     uint64_t        m_bvh_construct_sig[2] = {0, 0};
     uint64_t        m_bvh_refit_sig[2]     = {0, 0};
 
+    // [v0.9.5 PR6] Cached CUDA Graph for topology-invariant fixed energy terms
+    // (FEM kinetic/tet/tri/bend/soft + all 6 ABD energies) + dedicated non-blocking
+    // stream & private reduction scratch for concurrent overlap with contact filtering.
+    struct FixedEnergyGraphKey
+    {
+        const void* vertexes = nullptr;
+        const void* xTilta   = nullptr;
+        const void* masses   = nullptr;
+        const void* tets     = nullptr;
+        const void* tris     = nullptr;
+        const void* edges    = nullptr;
+        const void* target_v = nullptr;
+        const void* out_slots = nullptr;
+        const void* scratch   = nullptr;
+        const void* abd_q     = nullptr;
+        const void* abd_qt    = nullptr;
+        const void* abd_qp    = nullptr;
+        const void* abd_m     = nullptr;
+        const void* abd_vol   = nullptr;
+        const void* abd_bt    = nullptr;
+        const void* abd_mot   = nullptr;
+        int         counts[10] = {};
+        double      params[12] = {};
+        bool operator==(const FixedEnergyGraphKey& o) const
+        {
+            return std::memcmp(this, &o, sizeof(FixedEnergyGraphKey)) == 0;
+        }
+    };
+    cudaStream_t        m_fixed_energy_stream      = nullptr;
+    cudaEvent_t         m_fixed_energy_start_ev    = nullptr;
+    cudaEvent_t         m_fixed_energy_done_ev     = nullptr;
+    cudaGraphExec_t     m_fixed_energy_graph_exec  = nullptr;
+    double*             m_fixed_reduce_scratch     = nullptr;
+    int                 m_fixed_reduce_scratch_cap = 0;
+    FixedEnergyGraphKey m_fixed_energy_key{};
+    bool                m_fixed_energy_key_valid   = false;
+    bool launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream);
+
+    // [v0.9.5 outer-graph] Single-sync fused line-search trial CUDA Graph
+    // (step_forward + reset + GroundDetect + filterSupersetDCD || FixedEnergy
+    //  + device-count Barrier/Ground/Friction Energy + combine + D2H pack).
+    struct LsTrialParams
+    {
+        double alpha;
+        double kappa;
+        double dt2;
+        double fric_rate;
+        double gd_fric_rate;
+        int    superset_count;
+        int    cp_last;
+        int    gp_last;
+        int    check_ground_trial;
+        int    eval_energy;
+    };
+    struct LsTrialResult
+    {
+        uint32_t cp_gp[6];
+        int      gd_collapse;
+        int      gt_status;
+        double   e0;
+        double   e1;
+    };
+    struct LsTrialGraphKey
+    {
+        FixedEnergyGraphKey fixed_key{};
+        const void*         temp_verts         = nullptr;
+        const void*         move_dir           = nullptr;
+        const void*         btype              = nullptr;
+        const void*         abd_q_temp         = nullptr;
+        const void*         abd_dq             = nullptr;
+        const void*         abd_p2b            = nullptr;
+        const void*         abd_J              = nullptr;
+        const void*         pin_v              = nullptr;
+        const void*         pin_b              = nullptr;
+        const void*         pin_lo             = nullptr;
+        const void*         rest_verts         = nullptr;
+        const void*         o_verts            = nullptr;
+        const void*         superset_pairs     = nullptr;
+        const void*         superset_obj       = nullptr;
+        const void*         cp_pairs           = nullptr;
+        const void*         ccd_pairs          = nullptr;
+        const void*         mat_idx            = nullptr;
+        const void*         env_pairs          = nullptr;
+        const void*         surf_verts         = nullptr;
+        const void*         cp_last_pairs      = nullptr;
+        const void*         gp_last_pairs      = nullptr;
+        const void*         dist_coord         = nullptr;
+        const void*         tan_basis          = nullptr;
+        const void*         lambda_last        = nullptr;
+        const void*         lambda_last_gd     = nullptr;
+        const void*         vert_mu            = nullptr;
+        const void*         vert_mu_gd         = nullptr;
+        const void*         point_body_id      = nullptr;
+        const void*         ground_skip_body   = nullptr;
+        int                 surf_vert_num      = 0;
+        int                 n_fem_pins         = 0;
+        int                 max_cp_num         = 0;
+        int                 edge_num           = 0;
+        int                 ground_body_count  = 0;
+        double              dHat               = 0.0;
+        double              fDhat              = 0.0;
+        bool operator==(const LsTrialGraphKey& o) const
+        {
+            return std::memcmp(this, &o, sizeof(LsTrialGraphKey)) == 0;
+        }
+    };
+    cudaStream_t    m_ls_graph_stream      = nullptr;
+    cudaGraphExec_t m_ls_trial_graph_exec  = nullptr;
+    LsTrialGraphKey m_ls_trial_key{};
+    bool            m_ls_trial_key_valid   = false;
+    LsTrialParams*  m_d_ls_params          = nullptr;
+    LsTrialParams*  m_h_ls_params          = nullptr;
+    LsTrialResult*  m_d_ls_result          = nullptr;
+    LsTrialResult*  m_h_ls_result          = nullptr;
+    bool runFusedLsTrial(device_TetraData& TetMesh,
+                         double            alpha,
+                         bool              check_ground_trial,
+                         bool              eval_energy,
+                         int&              out_gt_status,
+                         int&              out_gd_collapse,
+                         double&           out_e0,
+                         double&           out_e1);
+
   public:
     GIPC();
     ~GIPC();
@@ -603,7 +758,8 @@ class GIPC
     double computeEnergy(device_TetraData& TetMesh);
     // Queue all FEM/contact/ABD reductions and the exact-order device combine
     // into out_scalar. No D2H or host synchronization.
-    void computeEnergy_DeviceOut(device_TetraData& TetMesh, double* out_scalar);
+    void computeEnergy_DeviceOut(device_TetraData& TetMesh, double* out_scalar,
+                                 bool fixed_already_launched = false);
 
     double Energy_Add_Reduction_Algorithm(int type, device_TetraData& TetMesh);
     // [backport] standalone per-env energy dispatcher: writes the reduced global
@@ -613,7 +769,10 @@ class GIPC
                                                     device_TetraData& TetMesh,
                                                     double* out_slot,
                                                     double* out_penv = nullptr,
-                                                    double energy_kappa = -1.0, bool prezeroed = false);
+                                                    double energy_kappa = -1.0,
+                                                    bool prezeroed = false,
+                                                    cudaStream_t stream = cudaStreamPerThread,
+                                                    double* custom_queue = nullptr);
     // [multi-env S3] per-env total energy E_g into env_out[kEnvAlphaSlots]
     // (host array). Validates Sum_g E_g == global computeEnergy. Returns global E.
     double computeEnergy_perenv(device_TetraData& TetMesh, std::vector<double>& env_out);
@@ -642,7 +801,7 @@ class GIPC
 
     double cfl_largestSpeed(double* mqueue);
 
-    bool lineSearch(device_TetraData& TetMesh, double& alpha, const double& cfl_alpha);
+    bool lineSearch(device_TetraData& TetMesh, double& alpha, const double& cfl_alpha, bool converged_skip_energy = false);
     void postLineSearch(device_TetraData& TetMesh, double alpha);
 
     bool checkEdgeTriIntersectionIfAny(device_TetraData& TetMesh);

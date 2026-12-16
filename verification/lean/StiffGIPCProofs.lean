@@ -6,14 +6,15 @@ import StiffGIPCProofs.MASIndexingAndPins
 import StiffGIPCProofs.SolverAndPreconditioners
 import StiffGIPCProofs.CollisionAndLineSearch
 import StiffGIPCProofs.ClothJointsAndMPM
+import StiffGIPCProofs.V095AccelerationsAndAudit
 
 /-!
 # Stiff-GIPC Complete Formal Verification Master Suite (Lean 4 + Mathlib)
 
-Imports all 8 formal verification modules covering the mathematical core of
-Stiff-GIPC (`v0.8.5.5 → v0.9.4`, both acceleration operators and core physics
-formulations) and audits axioms of headline theorems to prove zero `sorryAx`
-and zero custom axioms.
+Imports all 9 formal verification modules covering the mathematical core of
+Stiff-GIPC (`v0.8.5.5 → v0.9.5`, both ALL acceleration operators and ALL core
+physics formulations) and audits axioms of headline theorems to prove zero
+`sorryAx` and zero custom axioms.
 -/
 
 -- 1. Ground Friction (C1/C2 cubic clamping, analytical PSD 2x2 Hessian, 3x3 lift)
@@ -118,3 +119,58 @@ and zero custom axioms.
 #print axioms StiffGIPC.ClothJointsAndMPM.ug_psi_barrier_exact_derivs_and_strict_convex
 #print axioms StiffGIPC.ClothJointsAndMPM.hourglass_orthogonal_to_affine
 #print axioms StiffGIPC.ClothJointsAndMPM.hourglass_mutually_orthogonal
+
+-- 9. v0.9.5 Accelerations & Complete Core ABD/Joint/Gauss-Jordan Audit
+#print axioms StiffGIPC.V095AccelerationsAndAudit.fem_pin_linear_trajectory_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.fem_pin_fixed_body_zero_move
+#print axioms StiffGIPC.V095AccelerationsAndAudit.l2_sq_le_three_linf_sq
+#print axioms StiffGIPC.V095AccelerationsAndAudit.reuse_axis_sep_preserved
+#print axioms StiffGIPC.V095AccelerationsAndAudit.reuse_euclid_sep_preserved
+#print axioms StiffGIPC.V095AccelerationsAndAudit.reuse_skin_025_implies_cfl_gt_two
+#print axioms StiffGIPC.V095AccelerationsAndAudit.reuse_skin_050_euclid_implies_cfl_ge_two
+#print axioms StiffGIPC.V095AccelerationsAndAudit.host_fast_cfl_skip_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.interval_pad_overlap_iff
+#print axioms StiffGIPC.V095AccelerationsAndAudit.aabb3_pad_overlap_iff
+#print axioms StiffGIPC.V095AccelerationsAndAudit.verlet_containment_implies_pair_captured
+#print axioms StiffGIPC.V095AccelerationsAndAudit.swept_convex_lower_bound
+#print axioms StiffGIPC.V095AccelerationsAndAudit.cloth_B_col_sum_zero
+#print axioms StiffGIPC.V095AccelerationsAndAudit.cloth_structured_hessian_eq_dense
+#print axioms StiffGIPC.V095AccelerationsAndAudit.cloth_analytical_shear_psd
+#print axioms StiffGIPC.V095AccelerationsAndAudit.cloth_analytical_stretch_psd
+#print axioms StiffGIPC.V095AccelerationsAndAudit.quad_bending_kronecker_psd_and_trans_inv
+#print axioms StiffGIPC.V095AccelerationsAndAudit.warp_boundary_straddle_iff
+#print axioms StiffGIPC.V095AccelerationsAndAudit.warp_seg_reduce_invariant
+#print axioms StiffGIPC.V095AccelerationsAndAudit.warp_seg_reduce_5rounds_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.chunked_exclusive_scan_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.fixed_plus_contact_energy_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.converged_trial_preserves_feasibility
+#print axioms StiffGIPC.V095AccelerationsAndAudit.disjoint_stream_commutativity
+#print axioms StiffGIPC.V095AccelerationsAndAudit.abd_jacobi_jt_h_j_psd
+#print axioms StiffGIPC.V095AccelerationsAndAudit.abd_dyadic_mass_psd
+#print axioms StiffGIPC.V095AccelerationsAndAudit.colmajor_144_bijection
+#print axioms StiffGIPC.V095AccelerationsAndAudit.abd_revolute_driving_block_k_psd
+#print axioms StiffGIPC.V095AccelerationsAndAudit.abd_joint_hessian_q_independent
+#print axioms StiffGIPC.V095AccelerationsAndAudit.prismatic_joint_psd_and_axis_nullspace
+#print axioms StiffGIPC.V095AccelerationsAndAudit.gauss_jordan_augmented_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.swept_aabb_sep_implies_dist_ge
+#print axioms StiffGIPC.V095AccelerationsAndAudit.narrow_toi_swept_aabb_slackness_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.refined_toi_gate_closed_unused
+#print axioms StiffGIPC.V095AccelerationsAndAudit.warp_ballot_emit_bijection
+#print axioms StiffGIPC.V095AccelerationsAndAudit.monotone_key_atomic_min_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.accd_iter0_lipschitz_early_exit_exact
+-- 10. v0.9.5 Outer-Loop, Direct Small-ABD Cholesky, Static MAS & Grid-Stride Proofs
+#print axioms StiffGIPC.V095AccelerationsAndAudit.temp_buffer_geometric_growth_safe
+#print axioms StiffGIPC.V095AccelerationsAndAudit.temp_buffer_doubling_exponential
+#print axioms StiffGIPC.V095AccelerationsAndAudit.static_mas_contact_augmented_spd
+#print axioms StiffGIPC.V095AccelerationsAndAudit.warp_abd_grad_zero_skip_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.small_abd_block3x3_eq_full_jt_h_j
+#print axioms StiffGIPC.V095AccelerationsAndAudit.small_abd_jt_h_j_transpose_eq
+#print axioms StiffGIPC.V095AccelerationsAndAudit.small_abd_upper_idx_bijection
+#print axioms StiffGIPC.V095AccelerationsAndAudit.cholesky_lower_tri_spd_and_unique_solve
+#print axioms StiffGIPC.V095AccelerationsAndAudit.cholesky_right_looking_rank1_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.fused_kappa_single_pass_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.semi_implicit_exit_alpha1_energy_unused
+#print axioms StiffGIPC.V095AccelerationsAndAudit.deferred_dcd_snapshot_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.grid_stride_partition_bijection
+#print axioms StiffGIPC.V095AccelerationsAndAudit.trimesh_centroid_shift_volume_exact
+#print axioms StiffGIPC.V095AccelerationsAndAudit.abd_centered_mass12_strict_spd

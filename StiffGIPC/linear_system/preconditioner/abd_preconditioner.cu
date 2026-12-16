@@ -17,6 +17,11 @@ void ABDPreconditioner::assemble()
     m_abd._cal_abd_system_preconditioner(m_sim_data);
 }
 
+void ABDPreconditioner::assemble_overlap(cudaStream_t side_stream, cudaEvent_t fork_event)
+{
+    m_abd._cal_abd_system_preconditioner(m_sim_data, side_stream, fork_event);
+}
+
 static __global__ void _apply_abd_coupled_inv_k(const double* __restrict__ r,
                                                 double* __restrict__       z,
                                                 const double* __restrict__ P_inv,

@@ -161,9 +161,15 @@ class GlobalLinearSystem
     Spmv                           m_spmv;
     Converter                      m_converter;
     muda::DeviceDenseVector<Float> fake_y;
+    // [v0.9.5 PR5] Dual-stream overlap for preconditioner setup (ABD invert + MAS reorder || BCOO convert)
+    cudaStream_t                   m_precond_stream  = nullptr;
+    cudaEvent_t                    m_precond_fork_ev = nullptr;
+    cudaEvent_t                    m_precond_join_ev = nullptr;
+    muda::DeviceBuffer<double>     m_small_dense_A;
 
 
     bool build_linear_system();
+    bool try_solve_small_direct_cholesky(SizeT& out_iter);
     void distribute_solution();
     void apply_preconditioner(muda::DenseVectorView<Float>  z,
                               muda::CDenseVectorView<Float> r);

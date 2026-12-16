@@ -45,6 +45,7 @@ class MAS_Preconditioner : public LocalPreconditioner
   public:
     MAS_Preconditioner(FEMLinearSubsystem& subsystem, MASPreconditioner& mMAS, double* mMasses, uint32_t* mCpNum);
     virtual void assemble() override;
+    virtual bool prepare_before_convert(cudaStream_t side_stream) override;
     virtual void apply(muda::CDenseVectorView<Float> r, muda::DenseVectorView<Float> z) override;
     //const int preconditioner_id = 1;
 };

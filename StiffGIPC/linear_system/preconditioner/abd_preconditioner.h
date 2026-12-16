@@ -15,6 +15,7 @@ class ABDPreconditioner : public LocalPreconditioner
   public:
     ABDPreconditioner(ABDLinearSubsystem& subsystem, ABDSystem& abd, ABDSimData& sim_data);
     virtual void assemble() override;
+    virtual void assemble_overlap(cudaStream_t side_stream, cudaEvent_t fork_event) override;
     virtual void apply(muda::CDenseVectorView<Float> r, muda::DenseVectorView<Float> z) override;
     //const int preconditioner_id = 0;
 

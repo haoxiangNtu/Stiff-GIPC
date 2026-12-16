@@ -2379,55 +2379,165 @@ __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d*
     if(idx >= triangleNum)
         return;
 
-    __GEIGEN__::Matrix6x9d PFPX = __computePFDsPX3D_6x9_double(trimInverses[idx]);
+    // [v0.9.5 PR4] Structured dF/dx = B (x) I_3 analytical Baraff-Witkin shell
+    // gradient + PSD-projected Hessian in registers (zero Matrix6x9/6x6/9x9 stack spill).
+    const uint3 tri = triangles[idx];
+    const double3 x0 = vertexes[tri.x];
+    const double3 x1 = vertexes[tri.y];
+    const double3 x2 = vertexes[tri.z];
 
-    __GEIGEN__::Matrix3x2d Ds;
-    __calculateDs2D_double(vertexes, triangles[idx], Ds);
-    __GEIGEN__::Matrix3x2d F = __GEIGEN__::__M3x2_M2x2_Multiply(Ds, trimInverses[idx]);
+    const __GEIGEN__::Matrix2x2d dm = trimInverses[idx];
+    const double d0 = dm.m[0][0], d2 = dm.m[0][1];
+    const double d1 = dm.m[1][0], d3 = dm.m[1][1];
+    const double b[3][2] = {
+        {-(d0 + d1), -(d2 + d3)},
+        { d0,          d2      },
+        { d1,          d3      }
+    };
 
-    __GEIGEN__::Matrix3x2d PEPF =
-        __computePEPF_BaraffWitkinStretch_double(F, stretchStiff, shearhStiff, strainRate);
+    const double e1x = x1.x - x0.x, e1y = x1.y - x0.y, e1z = x1.z - x0.z;
+    const double e2x = x2.x - x0.x, e2y = x2.y - x0.y, e2z = x2.z - x0.z;
 
+    const double fu[3] = { e1x * d0 + e2x * d1, e1y * d0 + e2y * d1, e1z * d0 + e2z * d1 };
+    const double fv[3] = { e1x * d2 + e2x * d3, e1y * d2 + e2y * d3, e1z * d2 + e2z * d3 };
 
-    __GEIGEN__::Vector6 pepf = __GEIGEN__::__Mat3x2_to_vec6_double(PEPF);
+    const double I5u = fu[0] * fu[0] + fu[1] * fu[1] + fu[2] * fu[2];
+    const double I5v = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2];
+    const double su  = sqrt(I5u);
+    const double sv  = sqrt(I5v);
+    const double inv_su = (su > 1e-15) ? (1.0 / su) : 0.0;
+    const double inv_sv = (sv > 1e-15) ? (1.0 / sv) : 0.0;
+    const double I6  = fu[0] * fv[0] + fu[1] * fv[1] + fu[2] * fv[2];
 
+    double ucoeff = 1.0 - inv_su;
+    if(I5u > 1.0) ucoeff += 1.5 * strainRate * (su + inv_su - 2.0);
+    double vcoeff = 1.0 - inv_sv;
+    if(I5v > 1.0) vcoeff += 1.5 * strainRate * (sv + inv_sv - 2.0);
 
-    __GEIGEN__::Matrix9x6d PFPXTranspose = __GEIGEN__::__Transpose6x9(PFPX);
-    __GEIGEN__::Vector9    f =
-        __GEIGEN__::__s_vec9_multiply(__GEIGEN__::__M9x6_v6_multiply(PFPXTranspose, pepf),
-                                      IPC_dt * IPC_dt * area[idx]);
-    //printf("%f  %f  %f  %f  %f  %f  %f  %f  %f  %f  %f  %f\n", f.v[0], f.v[1], f.v[2], f.v[3], f.v[4], f.v[5], f.v[6], f.v[7], f.v[8], f.v[9], f.v[10], f.v[11]);
+    const double k_su = 2.0 * stretchStiff * ucoeff;
+    const double k_sv = 2.0 * stretchStiff * vcoeff;
+    const double k_sh = 2.0 * shearhStiff * I6;
+    const double pu[3] = { k_su * fu[0] + k_sh * fv[0],
+                           k_su * fu[1] + k_sh * fv[1],
+                           k_su * fu[2] + k_sh * fv[2] };
+    const double pv[3] = { k_sv * fv[0] + k_sh * fu[0],
+                           k_sv * fv[1] + k_sh * fu[1],
+                           k_sv * fv[2] + k_sh * fu[2] };
 
+    const double sc = IPC_dt * IPC_dt * area[idx];
+    const unsigned int vids[3] = { tri.x, tri.y, tri.z };
+#pragma unroll
+    for(int a = 0; a < 3; ++a)
     {
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].x) * 3 + 0) * BINNED_K, f.v[0]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].x) * 3 + 1) * BINNED_K, f.v[1]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].x) * 3 + 2) * BINNED_K, f.v[2]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].y) * 3 + 0) * BINNED_K, f.v[3]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].y) * 3 + 1) * BINNED_K, f.v[4]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].y) * 3 + 2) * BINNED_K, f.v[5]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].z) * 3 + 0) * BINNED_K, f.v[6]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].z) * 3 + 1) * BINNED_K, f.v[7]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].z) * 3 + 2) * BINNED_K, f.v[8]);
+        const double ba0 = b[a][0], ba1 = b[a][1];
+        const size_t base = (size_t)vids[a] * 3;
+        binned_deposit(g_gbin + (base + 0) * BINNED_K, sc * (ba0 * pu[0] + ba1 * pv[0]));
+        binned_deposit(g_gbin + (base + 1) * BINNED_K, sc * (ba0 * pu[1] + ba1 * pv[1]));
+        binned_deposit(g_gbin + (base + 2) * BINNED_K, sc * (ba0 * pu[2] + ba1 * pv[2]));
     }
 
-    __GEIGEN__::Matrix6x6d Hq = __GEIGEN__::__s_M6x6_Multiply(
-        __project_BaraffWitkinStretch_H(F, strainRate), stretchStiff);
+    // Analytical PSD-projected stretch Hessian scalars
+    const double d_u = (su > 1.0) ? ((su - 1.0) * (3.0 * su * strainRate - 3.0 * strainRate + 2.0) * inv_su) : 0.0;
+    const double d_v = (sv > 1.0) ? ((sv - 1.0) * (3.0 * sv * strainRate - 3.0 * strainRate + 2.0) * inv_sv) : 0.0;
+    const double c_u = (su > 1.0) ? ((3.0 * I5u * strainRate - 3.0 * strainRate + 2.0) * inv_su) : 2.0;
+    const double c_v = (sv > 1.0) ? ((3.0 * I5v * strainRate - 3.0 * strainRate + 2.0) * inv_sv) : 2.0;
+    const double hfu[3] = { fu[0] * inv_su, fu[1] * inv_su, fu[2] * inv_su };
+    const double hfv[3] = { fv[0] * inv_sv, fv[1] * inv_sv, fv[2] * inv_sv };
 
-    __GEIGEN__::__Mat_add(
-        Hq, __GEIGEN__::__s_M6x6_Multiply(__project_BaraffWitkinShear_H(F), shearhStiff), Hq);
+    // Analytical PSD-projected shear Hessian scalars
+    const double sgn = (I6 >= 0.0) ? 1.0 : -1.0;
+    const double a6  = fabs(I6);
+    const double I2  = I5u + I5v;
+    const double lambda0 = 0.5 * (I2 + sqrt(I2 * I2 + 12.0 * I6 * I6));
+    double q0u[3] = { I6 * fu[0] + lambda0 * fv[0],
+                      I6 * fu[1] + lambda0 * fv[1],
+                      I6 * fu[2] + lambda0 * fv[2] };
+    double q0v[3] = { I6 * fv[0] + lambda0 * fu[0],
+                      I6 * fv[1] + lambda0 * fu[1],
+                      I6 * fv[2] + lambda0 * fu[2] };
+    const double nq2 = q0u[0] * q0u[0] + q0u[1] * q0u[1] + q0u[2] * q0u[2]
+                     + q0v[0] * q0v[0] + q0v[1] * q0v[1] + q0v[2] * q0v[2];
+    const double inv_nq = (nq2 > 0.0) ? (1.0 / sqrt(nq2)) : 0.0;
+    q0u[0] *= inv_nq; q0u[1] *= inv_nq; q0u[2] *= inv_nq;
+    q0v[0] *= inv_nq; q0v[1] *= inv_nq; q0v[2] *= inv_nq;
 
-    __GEIGEN__::Matrix9x6d M9x6_temp =
-        __GEIGEN__::__M9x6_M6x6_Multiply(PFPXTranspose, Hq);
-    __GEIGEN__::Matrix9x9d H = __GEIGEN__::__M9x6_M6x9_Multiply(M9x6_temp, PFPX);
-    H = __GEIGEN__::__s_M9x9_Multiply(H, area[idx] * IPC_dt * IPC_dt);
-    //Hessians[idx + offset] = H;
+    const double w[3] = { 0.5 * (q0u[0] + sgn * q0v[0]),
+                          0.5 * (q0u[1] + sgn * q0v[1]),
+                          0.5 * (q0u[2] + sgn * q0v[2]) };
+    const double w2      = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    const double alpha_I = shearhStiff * a6;
+    const double beta_w  = (w2 > 0.0) ? (shearhStiff * a6 / w2) : 0.0;
+    const double gamma_q = 2.0 * shearhStiff * lambda0;
 
-    unsigned int global_fem_offset[3] = {triangles[idx].x + global_hessian_fem_offset,
-                                         triangles[idx].y + global_hessian_fem_offset,
-                                         triangles[idx].z + global_hessian_fem_offset};
+    const double diag_u = sc * (stretchStiff * d_u + alpha_I);
+    const double diag_v = sc * (stretchStiff * d_v + alpha_I);
+    const double diag_uv = sc * (sgn * alpha_I);
+    const double sc_cu  = sc * stretchStiff * c_u;
+    const double sc_cv  = sc * stretchStiff * c_v;
+    const double sc_bw  = sc * beta_w;
+    const double sc_sbw = sc * sgn * beta_w;
+    const double sc_gq  = sc * gamma_q;
 
-    write_triplet_fem<9, 9>(
-        triplet_values, row_ids, col_ids, global_fem_offset, H.m, global_offset + idx * 6);
+    double Huu[3][3], Hvv[3][3], Huv[3][3];
+#pragma unroll
+    for(int r = 0; r < 3; ++r)
+    {
+#pragma unroll
+        for(int c = 0; c < 3; ++c)
+        {
+            const double wrwc = w[r] * w[c];
+            Huu[r][c] = ((r == c) ? diag_u : 0.0) + sc_cu * hfu[r] * hfu[c]
+                      - sc_bw * wrwc + sc_gq * q0u[r] * q0u[c];
+            Hvv[r][c] = ((r == c) ? diag_v : 0.0) + sc_cv * hfv[r] * hfv[c]
+                      - sc_bw * wrwc + sc_gq * q0v[r] * q0v[c];
+            Huv[r][c] = ((r == c) ? diag_uv : 0.0)
+                      - sc_sbw * wrwc + sc_gq * q0u[r] * q0v[c];
+        }
+    }
+
+    const int gnode[3] = { (int)tri.x + global_hessian_fem_offset,
+                           (int)tri.y + global_hessian_fem_offset,
+                           (int)tri.z + global_hessian_fem_offset };
+    int slot = global_offset + idx * 6;
+#pragma unroll
+    for(int a = 0; a < 3; ++a)
+    {
+#pragma unroll
+        for(int c = a; c < 3; ++c)
+        {
+            const double cuu = b[a][0] * b[c][0];
+            const double cuv = b[a][0] * b[c][1];
+            const double cvu = b[a][1] * b[c][0];
+            const double cvv = b[a][1] * b[c][1];
+            const int row = gnode[a];
+            const int col = gnode[c];
+            Eigen::Matrix3d M;
+            if(row <= col)
+            {
+                row_ids[slot] = row;
+                col_ids[slot] = col;
+#pragma unroll
+                for(int r = 0; r < 3; ++r)
+#pragma unroll
+                    for(int k = 0; k < 3; ++k)
+                        M(r, k) = cuu * Huu[r][k] + cuv * Huv[r][k]
+                                + cvu * Huv[k][r] + cvv * Hvv[r][k];
+            }
+            else
+            {
+                row_ids[slot] = col;
+                col_ids[slot] = row;
+#pragma unroll
+                for(int r = 0; r < 3; ++r)
+#pragma unroll
+                    for(int k = 0; k < 3; ++k)
+                        M(r, k) = cuu * Huu[k][r] + cuv * Huv[k][r]
+                                + cvu * Huv[r][k] + cvv * Hvv[k][r];
+            }
+            triplet_values[slot] = M;
+            ++slot;
+        }
+    }
 }
 
 __global__ void _calculate_triangle_fem_gradient(__GEIGEN__::Matrix2x2d* trimInverses,
@@ -2445,35 +2555,50 @@ __global__ void _calculate_triangle_fem_gradient(__GEIGEN__::Matrix2x2d* trimInv
     if(idx >= triangleNum)
         return;
 
-    __GEIGEN__::Matrix6x9d PFPX = __computePFDsPX3D_6x9_double(trimInverses[idx]);
-
-    __GEIGEN__::Matrix3x2d Ds;
-    __calculateDs2D_double(vertexes, triangles[idx], Ds);
-    __GEIGEN__::Matrix3x2d F = __GEIGEN__::__M3x2_M2x2_Multiply(Ds, trimInverses[idx]);
-
-    __GEIGEN__::Matrix3x2d PEPF =
-        __computePEPF_BaraffWitkinStretch_double(F, stretchStiff, shearhStiff, strainRate);
-
-
-    __GEIGEN__::Vector6 pepf = __GEIGEN__::__Mat3x2_to_vec6_double(PEPF);
-
-
-    __GEIGEN__::Matrix9x6d PFPXTranspose = __GEIGEN__::__Transpose6x9(PFPX);
-    __GEIGEN__::Vector9    f =
-        __GEIGEN__::__s_vec9_multiply(__GEIGEN__::__M9x6_v6_multiply(PFPXTranspose, pepf),
-                                      IPC_dt * IPC_dt * area[idx]);
-    //printf("%f  %f  %f  %f  %f  %f  %f  %f  %f  %f  %f  %f\n", f.v[0], f.v[1], f.v[2], f.v[3], f.v[4], f.v[5], f.v[6], f.v[7], f.v[8], f.v[9], f.v[10], f.v[11]);
-
+    const uint3 tri = triangles[idx];
+    const double3 x0 = vertexes[tri.x];
+    const double3 x1 = vertexes[tri.y];
+    const double3 x2 = vertexes[tri.z];
+    const __GEIGEN__::Matrix2x2d dm = trimInverses[idx];
+    const double d0 = dm.m[0][0], d2 = dm.m[0][1];
+    const double d1 = dm.m[1][0], d3 = dm.m[1][1];
+    const double b[3][2] = {
+        {-(d0 + d1), -(d2 + d3)},
+        { d0,          d2      },
+        { d1,          d3      }
+    };
+    const double e1x = x1.x - x0.x, e1y = x1.y - x0.y, e1z = x1.z - x0.z;
+    const double e2x = x2.x - x0.x, e2y = x2.y - x0.y, e2z = x2.z - x0.z;
+    const double fu[3] = { e1x * d0 + e2x * d1, e1y * d0 + e2y * d1, e1z * d0 + e2z * d1 };
+    const double fv[3] = { e1x * d2 + e2x * d3, e1y * d2 + e2y * d3, e1z * d2 + e2z * d3 };
+    const double I5u = fu[0] * fu[0] + fu[1] * fu[1] + fu[2] * fu[2];
+    const double I5v = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2];
+    const double su  = sqrt(I5u), sv = sqrt(I5v);
+    const double inv_su = 1.0 / su, inv_sv = 1.0 / sv;
+    const double I6  = fu[0] * fv[0] + fu[1] * fv[1] + fu[2] * fv[2];
+    double ucoeff = 1.0 - inv_su;
+    if(I5u > 1.0) ucoeff += 1.5 * strainRate * (su + inv_su - 2.0);
+    double vcoeff = 1.0 - inv_sv;
+    if(I5v > 1.0) vcoeff += 1.5 * strainRate * (sv + inv_sv - 2.0);
+    const double k_su = 2.0 * stretchStiff * ucoeff;
+    const double k_sv = 2.0 * stretchStiff * vcoeff;
+    const double k_sh = 2.0 * shearhStiff * I6;
+    const double pu[3] = { k_su * fu[0] + k_sh * fv[0],
+                           k_su * fu[1] + k_sh * fv[1],
+                           k_su * fu[2] + k_sh * fv[2] };
+    const double pv[3] = { k_sv * fv[0] + k_sh * fu[0],
+                           k_sv * fv[1] + k_sh * fu[1],
+                           k_sv * fv[2] + k_sh * fu[2] };
+    const double sc = IPC_dt * IPC_dt * area[idx];
+    const unsigned int vids[3] = { tri.x, tri.y, tri.z };
+#pragma unroll
+    for(int a = 0; a < 3; ++a)
     {
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].x) * 3 + 0) * BINNED_K, f.v[0]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].x) * 3 + 1) * BINNED_K, f.v[1]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].x) * 3 + 2) * BINNED_K, f.v[2]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].y) * 3 + 0) * BINNED_K, f.v[3]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].y) * 3 + 1) * BINNED_K, f.v[4]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].y) * 3 + 2) * BINNED_K, f.v[5]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].z) * 3 + 0) * BINNED_K, f.v[6]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].z) * 3 + 1) * BINNED_K, f.v[7]);
-        binned_deposit(g_gbin + ((size_t)(triangles[idx].z) * 3 + 2) * BINNED_K, f.v[8]);
+        const double ba0 = b[a][0], ba1 = b[a][1];
+        const size_t base = (size_t)vids[a] * 3;
+        binned_deposit(g_gbin + (base + 0) * BINNED_K, sc * (ba0 * pu[0] + ba1 * pv[0]));
+        binned_deposit(g_gbin + (base + 1) * BINNED_K, sc * (ba0 * pu[1] + ba1 * pv[1]));
+        binned_deposit(g_gbin + (base + 2) * BINNED_K, sc * (ba0 * pu[2] + ba1 * pv[2]));
     }
 }
 
@@ -2904,97 +3029,52 @@ __global__ void _calculate_quad_bending_gradient_hessian(const double3* vertexes
 
     const Eigen::Matrix4d& Q = quad_bending_Q[idx];
 
-    // Collect current positions (MUST match CPU-IPC: [edge[0], edge[1], trig1_outer, trig2_outer])
-    auto x0 = vertexes[edge.x];  // edge[0]
-    auto x1 = vertexes[edge.y];  // edge[1]
-    auto x2 = vertexes[adj.x];   // trig1_outer
-    auto x3 = vertexes[adj.y];   // trig2_outer
+    // [v0.9.5 PR4] Zero-stack register-only quadratic bending assembly:
+    // H_ij = (coef * Q_ij) * I_3, so avoid materializing 12x12 matrix on local stack.
+    const unsigned int vidx[4] = { edge.x, edge.y, adj.x, adj.y };
+    const double3 xv[4] = { vertexes[edge.x], vertexes[edge.y], vertexes[adj.x], vertexes[adj.y] };
 
-    Eigen::Vector3d x_eigen[4];
-    x_eigen[0] = Eigen::Vector3d(x0.x, x0.y, x0.z);
-    x_eigen[1] = Eigen::Vector3d(x1.x, x1.y, x1.z);
-    x_eigen[2] = Eigen::Vector3d(x2.x, x2.y, x2.z);
-    x_eigen[3] = Eigen::Vector3d(x3.x, x3.y, x3.z);
+    const double3 rest_x0 = rest_vertexes[edge.x];
+    const double3 rest_x1 = rest_vertexes[edge.y];
+    const double  length  = __GEIGEN__::__norm(__GEIGEN__::__minus(rest_x0, rest_x1));
+    const double  coef    = length * bendStiff * IPC_dt * IPC_dt;
 
-    // Compute gradient: g_i = Q_ij * x_j
-    Eigen::Matrix<double, 12, 1> grad;
-    for(int i = 0; i < 4; i++)
+#pragma unroll
+    for(int i = 0; i < 4; ++i)
     {
-        Eigen::Vector3d g_i = Eigen::Vector3d::Zero();
-        for(int j = 0; j < 4; j++)
-        {
-            g_i += Q(i, j) * x_eigen[j];
-        }
-        grad.block<3, 1>(i * 3, 0) = g_i;
+        const double q0 = Q(i, 0), q1 = Q(i, 1), q2 = Q(i, 2), q3 = Q(i, 3);
+        const double gx = coef * (q0 * xv[0].x + q1 * xv[1].x + q2 * xv[2].x + q3 * xv[3].x);
+        const double gy = coef * (q0 * xv[0].y + q1 * xv[1].y + q2 * xv[2].y + q3 * xv[3].y);
+        const double gz = coef * (q0 * xv[0].z + q1 * xv[1].z + q2 * xv[2].z + q3 * xv[3].z);
+        const size_t base = (size_t)vidx[i] * 3;
+        binned_deposit(g_gbin + (base + 0) * BINNED_K, gx);
+        binned_deposit(g_gbin + (base + 1) * BINNED_K, gy);
+        binned_deposit(g_gbin + (base + 2) * BINNED_K, gz);
     }
 
-    auto rest_x0 = rest_vertexes[edge.x];
-    auto rest_x1 = rest_vertexes[edge.y];
+    const int gnode[4] = { (int)vidx[0] + global_hessian_fem_offset,
+                           (int)vidx[1] + global_hessian_fem_offset,
+                           (int)vidx[2] + global_hessian_fem_offset,
+                           (int)vidx[3] + global_hessian_fem_offset };
 
-    double length = __GEIGEN__::__norm(__GEIGEN__::__minus(rest_x0, rest_x1));
-
-    // Scale by stiffness and time step
-    double coef = length * bendStiff * IPC_dt * IPC_dt;
-    grad *= coef;
-
-    // Accumulate gradient using atomic operations
-    // Order matches Q matrix: [edge[0], edge[1], trig1_outer, trig2_outer]
-    unsigned int vertex_indices[4] = {edge.x, edge.y, adj.x, adj.y};
-    for(int i = 0; i < 4; i++)
+    int slot = global_offset + idx * 10;
+#pragma unroll
+    for(int ii = 0; ii < 4; ++ii)
     {
-        binned_deposit(g_gbin + ((size_t)(vertex_indices[i]) * 3 + 0) * BINNED_K, grad(i * 3 + 0));
-        binned_deposit(g_gbin + ((size_t)(vertex_indices[i]) * 3 + 1) * BINNED_K, grad(i * 3 + 1));
-        binned_deposit(g_gbin + ((size_t)(vertex_indices[i]) * 3 + 2) * BINNED_K, grad(i * 3 + 2));
-    }
-
-    // Compute Hessian: H_ij = Q_ij * I_3x3
-    // The Hessian is constant (doesn't depend on current position)!
-    // This is the key advantage of quadratic bending over angle-based bending.
-    Eigen::Matrix<double, 12, 12> H;
-    for(int i = 0; i < 4; i++)
-    {
-        for(int j = 0; j < 4; j++)
+#pragma unroll
+        for(int jj = ii; jj < 4; ++jj)
         {
-            // H_ij = Q_ij * I_3x3
-            H.block<3, 3>(i * 3, j * 3) = Q(i, j) * Eigen::Matrix3d::Identity();
-        }
-    }
-
-    // Scale by stiffness and time step
-    H *= coef;
-
-    // Make positive definite (optional, Q should already be PSD)
-    // Temporarily disable this to debug
-    // makePDSNK<double, 12>(H);
-
-    // Write upper triangular blocks to triplet format
-    unsigned int fem_global_index[4] = {vertex_indices[0] + global_hessian_fem_offset,
-                                        vertex_indices[1] + global_hessian_fem_offset,
-                                        vertex_indices[2] + global_hessian_fem_offset,
-                                        vertex_indices[3] + global_hessian_fem_offset};
-
-    int gtrioff = global_offset + idx * 10;
-    int kk      = 0;
-    for(int ii = 0; ii < 4; ii++)
-    {
-        for(int jj = ii; jj < 4; jj++)
-        {
-            int row = fem_global_index[ii];
-            int col = fem_global_index[jj];
-
-            if(row <= col)
-            {
-                row_ids[gtrioff + kk]        = row;
-                col_ids[gtrioff + kk]        = col;
-                triplet_values[gtrioff + kk] = H.block<3, 3>(ii * 3, jj * 3);
-            }
-            else
-            {
-                row_ids[gtrioff + kk] = col;
-                col_ids[gtrioff + kk] = row;
-                triplet_values[gtrioff + kk] = H.block<3, 3>(jj * 3, ii * 3).transpose();
-            }
-            kk++;
+            const int row = gnode[ii];
+            const int col = gnode[jj];
+            const double val = coef * Q(ii, jj);  // Q is symmetric; val * I_3 is symmetric
+            row_ids[slot] = (row <= col) ? row : col;
+            col_ids[slot] = (row <= col) ? col : row;
+            Eigen::Matrix3d M = Eigen::Matrix3d::Zero();
+            M(0, 0) = val;
+            M(1, 1) = val;
+            M(2, 2) = val;
+            triplet_values[slot] = M;
+            ++slot;
         }
     }
 }

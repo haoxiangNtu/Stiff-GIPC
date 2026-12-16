@@ -3166,6 +3166,7 @@ void SimEngine::set_fixed_joint_strength(int idx, double kappa)
                               &host_jd,
                               sizeof(JointConstraintGPUData),
                               cudaMemcpyHostToDevice));
+    abd_sys.invalidate_joint_hess_cache();
     std::cout << "[set_fixed_joint_strength] joint #" << idx
               << " kappa = " << kappa << std::endl;
 }
@@ -4234,6 +4235,10 @@ void SimEngine::reset_transient_contact_state()
     // [fric-anchor] the persistent anchors describe the previous episode's
     // contacts — teleported bodies must not inherit them.
     g.clearFrictionAnchors();
+    g.invalidateLsSuperset();
+    g.invalidateVerletCache();
+    g.m_bvh_updates_in_frame = 0;
+    g.m_fem_pins_synced = false;
 }
 
 
@@ -4889,6 +4894,9 @@ void SimEngine::teleport_abd_bodies(const int* body_offsets, const double* mat4x
                 (size_t)abd_pts * sizeof(double3), cudaMemcpyDeviceToDevice));
         }
     }
+    impl.ipc.invalidateLsSuperset();
+    impl.ipc.invalidateVerletCache();
+    impl.ipc.m_fem_pins_synced = false;
 }
 
 void SimEngine::get_abd_body_velocities(const int* body_offsets, double* out_mat4x4, int count) const
@@ -4995,6 +5003,9 @@ void SimEngine::set_vertex_positions_gpu(const double* xyz, int count)
     {
         CUDA_SAFE_CALL(cudaMemcpy(m_impl->ipc._vertexes, xyz,
                                   n * sizeof(double3), cudaMemcpyHostToDevice));
+        m_impl->ipc.invalidateLsSuperset();
+        m_impl->ipc.invalidateVerletCache();
+        m_impl->ipc.m_fem_pins_synced = false;
         return;
     }
     std::vector<double3> tmp(n);
@@ -5010,6 +5021,9 @@ void SimEngine::set_vertex_positions_gpu(const double* xyz, int count)
     }
     CUDA_SAFE_CALL(cudaMemcpy(m_impl->ipc._vertexes, tmp.data(),
                               n * sizeof(double3), cudaMemcpyHostToDevice));
+    m_impl->ipc.invalidateLsSuperset();
+    m_impl->ipc.invalidateVerletCache();
+    m_impl->ipc.m_fem_pins_synced = false;
 }
 
 void SimEngine::set_vertex_velocities_gpu(const double* xyz, int count)
@@ -5055,6 +5069,9 @@ void SimEngine::teleport_fem_vertices(const double* xyz, int count,
         fem_offset = m_impl->fem_body_ranges[0].vertex_start;
     int n = std::min(count, static_cast<int>(m_impl->ipc.vertexNum) - fem_offset);
     if(n <= 0) return;
+    m_impl->ipc.invalidateLsSuperset();
+    m_impl->ipc.invalidateVerletCache();
+    m_impl->ipc.m_fem_pins_synced = false;
     double3* p_base  = m_impl->ipc._vertexes        + fem_offset;
     double3* o_base  = m_impl->d_tetMesh.o_vertexes  + fem_offset;
     double3* xt_base = m_impl->d_tetMesh.xTilta      + fem_offset;

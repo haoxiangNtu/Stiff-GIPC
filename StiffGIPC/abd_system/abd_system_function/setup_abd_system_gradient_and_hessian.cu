@@ -337,6 +337,166 @@ __global__ void write_abd_body_hessian(
     write_triplet_cv(triplet, row, col, index, matrix_input[idx], offset);
 }
 
+// [v0.9.5] Exact closed-form 3x3 block (ii, jj) of J(x)^T * H * J(y) (matches ABDJacobi::JT_H_J
+// bit-for-bit without forming a 12x12 temporary).
+__device__ __forceinline__ void _accum_jt_h_j_block3x3(const Vector3&         x,
+                                                       const Eigen::Matrix3d& H,
+                                                       const Vector3&         y,
+                                                       int                    ii,
+                                                       int                    jj,
+                                                       double                 scale,
+                                                       double                 m[9])
+{
+    if(ii == 0 && jj == 0)
+    {
+        m[0] += scale * H(0, 0); m[1] += scale * H(0, 1); m[2] += scale * H(0, 2);
+        m[3] += scale * H(1, 0); m[4] += scale * H(1, 1); m[5] += scale * H(1, 2);
+        m[6] += scale * H(2, 0); m[7] += scale * H(2, 1); m[8] += scale * H(2, 2);
+    }
+    else if(ii == 0)
+    {
+        const int    c  = jj - 1;
+        const double h0 = scale * H(0, c);
+        const double h1 = scale * H(1, c);
+        const double h2 = scale * H(2, c);
+        const double y0 = y(0), y1 = y(1), y2 = y(2);
+        m[0] += h0 * y0; m[1] += h0 * y1; m[2] += h0 * y2;
+        m[3] += h1 * y0; m[4] += h1 * y1; m[5] += h1 * y2;
+        m[6] += h2 * y0; m[7] += h2 * y1; m[8] += h2 * y2;
+    }
+    else if(jj == 0)
+    {
+        const int    r  = ii - 1;
+        const double h0 = scale * H(r, 0);
+        const double h1 = scale * H(r, 1);
+        const double h2 = scale * H(r, 2);
+        const double x0 = x(0), x1 = x(1), x2 = x(2);
+        m[0] += x0 * h0; m[1] += x0 * h1; m[2] += x0 * h2;
+        m[3] += x1 * h0; m[4] += x1 * h1; m[5] += x1 * h2;
+        m[6] += x2 * h0; m[7] += x2 * h1; m[8] += x2 * h2;
+    }
+    else
+    {
+        const double s  = scale * H(ii - 1, jj - 1);
+        const double x0 = s * x(0), x1 = s * x(1), x2 = s * x(2);
+        const double y0 = y(0), y1 = y(1), y2 = y(2);
+        m[0] += x0 * y0; m[1] += x0 * y1; m[2] += x0 * y2;
+        m[3] += x1 * y0; m[4] += x1 * y1; m[5] += x1 * y2;
+        m[6] += x2 * y0; m[7] += x2 * y1; m[8] += x2 * y2;
+    }
+}
+
+// [v0.9.5] Zero-atomic single-kernel direct small-ABD (N <= 4, n <= 48) contact projection +
+// body-Hessian fusion. Launches U = nb3*(nb3+1)/2 blocks (1 block per unique upper-triangular
+// 3x3 block (rb, cb)); each thread accumulates 9 register doubles and reduces via warp shuffle,
+// writing directly to global_triplets[0..U-1]. Eliminates converter3x3 RadixSort + D2H sync,
+// write_barrier_hessian, write_abd_body_hessian, D2D memcpys, and ALL FP64 SMEM atomics!
+__global__ void _fuse_small_abd_hessian_k(const Eigen::Matrix3d* __restrict__  in_vals,
+                                          const int* __restrict__              in_rows,
+                                          const int* __restrict__              in_cols,
+                                          const ABDJacobi* __restrict__        abd_J,
+                                          const int* __restrict__              body_id,
+                                          const BodyBoundaryType* __restrict__ is_fixed,
+                                          const Matrix12x12* __restrict__      body_hessian,
+                                          int                                  start_input,
+                                          int                                  raw_c,
+                                          int                                  nb3,
+                                          Eigen::Matrix3d* __restrict__        out_vals,
+                                          int* __restrict__                    out_rows,
+                                          int* __restrict__                    out_cols)
+{
+    const int u = blockIdx.x;
+    int rb = 0;
+    int rem = u;
+    while(rem >= nb3 - rb)
+    {
+        rem -= (nb3 - rb);
+        ++rb;
+    }
+    const int cb  = rb + rem;
+    const int obi = rb >> 2;
+    const int obj = cb >> 2;
+    const int ii  = rb & 3;
+    const int jj  = cb & 3;
+
+    double m[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    if(raw_c > 0 && is_fixed[obi] != BodyBoundaryType::Fixed
+       && is_fixed[obj] != BodyBoundaryType::Fixed)
+    {
+        for(int vI = threadIdx.x; vI < raw_c; vI += blockDim.x)
+        {
+            const int i  = in_rows[start_input + vI];
+            const int j  = in_cols[start_input + vI];
+            const int bi = body_id[i];
+            const int bj = body_id[j];
+            const int lo = (bi <= bj) ? bi : bj;
+            const int hi = (bi <= bj) ? bj : bi;
+            if(lo != obi || hi != obj)
+                continue;
+
+            const Eigen::Matrix3d H = in_vals[start_input + vI];
+            const Vector3         x = abd_J[i].x_bar();
+            const Vector3         y = abd_J[j].x_bar();
+            if(bi == bj)
+            {
+                if(i == j)
+                {
+                    _accum_jt_h_j_block3x3(x, H, x, ii, jj, 0.5, m);
+                    _accum_jt_h_j_block3x3(x, H.transpose(), x, ii, jj, 0.5, m);
+                }
+                else
+                {
+                    _accum_jt_h_j_block3x3(x, H, y, ii, jj, 1.0, m);
+                    _accum_jt_h_j_block3x3(y, H.transpose(), x, ii, jj, 1.0, m);
+                }
+            }
+            else if(bi < bj)
+            {
+                _accum_jt_h_j_block3x3(x, H, y, ii, jj, 1.0, m);
+            }
+            else
+            {
+                _accum_jt_h_j_block3x3(y, H.transpose(), x, ii, jj, 1.0, m);
+            }
+        }
+    }
+
+    // Warp + block reduction of the 9 register doubles (zero atomics!)
+    __shared__ double s_red[4][9];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+#pragma unroll
+    for(int c = 0; c < 9; ++c)
+    {
+        double v = m[c];
+        for(int off = 16; off > 0; off >>= 1)
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        if(lane == 0)
+            s_red[wid][c] = v;
+    }
+    __syncthreads();
+
+    if(threadIdx.x == 0)
+    {
+        const int nwarps = blockDim.x >> 5;
+        Eigen::Matrix3d M;
+#pragma unroll
+        for(int c = 0; c < 9; ++c)
+        {
+            double s = 0.0;
+            for(int w = 0; w < nwarps; ++w)
+                s += s_red[w][c];
+            M(c / 3, c % 3) = s;
+        }
+        if(obi == obj)
+            M += body_hessian[obi].block<3, 3>(ii * 3, jj * 3);
+        out_vals[u] = M;
+        out_rows[u] = rb;
+        out_cols[u] = cb;
+    }
+}
+
 
 void ABDSystem::setup_abd_system_gradient_hessian(ABDSimData& sim_data,
                                                   GIPCTripletMatrix& global_triplets,
@@ -785,19 +945,113 @@ void ABDSystem::_cal_abd_body_gradient_and_hessian(ABDSimData& sim_data)
 }
 
 
+template <typename GradT>
+__global__ void _cal_abd_barrier_grad_warp_k(const int* __restrict__              unique_point_id_to_body_id,
+                                             const GradT* __restrict__            gradient,
+                                             Vector12* __restrict__               affine_gradient,
+                                             const BodyBoundaryType* __restrict__ is_fixed,
+                                             const ABDJacobi* __restrict__        J,
+                                             int                                  n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    int       bid  = -1;
+    double    gx = 0.0, gy = 0.0, gz = 0.0;
+    bool      active = false;
+    if(i < n)
+    {
+        const int b = unique_point_id_to_body_id[i];
+        if(is_fixed[b] != BodyBoundaryType::Fixed)
+        {
+            if constexpr(std::is_same_v<GradT, double3>)
+            {
+                const double3 g = gradient[i];
+                gx = g.x; gy = g.y; gz = g.z;
+            }
+            else
+            {
+                const Vector3 g = gradient[i];
+                gx = g(0); gy = g(1); gz = g(2);
+            }
+            if(gx != 0.0 || gy != 0.0 || gz != 0.0)
+            {
+                bid    = b;
+                active = true;
+            }
+        }
+    }
+    const unsigned int amask = __ballot_sync(0xffffffffu, active);
+    if(amask == 0u || !active)
+        return;
+
+    const Vector12 G = J[i].T() * Vector3{gx, gy, gz};
+    double acc[12];
+#pragma unroll
+    for(int c = 0; c < 12; ++c)
+        acc[c] = G(c);
+
+    // Coalesce active lanes sharing the same body_id inside the warp before atomicAdd.
+    const unsigned int peer_mask = __match_any_sync(amask, bid);
+    const int          leader    = __ffs(peer_mask) - 1;
+    unsigned int       m         = peer_mask;
+    while(m != 0u)
+    {
+        const int src = __ffs(m) - 1;
+        m &= (m - 1u);
+        if(src == leader)
+            continue;
+#pragma unroll
+        for(int c = 0; c < 12; ++c)
+        {
+            const double v = __shfl_sync(peer_mask, acc[c], src);
+            if(lane == leader)
+                acc[c] += v;
+        }
+    }
+    if(lane == leader)
+    {
+        Vector12 sumG;
+#pragma unroll
+        for(int c = 0; c < 12; ++c)
+            sumG(c) = acc[c];
+        muda::eigen::atomic_add(affine_gradient[bid], sumG);
+        abd_sys_add12_off(bid * 12, sumG);
+    }
+}
+
 void ABDSystem::_cal_abd_system_barrier_gradient(ABDSimData& sim_data,
                                                  muda::CBufferView<double3> vertex_barrier_gradient)
 {
     gipc::Timer timer("_cal_abd_system_barrier_gradient");
     using namespace muda;
     auto& abd                = sim_data.device;
-    auto  abd_count          = sim_data.abd_fem_count_info().abd_body_num;
-    auto  unique_point_count = sim_data.abd_fem_count_info().abd_point_num;
     auto  body_id            = sim_data.unique_point_id_to_body_id();
     auto  body_id_is_fixed   = sim_data.body_id_to_boundary_type();
+    const int n              = static_cast<int>(vertex_barrier_gradient.size());
+    if(n <= 0)
+        return;
 
+    static const bool s_use_warp_opt = [] {
+        const char* e = std::getenv("STIFF_NO_ABD_GRAD_OPT");
+        return !(e && e[0] && e[0] != '0')
+            && (std::getenv("STIFF_SPMV_DET") == nullptr)
+            && (std::getenv("STIFF_DIAG_BINNED_GRAD") == nullptr);
+    }();
+    if(s_use_warp_opt)
+    {
+        constexpr int tn = 256;
+        const int     bn = (n + tn - 1) / tn;
+        _cal_abd_barrier_grad_warp_k<double3><<<bn, tn, 0, cudaStreamPerThread>>>(
+            body_id.data(),
+            vertex_barrier_gradient.data(),
+            abd_gradient.data(),
+            body_id_is_fixed.data(),
+            abd.unique_point_id_to_J.data(),
+            n);
+        return;
+    }
 
-    // Barrier Part
+    // Barrier Part (legacy/strict fallback)
     ParallelFor(256)
         .kernel_name(__FUNCTION__)
         .apply(vertex_barrier_gradient.size(),
@@ -815,8 +1069,6 @@ void ABDSystem::_cal_abd_system_barrier_gradient(ABDSimData& sim_data,
                    if(is_fixed(body_id) == BodyBoundaryType::Fixed)
                        return;
 
-                   //printf("barrier gradient[%d]=%f %f %f\n", i, g.x, g.y, g.z);
-
                    Vector12 G = J(i).T() * Vector3{g.x, g.y, g.z};
                    eigen::atomic_add(dst, G);
                    abd_sys_add12_off(body_id * 12, G);
@@ -828,11 +1080,31 @@ void ABDSystem::_cal_abd_system_barrier_gradient(ABDSimData& sim_data,
 {
     using namespace muda;
     auto& abd                = sim_data.device;
-    auto  abd_count          = sim_data.abd_fem_count_info().abd_body_num;
-    auto  unique_point_count = sim_data.abd_fem_count_info().abd_point_num;
     auto  body_id            = sim_data.unique_point_id_to_body_id();
     auto  body_id_is_fixed   = sim_data.body_id_to_boundary_type();
+    const int n              = static_cast<int>(vertex_barrier_gradient.size());
+    if(n <= 0)
+        return;
 
+    static const bool s_use_warp_opt = [] {
+        const char* e = std::getenv("STIFF_NO_ABD_GRAD_OPT");
+        return !(e && e[0] && e[0] != '0')
+            && (std::getenv("STIFF_SPMV_DET") == nullptr)
+            && (std::getenv("STIFF_DIAG_BINNED_GRAD") == nullptr);
+    }();
+    if(s_use_warp_opt)
+    {
+        constexpr int tn = 256;
+        const int     bn = (n + tn - 1) / tn;
+        _cal_abd_barrier_grad_warp_k<Vector3><<<bn, tn, 0, cudaStreamPerThread>>>(
+            body_id.data(),
+            vertex_barrier_gradient.data(),
+            abd_gradient.data(),
+            body_id_is_fixed.data(),
+            abd.unique_point_id_to_J.data(),
+            n);
+        return;
+    }
 
     // Barrier Part
     ParallelFor(256)
@@ -868,6 +1140,84 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     gipc::Timer timer("_setup_abd_system_hessian");
     using namespace muda;
 
+    auto abd_body_count = sim_data.abd_fem_count_info().abd_body_num;
+    static const bool s_no_small_abd_proj = [] {
+        const char* e1 = std::getenv("STIFF_NO_SMALL_ABD_PROJ");
+        const char* e2 = std::getenv("STIFF_NO_SMALL_DIRECT_CHOL");
+        const char* e3 = std::getenv("STIFF_ABD_PRECOND_LEGACY");
+        return (e1 && e1[0] && e1[0] != '0')
+            || (e2 && e2[0] && e2[0] != '0')
+            || (e3 && e3[0] && e3[0] != '0')
+            || (std::getenv("STIFF_SPMV_DET") != nullptr)
+            || (std::getenv("STIFF_DIAG_BINNED_GRAD") != nullptr)
+            || (std::getenv("STIFF_AUDIT_ABDPRE") != nullptr)
+            || (std::getenv("STIFF_CONV_BINNED") != nullptr);
+    }();
+    if(!s_no_small_abd_proj && !preconverted_abd_contacts
+       && abd_body_count >= 1 && abd_body_count <= 4
+       && global_triplets.fem_fem_contact_num == 0
+       && global_triplets.abd_fem_contact_num == 0
+       && fem_reserved_triplets == 0
+       && m_num_joints == 0 && m_num_revolute_driving == 0
+       && m_num_prismatic == 0 && m_num_prismatic_driving == 0
+       && m_stitch_count == 0)
+    {
+        const int nb    = static_cast<int>(abd_body_count);
+        const int nb3   = nb * 4;
+        const int U     = nb3 * (nb3 + 1) / 2;
+        const int raw_c = global_triplets.abd_abd_contact_num;
+        // Write to [scratch_out .. scratch_out + U) first only if input range [start_in .. start_in + raw_c)
+        // overlaps [0 .. U); copy U tiny blocks back if needed. In practice start_in == 0 when raw_c > 0,
+        // so write at scratch_out = raw_c + 16 (disjoint from input!) and copy U <= 136 blocks, OR
+        // write straight to 0 when raw_c == 0!
+        const int start_in = global_triplets.h_abd_abd_contact_start_id;
+        const int out_off  = (raw_c > 0) ? (start_in + raw_c + 16) : 0;
+        const size_t need  = static_cast<size_t>(out_off + U) + 64ull;
+        if(global_triplets.triplet_capacity() < need)
+            global_triplets.reserve_triplets(need);
+        const int tn = (raw_c > 32) ? 128 : 32;
+        _fuse_small_abd_hessian_k<<<U, tn, 0, cudaStreamPerThread>>>(
+            global_triplets.block_values(),
+            global_triplets.block_row_indices(),
+            global_triplets.block_col_indices(),
+            sim_data.device.unique_point_id_to_J.viewer().data(),
+            sim_data.unique_point_id_to_body_id().viewer().data(),
+            sim_data.body_id_to_boundary_type().viewer().data(),
+            abd_body_hessian.viewer().data(),
+            start_in,
+            raw_c,
+            nb3,
+            global_triplets.block_values() + out_off,
+            global_triplets.block_row_indices() + out_off,
+            global_triplets.block_col_indices() + out_off);
+        if(out_off > 0)
+        {
+            CUDA_SAFE_CALL(cudaMemcpyAsync(
+                global_triplets.block_values(),
+                global_triplets.block_values() + out_off,
+                (size_t)U * sizeof(Eigen::Matrix3d),
+                cudaMemcpyDeviceToDevice,
+                cudaStreamPerThread));
+            CUDA_SAFE_CALL(cudaMemcpyAsync(
+                global_triplets.block_row_indices(),
+                global_triplets.block_row_indices() + out_off,
+                (size_t)U * sizeof(int),
+                cudaMemcpyDeviceToDevice,
+                cudaStreamPerThread));
+            CUDA_SAFE_CALL(cudaMemcpyAsync(
+                global_triplets.block_col_indices(),
+                global_triplets.block_col_indices() + out_off,
+                (size_t)U * sizeof(int),
+                cudaMemcpyDeviceToDevice,
+                cudaStreamPerThread));
+        }
+        global_triplets.h_abd_abd_contact_start_id      = 0;
+        global_triplets.abd_abd_contact_num             = U;
+        global_triplets.global_collision_triplet_offset = U;
+        global_triplets.global_triplet_offset           = U;
+        return;
+    }
+
     int bcooNum = 0;
     if(preconverted_abd_contacts)
     {
@@ -894,7 +1244,6 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         global_triplets.abd_abd_contact_num = bcooNum;
     }
 
-    auto abd_body_count   = sim_data.abd_fem_count_info().abd_body_num;
     auto body_id_is_fixed = sim_data.body_id_to_boundary_type();
 
     auto unique_point_id_to_body_id = sim_data.unique_point_id_to_body_id();
@@ -1292,6 +1641,97 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
 // Joint Constraint Gradient & Hessian
 // ============================================================================
 
+// [v0.9.5 PR3] Zero-stack 144-thread block kernel for constant-Hessian ABD joints
+// (libuipc 12766c14 Part 4: cache constant joint Hessians & spread across threads).
+__global__ void _build_abd_joint_hess_cache_k(const JointConstraintGPUData* __restrict__ joints,
+                                              int                                         num_joints,
+                                              Float                                       kappa_fallback,
+                                              Matrix12x12* __restrict__                   cache_pp,
+                                              Matrix12x12* __restrict__                   cache_cc,
+                                              Matrix12x12* __restrict__                   cache_pc)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if(j >= num_joints)
+        return;
+    Matrix12x12 H_pp, H_cc, H_pc;
+    joint_constraint_hessian(joints[j], kappa_fallback, H_pp, H_cc, H_pc);
+    cache_pp[j] = H_pp;
+    cache_cc[j] = H_cc;
+    cache_pc[j] = H_pc;
+}
+
+__global__ void _cal_abd_joint_block_k(const JointConstraintGPUData* __restrict__ joints,
+                                       const Vector12* __restrict__               qs,
+                                       Vector12* __restrict__                     affine_gradient,
+                                       Matrix12x12* __restrict__                  cross_hessian,
+                                       const Matrix12x12* __restrict__            cache_pp,
+                                       const Matrix12x12* __restrict__            cache_cc,
+                                       const Matrix12x12* __restrict__            cache_pc,
+                                       const BodyBoundaryType* __restrict__       is_fixed,
+                                       Float                                      kappa_fallback)
+{
+    const int j   = blockIdx.x;
+    const int tid = threadIdx.x;  // 0..143
+
+    __shared__ int    s_pid, s_cid, s_pfix, s_cfix;
+    __shared__ double s_gp[12], s_gc[12];
+    if(tid == 0)
+    {
+        const JointConstraintGPUData& joint = joints[j];
+        const int pid = joint.parent_body_id;
+        const int cid = joint.child_body_id;
+        s_pid  = pid;
+        s_cid  = cid;
+        s_pfix = (is_fixed[pid] == BodyBoundaryType::Fixed) ? 1 : 0;
+        s_cfix = (is_fixed[cid] == BodyBoundaryType::Fixed) ? 1 : 0;
+        Vector12 gp, gc;
+        joint_constraint_gradient(joint, qs[pid], qs[cid], kappa_fallback, gp, gc);
+#pragma unroll
+        for(int k = 0; k < 12; ++k)
+        {
+            s_gp[k] = gp(k);
+            s_gc[k] = gc(k);
+        }
+    }
+    __syncthreads();
+
+    const int  pid   = s_pid;
+    const int  cid   = s_cid;
+    const bool p_fix = (s_pfix != 0);
+    const bool c_fix = (s_cfix != 0);
+
+    if(tid < 12)
+    {
+        if(!p_fix)
+        {
+            atomicAdd(&affine_gradient[pid](tid), s_gp[tid]);
+            atomicAdd(&g_abd_sys_direct[pid * 12 + tid], s_gp[tid]);
+        }
+        if(!c_fix)
+        {
+            atomicAdd(&affine_gradient[cid](tid), s_gc[tid]);
+            atomicAdd(&g_abd_sys_direct[cid * 12 + tid], s_gc[tid]);
+        }
+    }
+    if(tid < 144)
+    {
+        if(!p_fix)
+        {
+            const double v = reinterpret_cast<const double*>(&cache_pp[j])[tid];
+            if(v != 0.0)
+                atomicAdd(&g_abd_hess_direct[(size_t)pid * 144 + tid], v);
+        }
+        if(!c_fix)
+        {
+            const double v = reinterpret_cast<const double*>(&cache_cc[j])[tid];
+            if(v != 0.0)
+                atomicAdd(&g_abd_hess_direct[(size_t)cid * 144 + tid], v);
+        }
+        reinterpret_cast<double*>(&cross_hessian[j])[tid] =
+            (p_fix || c_fix) ? 0.0 : reinterpret_cast<const double*>(&cache_pc[j])[tid];
+    }
+}
+
 void ABDSystem::_cal_abd_joint_gradient_and_hessian(ABDSimData& sim_data)
 {
     if(m_num_joints == 0)
@@ -1305,6 +1745,39 @@ void ABDSystem::_cal_abd_joint_gradient_and_hessian(ABDSimData& sim_data)
     auto  body_id_is_fixed = sim_data.body_id_to_boundary_type();
 
     m_joint_cross_hessian.resize(m_num_joints);
+
+    static const bool s_no_block_joint = [] {
+        const char* e = std::getenv("STIFF_NO_ABD_BLOCK_JOINT");
+        return e && e[0] && e[0] != '0';
+    }();
+    if(!s_no_block_joint && !abd_strict_binned())
+    {
+        if(m_joint_hess_cached_num != m_num_joints || m_joint_hess_cached_kappa != kappa_fallback)
+        {
+            m_joint_hess_cache_pp.resize(m_num_joints);
+            m_joint_hess_cache_cc.resize(m_num_joints);
+            m_joint_hess_cache_pc.resize(m_num_joints);
+            const int tn = 32;
+            const int bn = (m_num_joints + tn - 1) / tn;
+            _build_abd_joint_hess_cache_k<<<bn, tn, 0, cudaStreamPerThread>>>(
+                m_joint_data.data(), m_num_joints, kappa_fallback,
+                m_joint_hess_cache_pp.data(), m_joint_hess_cache_cc.data(),
+                m_joint_hess_cache_pc.data());
+            m_joint_hess_cached_num   = m_num_joints;
+            m_joint_hess_cached_kappa = kappa_fallback;
+        }
+        _cal_abd_joint_block_k<<<m_num_joints, 144, 0, cudaStreamPerThread>>>(
+            m_joint_data.data(),
+            abd.body_id_to_q.data(),
+            abd_gradient.data(),
+            m_joint_cross_hessian.data(),
+            m_joint_hess_cache_pp.data(),
+            m_joint_hess_cache_cc.data(),
+            m_joint_hess_cache_pc.data(),
+            body_id_is_fixed.data(),
+            kappa_fallback);
+        return;
+    }
 
     ParallelFor(256)
         .kernel_name(__FUNCTION__)
@@ -1428,6 +1901,7 @@ void ABDSystem::init_joint_constraints(
 
     m_joint_data.resize(m_num_joints);
     m_joint_data.view().copy_from(host_gpu_data.data());
+    invalidate_joint_hess_cache();
     CUDA_SAFE_CALL(cudaDeviceSynchronize());
 
     // Convert world-space positions to material coordinates and compute
@@ -1757,17 +2231,22 @@ void ABDSystem::update_revolute_driving_targets(
 // Revolute Driving Energy
 // ============================================================================
 
+extern void abd_reduce_sum_to_slot(const Float* in, int n, Float* out, cudaStream_t stream);
+
 Float ABDSystem::cal_abd_revolute_driving_energy(ABDSimData& sim_data,
-                                                  bool copy_to_host)
+                                                  bool copy_to_host,
+                                                  cudaStream_t stream,
+                                                  Float* direct_out)
 {
     using namespace muda;
     if(m_num_revolute_driving == 0)
         return 0;
 
     auto& abd = sim_data.device;
-    m_revolute_driving_energy_per.resize(m_num_revolute_driving);
+    if((int)m_revolute_driving_energy_per.size() != m_num_revolute_driving)
+        m_revolute_driving_energy_per.resize(m_num_revolute_driving);
 
-    ParallelFor()
+    ParallelFor(abd_small_block(), stream)
         .kernel_name("cal_revolute_driving_energy")
         .apply(m_num_revolute_driving,
                [energies = m_revolute_driving_energy_per.viewer().name("energies"),
@@ -1785,6 +2264,11 @@ Float ABDSystem::cal_abd_revolute_driving_energy(ABDSimData& sim_data,
                                                               qs(drv.child_body_id));
                });
 
+    if(direct_out != nullptr)
+    {
+        abd_reduce_sum_to_slot(m_revolute_driving_energy_per.data(), m_num_revolute_driving, direct_out, stream);
+        return 0.0;
+    }
     muda::DeviceReduce().Sum(
         m_revolute_driving_energy_per.data(), m_revolute_driving_energy.data(),
         m_num_revolute_driving);
@@ -1797,6 +2281,171 @@ Float ABDSystem::cal_abd_revolute_driving_energy(ABDSimData& sim_data,
 // Revolute Driving Gradient & Hessian
 // ============================================================================
 
+// [v0.9.5 PR3] Zero-stack 144-thread block kernel for ABD revolute driving + limit Hessian.
+// Eliminates 6,912 B of local Matrix12x12 stack spill and 144 serial atomicAdds per joint.
+__device__ __forceinline__ void _revolute_driving_rank2_vecs(
+    const RevoluteDrivingGPUData& drv,
+    const Vector12&               q1,
+    const Vector12&               q2,
+    double                        ds1[12],
+    double                        ds2[12],
+    double                        dc1[12],
+    double                        dc2[12])
+{
+    const Matrix3x3 A1 = extract_A(q1);
+    const Matrix3x3 A2 = extract_A(q2);
+    const Vector3   p  = A1 * drv.p_bar;
+    const Vector3   pN = A1 * drv.pN_bar;
+    const Vector3   q  = A2 * drv.q_bar;
+    const Vector3   qN = A2 * drv.qN_bar;
+
+    const Float cos_tgt = cos(drv.target_angle);
+    const Float sin_tgt = sin(drv.target_angle);
+
+    const Vector3 ds_dp  = -0.5 * (cos_tgt * qN + sin_tgt * q);
+    const Vector3 ds_dpN =  0.5 * (cos_tgt * q  - sin_tgt * qN);
+    const Vector3 ds_dq  =  0.5 * (cos_tgt * pN - sin_tgt * p);
+    const Vector3 ds_dqN = -0.5 * (cos_tgt * p  + sin_tgt * pN);
+
+    const Vector3 dc_dp  =  ds_dpN;
+    const Vector3 dc_dpN = -ds_dp;
+    const Vector3 dc_dq  = -ds_dqN;
+    const Vector3 dc_dqN =  ds_dq;
+
+    auto pack = [](const Vector3& xb1, const Vector3& g1,
+                   const Vector3& xb2, const Vector3& g2, double out[12]) {
+        out[0]  = 0.0; out[1] = 0.0; out[2] = 0.0;
+        out[3]  = xb1(0) * g1(0) + xb2(0) * g2(0);
+        out[4]  = xb1(1) * g1(0) + xb2(1) * g2(0);
+        out[5]  = xb1(2) * g1(0) + xb2(2) * g2(0);
+        out[6]  = xb1(0) * g1(1) + xb2(0) * g2(1);
+        out[7]  = xb1(1) * g1(1) + xb2(1) * g2(1);
+        out[8]  = xb1(2) * g1(1) + xb2(2) * g2(1);
+        out[9]  = xb1(0) * g1(2) + xb2(0) * g2(2);
+        out[10] = xb1(1) * g1(2) + xb2(1) * g2(2);
+        out[11] = xb1(2) * g1(2) + xb2(2) * g2(2);
+    };
+    pack(drv.p_bar, ds_dp, drv.pN_bar, ds_dpN, ds1);
+    pack(drv.q_bar, ds_dq, drv.qN_bar, ds_dqN, ds2);
+    pack(drv.p_bar, dc_dp, drv.pN_bar, dc_dpN, dc1);
+    pack(drv.q_bar, dc_dq, drv.qN_bar, dc_dqN, dc2);
+}
+
+__global__ void _cal_abd_revolute_driving_block_k(
+    const RevoluteDrivingGPUData* __restrict__ drvs,
+    const Vector12* __restrict__               qs,
+    Vector12* __restrict__                     affine_gradient,
+    Matrix12x12* __restrict__                  cross_hessian,
+    const BodyBoundaryType* __restrict__       is_fixed)
+{
+    const int i   = blockIdx.x;
+    const int tid = threadIdx.x;  // 0..143
+
+    __shared__ int    s_pid, s_cid, s_pfix, s_cfix, s_has_lim;
+    __shared__ double s_K, s_lK;
+    __shared__ double s_g1[12], s_g2[12];
+    __shared__ double s_ds1[12], s_ds2[12], s_dc1[12], s_dc2[12];
+    __shared__ double s_lds1[12], s_lds2[12], s_ldc1[12], s_ldc2[12];
+
+    if(tid == 0)
+    {
+        const RevoluteDrivingGPUData drv = drvs[i];
+        const int pid = drv.parent_body_id;
+        const int cid = drv.child_body_id;
+        s_pid  = pid;
+        s_cid  = cid;
+        s_pfix = (is_fixed[pid] == BodyBoundaryType::Fixed) ? 1 : 0;
+        s_cfix = (is_fixed[cid] == BodyBoundaryType::Fixed) ? 1 : 0;
+        s_K    = drv.stiffness;
+
+        const Vector12 q1 = qs[pid];
+        const Vector12 q2 = qs[cid];
+        Vector12 g1, g2;
+        revolute_driving_gradient(drv, q1, q2, g1, g2);
+        _revolute_driving_rank2_vecs(drv, q1, q2, s_ds1, s_ds2, s_dc1, s_dc2);
+
+        if(drv.limit_stiffness > Float(0) && drv.limit_active != 0)
+        {
+            s_has_lim = 1;
+            RevoluteDrivingGPUData d = drv;
+            d.target_angle = (drv.limit_active < 0) ? drv.lower_limit : drv.upper_limit;
+            d.stiffness    = drv.limit_stiffness;
+            d.ext_torque   = Float(0);
+            s_lK           = d.stiffness;
+            Vector12 lg1, lg2;
+            revolute_driving_gradient(d, q1, q2, lg1, lg2);
+            g1 += lg1;
+            g2 += lg2;
+            _revolute_driving_rank2_vecs(d, q1, q2, s_lds1, s_lds2, s_ldc1, s_ldc2);
+        }
+        else
+        {
+            s_has_lim = 0;
+            s_lK      = 0.0;
+        }
+#pragma unroll
+        for(int k = 0; k < 12; ++k)
+        {
+            s_g1[k] = g1(k);
+            s_g2[k] = g2(k);
+        }
+    }
+    __syncthreads();
+
+    const int  pid   = s_pid;
+    const int  cid   = s_cid;
+    const bool p_fix = (s_pfix != 0);
+    const bool c_fix = (s_cfix != 0);
+
+    if(tid < 12)
+    {
+        if(!p_fix)
+        {
+            atomicAdd(&affine_gradient[pid](tid), s_g1[tid]);
+            atomicAdd(&g_abd_sys_direct[pid * 12 + tid], s_g1[tid]);
+        }
+        if(!c_fix)
+        {
+            atomicAdd(&affine_gradient[cid](tid), s_g2[tid]);
+            atomicAdd(&g_abd_sys_direct[cid * 12 + tid], s_g2[tid]);
+        }
+    }
+    if(tid < 144)
+    {
+        constexpr double beta = 0.02;
+        const int        r    = tid % 12;  // Eigen column-major: tid = c * 12 + r
+        const int        c    = tid / 12;
+        const double     K    = s_K;
+        const bool       has_lim = (s_has_lim != 0);
+        const double     lK      = s_lK;
+
+        if(!p_fix)
+        {
+            double h11 = K * (s_ds1[r] * s_ds1[c] + beta * s_dc1[r] * s_dc1[c]);
+            if(has_lim)
+                h11 += lK * (s_lds1[r] * s_lds1[c] + beta * s_ldc1[r] * s_ldc1[c]);
+            if(h11 != 0.0)
+                atomicAdd(&g_abd_hess_direct[(size_t)pid * 144 + tid], h11);
+        }
+        if(!c_fix)
+        {
+            double h22 = K * (s_ds2[r] * s_ds2[c] + beta * s_dc2[r] * s_dc2[c]);
+            if(has_lim)
+                h22 += lK * (s_lds2[r] * s_lds2[c] + beta * s_ldc2[r] * s_ldc2[c]);
+            if(h22 != 0.0)
+                atomicAdd(&g_abd_hess_direct[(size_t)cid * 144 + tid], h22);
+        }
+        double h12 = 0.0;
+        if(!p_fix && !c_fix)
+        {
+            h12 = K * (s_ds1[r] * s_ds2[c] + beta * s_dc1[r] * s_dc2[c]);
+            if(has_lim)
+                h12 += lK * (s_lds1[r] * s_lds2[c] + beta * s_ldc1[r] * s_ldc2[c]);
+        }
+        reinterpret_cast<double*>(&cross_hessian[i])[tid] = h12;
+    }
+}
+
 void ABDSystem::_cal_abd_revolute_driving_gradient_and_hessian(ABDSimData& sim_data)
 {
     if(m_num_revolute_driving == 0)
@@ -1807,6 +2456,21 @@ void ABDSystem::_cal_abd_revolute_driving_gradient_and_hessian(ABDSimData& sim_d
     auto  body_id_is_fixed = sim_data.body_id_to_boundary_type();
 
     m_revolute_driving_cross_hessian.resize(m_num_revolute_driving);
+
+    static const bool s_no_block_joint = [] {
+        const char* e = std::getenv("STIFF_NO_ABD_BLOCK_JOINT");
+        return e && e[0] && e[0] != '0';
+    }();
+    if(!s_no_block_joint && !abd_strict_binned())
+    {
+        _cal_abd_revolute_driving_block_k<<<m_num_revolute_driving, 144, 0, cudaStreamPerThread>>>(
+            m_revolute_driving_data.data(),
+            abd.body_id_to_q.data(),
+            abd_gradient.data(),
+            m_revolute_driving_cross_hessian.data(),
+            body_id_is_fixed.data());
+        return;
+    }
 
     ParallelFor(abd_small_block())
         .kernel_name("cal_revolute_driving_grad_hess")
@@ -1961,7 +2625,8 @@ void ABDSystem::init_prismatic_constraints(
 // Prismatic Joint Constraint Energy
 // ============================================================================
 
-Float ABDSystem::cal_abd_prismatic_energy(ABDSimData& sim_data, bool copy_to_host)
+Float ABDSystem::cal_abd_prismatic_energy(ABDSimData& sim_data, bool copy_to_host,
+                                          cudaStream_t stream, Float* direct_out)
 {
     using namespace muda;
     if(m_num_prismatic == 0)
@@ -1969,9 +2634,10 @@ Float ABDSystem::cal_abd_prismatic_energy(ABDSimData& sim_data, bool copy_to_hos
 
     auto& abd = sim_data.device;
     Float kappa = parms.prismatic_strength_ratio;
-    m_prismatic_energy_per.resize(m_num_prismatic);
+    if((int)m_prismatic_energy_per.size() != m_num_prismatic)
+        m_prismatic_energy_per.resize(m_num_prismatic);
 
-    ParallelFor()
+    ParallelFor(abd_small_block(), stream)
         .kernel_name("cal_prismatic_energy")
         .apply(m_num_prismatic,
                [energies = m_prismatic_energy_per.viewer().name("energies"),
@@ -1986,6 +2652,11 @@ Float ABDSystem::cal_abd_prismatic_energy(ABDSimData& sim_data, bool copy_to_hos
                                                                   qs(pj.child_body_id), K);
                });
 
+    if(direct_out != nullptr)
+    {
+        abd_reduce_sum_to_slot(m_prismatic_energy_per.data(), m_num_prismatic, direct_out, stream);
+        return 0.0;
+    }
     muda::DeviceReduce().Sum(
         m_prismatic_energy_per.data(), m_prismatic_energy.data(), m_num_prismatic);
 
@@ -2243,16 +2914,19 @@ void ABDSystem::update_prismatic_driving_targets(
 // ============================================================================
 
 Float ABDSystem::cal_abd_prismatic_driving_energy(ABDSimData& sim_data,
-                                                   bool copy_to_host)
+                                                   bool copy_to_host,
+                                                   cudaStream_t stream,
+                                                   Float* direct_out)
 {
     using namespace muda;
     if(m_num_prismatic_driving == 0)
         return 0;
 
     auto& abd = sim_data.device;
-    m_prismatic_driving_energy_per.resize(m_num_prismatic_driving);
+    if((int)m_prismatic_driving_energy_per.size() != m_num_prismatic_driving)
+        m_prismatic_driving_energy_per.resize(m_num_prismatic_driving);
 
-    ParallelFor()
+    ParallelFor(abd_small_block(), stream)
         .kernel_name("cal_prismatic_driving_energy")
         .apply(m_num_prismatic_driving,
                [energies = m_prismatic_driving_energy_per.viewer().name("energies"),
@@ -2264,6 +2938,11 @@ Float ABDSystem::cal_abd_prismatic_driving_energy(ABDSimData& sim_data,
                                                                qs(drv.child_body_id));
                });
 
+    if(direct_out != nullptr)
+    {
+        abd_reduce_sum_to_slot(m_prismatic_driving_energy_per.data(), m_num_prismatic_driving, direct_out, stream);
+        return 0.0;
+    }
     muda::DeviceReduce().Sum(
         m_prismatic_driving_energy_per.data(), m_prismatic_driving_energy.data(),
         m_num_prismatic_driving);
@@ -2335,14 +3014,12 @@ void ABDSystem::_cal_abd_prismatic_driving_gradient_and_hessian(ABDSimData& sim_
 }
 
 
-__global__ __launch_bounds__(128) void _invert_abd_12x12_warp_k(Matrix12x12* precond, int count)
+__global__ __launch_bounds__(32) void _invert_abd_12x12_warp_k(Matrix12x12* precond, int count)
 {
-    constexpr int WARPS_PER_BLOCK = 4;
-    __shared__ double sAug[WARPS_PER_BLOCK][12][25];
+    __shared__ double sAug[12][25];
 
-    const int warp_id = threadIdx.x >> 5;
-    const int lane    = threadIdx.x & 31;
-    const int body    = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    const int lane = threadIdx.x & 31;
+    const int body = blockIdx.x;
     if(body >= count)
         return;
 
@@ -2351,14 +3028,14 @@ __global__ __launch_bounds__(128) void _invert_abd_12x12_warp_k(Matrix12x12* pre
     {
         const int c = idx / 12;
         const int r = idx % 12;
-        sAug[warp_id][r][c]      = P[idx];
-        sAug[warp_id][r][12 + c] = (r == c) ? 1.0 : 0.0;
+        sAug[r][c]      = P[idx];
+        sAug[r][12 + c] = (r == c) ? 1.0 : 0.0;
     }
     __syncwarp();
 
     for(int k = 0; k < 12; ++k)
     {
-        double my_abs = (lane >= k && lane < 12) ? fabs(sAug[warp_id][lane][k]) : -1.0;
+        double my_abs = (lane >= k && lane < 12) ? fabs(sAug[lane][k]) : -1.0;
         int    my_row = lane;
 #pragma unroll
         for(int off = 16; off > 0; off >>= 1)
@@ -2376,17 +3053,17 @@ __global__ __launch_bounds__(128) void _invert_abd_12x12_warp_k(Matrix12x12* pre
         {
             if(lane < 24)
             {
-                double tmp               = sAug[warp_id][k][lane];
-                sAug[warp_id][k][lane]   = sAug[warp_id][piv][lane];
-                sAug[warp_id][piv][lane] = tmp;
+                double tmp      = sAug[k][lane];
+                sAug[k][lane]   = sAug[piv][lane];
+                sAug[piv][lane] = tmp;
             }
             __syncwarp();
         }
 
-        const double piv_val = sAug[warp_id][k][k];
+        const double piv_val = sAug[k][k];
         const double inv_piv = (fabs(piv_val) > 1e-300) ? (1.0 / piv_val) : 0.0;
         if(lane < 24)
-            sAug[warp_id][k][lane] *= inv_piv;
+            sAug[k][lane] *= inv_piv;
         __syncwarp();
 
         const int ncols = 23 - k;
@@ -2396,7 +3073,7 @@ __global__ __launch_bounds__(128) void _invert_abd_12x12_warp_k(Matrix12x12* pre
             const int rr = t / ncols;
             const int r  = (rr < k) ? rr : (rr + 1);
             const int c  = (k + 1) + (t % ncols);
-            sAug[warp_id][r][c] -= sAug[warp_id][r][k] * sAug[warp_id][k][c];
+            sAug[r][c] -= sAug[r][k] * sAug[k][c];
         }
         __syncwarp();
     }
@@ -2405,7 +3082,7 @@ __global__ __launch_bounds__(128) void _invert_abd_12x12_warp_k(Matrix12x12* pre
     {
         const int c = idx / 12;
         const int r = idx % 12;
-        P[idx] = sAug[warp_id][r][12 + c];
+        P[idx] = sAug[r][12 + c];
     }
 }
 
@@ -2677,7 +3354,9 @@ static __global__ void _blk12_gj_sparse_coop_k(double* __restrict__             
     }
 }
 
-void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
+void ABDSystem::_cal_abd_system_preconditioner(ABDSimData&  sim_data,
+                                               cudaStream_t invert_stream,
+                                               cudaEvent_t  fork_event)
 {
     using namespace muda;
     auto& abd                        = sim_data.device;
@@ -2746,8 +3425,14 @@ void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
         double*             pP = m_abd_coupled_Pbuf.data();
         unsigned long long* pM = m_abd_coupled_masks.data();
         void*               args[] = {&pA, &pB, &pP, &pM, &N};
+        cudaStream_t inv_s = invert_stream ? invert_stream : cudaStreamPerThread;
+        if(invert_stream && fork_event)
+        {
+            CUDA_SAFE_CALL(cudaEventRecord(fork_event, cudaStreamPerThread));
+            CUDA_SAFE_CALL(cudaStreamWaitEvent(invert_stream, fork_event, 0));
+        }
         CUDA_SAFE_CALL(cudaLaunchCooperativeKernel(
-            (void*)_blk12_gj_sparse_coop_k, dim3(N), dim3(160), args, 0, cudaStreamPerThread));
+            (void*)_blk12_gj_sparse_coop_k, dim3(N), dim3(160), args, 0, inv_s));
         m_abd_coupled_active = true;
         m_abd_coupled_dim    = D;
         return;
@@ -2879,8 +3564,14 @@ void ABDSystem::_cal_abd_system_preconditioner(ABDSimData& sim_data)
         }
         else if(count > 0)
         {
-            const int grid = (count + 3) / 4;
-            _invert_abd_12x12_warp_k<<<grid, 128>>>(abd_system_diag_preconditioner.data(), count);
+            cudaStream_t inv_s = invert_stream ? invert_stream : cudaStreamPerThread;
+            if(invert_stream && fork_event)
+            {
+                CUDA_SAFE_CALL(cudaEventRecord(fork_event, cudaStreamPerThread));
+                CUDA_SAFE_CALL(cudaStreamWaitEvent(invert_stream, fork_event, 0));
+            }
+            _invert_abd_12x12_warp_k<<<count, 32, 0, inv_s>>>(
+                abd_system_diag_preconditioner.data(), count);
         }
     }
 }

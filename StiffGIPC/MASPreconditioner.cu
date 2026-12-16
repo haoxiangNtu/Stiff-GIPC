@@ -596,6 +596,187 @@ __global__ void _nextLevelCluster(unsigned int* _nextConnectedMsk, unsigned int*
         _nextPrefix[warpId] = prefixSum[localWarpId];
 }
 
+// [v0.9.5 PR5] Device-driven MAS coarsening kernels reading d_levelSize[level]
+// directly on device so ReorderRealtime eliminates all mid-loop host D2H syncs.
+__global__ void _nextLevelCluster_dev(const int2*   _levelSize,
+                                      int           level,
+                                      unsigned int* _nextConnectedMsk,
+                                      unsigned int* _nextPrefix)
+{
+    const int number = _levelSize[level].x;
+    if(blockIdx.x * blockDim.x >= number)
+        return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool     inRange     = idx < number;
+    int            warpId      = idx / BANKSIZE;
+    int            localWarpId = threadIdx.x / BANKSIZE;
+    int            laneId      = idx % BANKSIZE;
+    __shared__ int prefixSum[DEFAULT_WARPNUM];
+    if(laneId == 0)
+        prefixSum[localWarpId] = 0;
+    unsigned int connMsk = (1U << laneId);
+    if(inRange)
+        connMsk |= _nextConnectedMsk[idx];
+    __shared__ unsigned int cachedMsk[DEFAULT_BLOCKSIZE];
+    cachedMsk[threadIdx.x] = connMsk;
+    __syncwarp();
+
+    unsigned int visited = (1U << laneId);
+    while(true)
+    {
+        unsigned int todo = visited ^ connMsk;
+        if(!todo)
+            break;
+        unsigned int nextVisit = __ffs(todo) - 1;
+        visited |= (1U << nextVisit);
+        connMsk |= cachedMsk[nextVisit + localWarpId * BANKSIZE];
+    }
+    if(inRange)
+        _nextConnectedMsk[idx] = connMsk;
+    unsigned int electedPrefix = __popc(connMsk & _LanemaskLt(laneId));
+    if(inRange && electedPrefix == 0)
+        atomicAdd(prefixSum + localWarpId, 1);
+    __syncwarp();
+    if(inRange && laneId == 0)
+        _nextPrefix[warpId] = prefixSum[localWarpId];
+}
+
+__global__ void _mas_scan_int_k(const int* __restrict__ in,
+                                int* __restrict__       out,
+                                int                     n)
+{
+    __shared__ int warp_sums[8];
+    if(n <= 0)
+        return;
+    const int lane  = threadIdx.x & 31;
+    const int wid   = threadIdx.x >> 5;
+    int       carry = 0;
+    for(int base = 0; base < n; base += 256)
+    {
+        const int i = base + threadIdx.x;
+        const int v = (i < n) ? in[i] : 0;
+        int       x = v;
+#pragma unroll
+        for(int off = 1; off < 32; off <<= 1)
+        {
+            const int nb = __shfl_up_sync(0xffffffffu, x, off);
+            if(lane >= off) x += nb;
+        }
+        if(lane == 31) warp_sums[wid] = x;
+        __syncthreads();
+        if(wid == 0)
+        {
+            int ws = (lane < 8) ? warp_sums[lane] : 0;
+#pragma unroll
+            for(int off = 1; off < 8; off <<= 1)
+            {
+                const int nb = __shfl_up_sync(0xffffffffu, ws, off);
+                if(lane >= off) ws += nb;
+            }
+            if(lane < 8) warp_sums[lane] = ws;
+        }
+        __syncthreads();
+        const int w_off = (wid > 0) ? warp_sums[wid - 1] : 0;
+        if(i < n) out[i] = carry + w_off + x - v;
+        carry += warp_sums[7];
+        __syncthreads();
+    }
+}
+
+__global__ void _mas_scan_next_prefix_dev(const int2*         _levelSize,
+                                          int                 level,
+                                          const unsigned int* in,
+                                          unsigned int*       out)
+{
+    // Single-block chunked exclusive scan over warpNum = (number + BANKSIZE - 1) / BANKSIZE.
+    __shared__ unsigned int warp_sums[8];
+    const int number  = _levelSize[level].x;
+    const int warpNum = (number + BANKSIZE - 1) / BANKSIZE;
+    if(warpNum <= 0)
+        return;
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    unsigned int carry = 0u;
+    for(int base = 0; base < warpNum; base += 256)
+    {
+        const int    i = base + threadIdx.x;
+        unsigned int v = (i < warpNum) ? in[i] : 0u;
+        unsigned int x = v;
+#pragma unroll
+        for(int off = 1; off < 32; off <<= 1)
+        {
+            unsigned int n = __shfl_up_sync(0xffffffffu, x, off);
+            if(lane >= off) x += n;
+        }
+        if(lane == 31) warp_sums[wid] = x;
+        __syncthreads();
+        if(wid == 0)
+        {
+            unsigned int ws = (lane < 8) ? warp_sums[lane] : 0u;
+#pragma unroll
+            for(int off = 1; off < 8; off <<= 1)
+            {
+                unsigned int n = __shfl_up_sync(0xffffffffu, ws, off);
+                if(lane >= off) ws += n;
+            }
+            if(lane < 8) warp_sums[lane] = ws;
+        }
+        __syncthreads();
+        unsigned int w_off = (wid > 0) ? warp_sums[wid - 1] : 0u;
+        unsigned int excl  = carry + w_off + x - v;
+        if(i < warpNum) out[i] = excl;
+        carry += warp_sums[7];
+        __syncthreads();
+    }
+}
+
+__global__ void _prefixSumLx_dev(int2*         _levelSize,
+                                 unsigned int* _nextPrefix,
+                                 unsigned int* _nextPrefixSum,
+                                 unsigned int* _nextConnectMsk,
+                                 int*          _goingNext,
+                                 int           level)
+{
+    const int number     = _levelSize[level].x;
+    const int levelBegin = _levelSize[level].y;
+    if(blockIdx.x * blockDim.x >= number)
+        return;
+    int        idx         = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool inRange     = idx < number;
+    int        warpId      = idx / BANKSIZE;
+    int        localWarpId = threadIdx.x / BANKSIZE;
+    int        laneId      = idx % BANKSIZE;
+
+    __shared__ unsigned int electedMask[BANKSIZE];
+    __shared__ unsigned int lanePrefix[BANKSIZE * BANKSIZE];
+    if(laneId == 0)
+        electedMask[localWarpId] = 0;
+
+    if(idx == number - 1)
+    {
+        _levelSize[level + 1].x = _nextPrefixSum[warpId] + _nextPrefix[warpId];
+        _levelSize[level + 1].y = levelBegin + (number + BANKSIZE - 1) / BANKSIZE * BANKSIZE;
+    }
+
+    unsigned int connMsk = inRange ? _nextConnectMsk[idx] : (1U << laneId);
+    __syncwarp();
+    unsigned int electedPrefix = __popc(connMsk & _LanemaskLt(laneId));
+    if(inRange && electedPrefix == 0)
+        atomicOr(electedMask + localWarpId, (1U << laneId));
+    __syncwarp();
+    lanePrefix[threadIdx.x] = __popc(electedMask[localWarpId] & _LanemaskLt(laneId))
+                              + (inRange ? _nextPrefixSum[warpId] : 0);
+    __syncwarp();
+    if(inRange)
+    {
+        unsigned int elected_lane  = __ffs(connMsk) - 1;
+        unsigned int theLanePrefix = lanePrefix[elected_lane + BANKSIZE * localWarpId];
+        _nextConnectMsk[idx] = theLanePrefix;
+        _goingNext[idx + levelBegin] =
+            theLanePrefix + levelBegin + (number + BANKSIZE - 1) / BANKSIZE * BANKSIZE;
+    }
+}
+
 __global__ void _prefixSumLx(int2*         _levelSize,
                              unsigned int* _nextPrefix,
                              unsigned int* _nextPrefixSum,
@@ -2346,6 +2527,11 @@ int MASPreconditioner::ReorderRealtime(int cpNum)
     PreparePrefixSumL0();
 
     BuildLevel1();
+    static const bool s_no_dev_coarsen = [] {
+        const char* e = getenv("STIFF_NO_MAS_DEV_COARSEN");
+        return e && e[0] && e[0] != '0';
+    }();
+    const bool dev_coarsen = !s_no_dev_coarsen && (m_numEnvs <= 1) && (m_clusterCap > 0);
     for(int level = 1; level < levelnum; level++)
     {
         // clear the FULL cluster-space capacity: padded slots beyond the real
@@ -2358,16 +2544,28 @@ int MASPreconditioner::ReorderRealtime(int cpNum)
         if(cpNum)
             BuildCollisionConnection(d_nextConnectMask, d_coarseSpaceTables, level, cpNum);
 
-        h_clevelSize = _mas_read_levelsize_pinned(d_levelSize + level);
+        if(dev_coarsen)
+        {
+            const int nb_c = (m_clusterCap + DEFAULT_BLOCKSIZE - 1) / DEFAULT_BLOCKSIZE;
+            _nextLevelCluster_dev<<<nb_c, DEFAULT_BLOCKSIZE>>>(
+                d_levelSize, level, d_nextConnectMask, d_nextPrefix);
+            _mas_scan_next_prefix_dev<<<1, 256>>>(
+                d_levelSize, level, d_nextPrefix, d_nextPrefixSum);
+            const int bs_p = BANKSIZE * BANKSIZE;
+            const int nb_p = (m_clusterCap + bs_p - 1) / bs_p;
+            _prefixSumLx_dev<<<nb_p, bs_p>>>(
+                d_levelSize, d_nextPrefix, d_nextPrefixSum, d_nextConnectMask, d_goingNext, level);
+        }
+        else
+        {
+            h_clevelSize = _mas_read_levelsize_pinned(d_levelSize + level);
 
-        NextLevelCluster(level);
+            NextLevelCluster(level);
 
-
-
-        PrefixSumLx(level);
+            PrefixSumLx(level);
+        }
 
         ComputeNextLevel(level);
-
     }
 
     h_clevelSize = _mas_read_levelsize_pinned(d_levelSize + levelnum);
@@ -2377,6 +2575,128 @@ int MASPreconditioner::ReorderRealtime(int cpNum)
     AggregationKernel();
 
     return totalNumberClusters;
+}
+
+bool MASPreconditioner::use_static_topo() const
+{
+    static const bool s_dynamic = [] {
+        const char* e = getenv("STIFF_MAS_DYNAMIC_TOPO");
+        return (e && e[0] && e[0] != '0')
+            || getenv("STIFF_SPMV_DET") != nullptr
+            || getenv("STIFF_DIAG_BINNED_GRAD") != nullptr
+            || getenv("STIFF_MAS_DUMP") != nullptr;
+    }();
+    return !s_dynamic && (m_numEnvs <= 1) && (totalNodes > 0) && (totalMapNodes > 0);
+}
+
+bool MASPreconditioner::prepareReorderAsync(int cpNum, cudaStream_t stream)
+{
+    m_reorder_stream = nullptr;
+    if(use_static_topo() && m_static_topo_built)
+        return false;
+    static const bool s_no_dev_coarsen = [] {
+        const char* e = getenv("STIFF_NO_MAS_DEV_COARSEN");
+        return e && e[0] && e[0] != '0';
+    }();
+    if(totalNodes < 1 || totalMapNodes < 1 || m_numEnvs > 1 || m_clusterCap <= 0 || s_no_dev_coarsen
+       || !stream)
+        return false;
+    if(use_static_topo())
+        cpNum = 0;  // static FEM topology ignores dynamic collision edges (matches libuipc)
+#ifndef GROUP
+    return false;
+#else
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborList,
+                                   d_neighborListInit,
+                                   neighborListSize * sizeof(unsigned int),
+                                   cudaMemcpyDeviceToDevice,
+                                   stream));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborNum,
+                                   d_neighborNumInit,
+                                   totalNodes * sizeof(unsigned int),
+                                   cudaMemcpyDeviceToDevice,
+                                   stream));
+    CUDA_SAFE_CALL(cudaMemsetAsync(d_levelSize, 0, levelnum * sizeof(int2), stream));
+
+    const int bs    = DEFAULT_BLOCKSIZE;
+    const int nbMap = (totalMapNodes + bs - 1) / bs;
+    _buildCML0_new<<<nbMap, bs, 0, stream>>>(d_neighborStart,
+                                             d_neighborNum,
+                                             d_neighborList,
+                                             d_fineConnectMask,
+                                             d_partId_map_real,
+                                             d_real_map_partId,
+                                             totalMapNodes);
+    if(cpNum > 0)
+    {
+        const int nbCp = (cpNum + bs - 1) / bs;
+        _buildCollisionConnection_new<<<nbCp, bs, 0, stream>>>(d_fineConnectMask,
+                                                               nullptr,
+                                                               _collisonPairs,
+                                                               d_real_map_partId,
+                                                               -1,
+                                                               collision_node_Offset,
+                                                               totalNodes,
+                                                               cpNum);
+    }
+    _preparePrefixSumL0_new<<<nbMap, bs, 0, stream>>>(
+        d_prefixOriginal, d_fineConnectMask, d_partId_map_real, totalMapNodes);
+
+    const int bsB     = BANKSIZE * BANKSIZE;
+    const int nbMapB  = (totalMapNodes + bsB - 1) / bsB;
+    const int warpNum = (totalMapNodes + BANKSIZE - 1) / BANKSIZE;
+    _mas_scan_int_k<<<1, 256, 0, stream>>>(d_prefixOriginal, d_prefixSumOriginal, warpNum);
+    _buildLevel1_new<<<nbMapB, bsB, 0, stream>>>(d_levelSize,
+                                                 d_coarseSpaceTables,
+                                                 d_goingNext,
+                                                 d_fineConnectMask,
+                                                 d_prefixSumOriginal,
+                                                 d_prefixOriginal,
+                                                 d_partId_map_real,
+                                                 totalMapNodes);
+
+    const int nbNodes = (totalNodes + bs - 1) / bs;
+    const int nbCap   = (m_clusterCap + bs - 1) / bs;
+    const int nbCapB  = (m_clusterCap + bsB - 1) / bsB;
+    for(int level = 1; level < levelnum; ++level)
+    {
+        CUDA_SAFE_CALL(cudaMemsetAsync(d_nextConnectMask, 0, m_clusterCap * sizeof(int), stream));
+        _buildConnectMaskLx_new<<<nbMap, bs, 0, stream>>>(d_neighborStart,
+                                                          d_neighborNum,
+                                                          d_neighborList,
+                                                          d_coarseSpaceTables,
+                                                          d_nextConnectMask,
+                                                          d_fineConnectMask,
+                                                          level,
+                                                          d_partId_map_real,
+                                                          totalNodes,
+                                                          totalMapNodes);
+        if(cpNum > 0)
+        {
+            const int nbCp = (cpNum + bs - 1) / bs;
+            _buildCollisionConnection_new<<<nbCp, bs, 0, stream>>>(d_nextConnectMask,
+                                                                   d_coarseSpaceTables,
+                                                                   _collisonPairs,
+                                                                   d_real_map_partId,
+                                                                   level,
+                                                                   collision_node_Offset,
+                                                                   totalNodes,
+                                                                   cpNum);
+        }
+        _nextLevelCluster_dev<<<nbCap, bs, 0, stream>>>(
+            d_levelSize, level, d_nextConnectMask, d_nextPrefix);
+        _mas_scan_next_prefix_dev<<<1, 256, 0, stream>>>(
+            d_levelSize, level, d_nextPrefix, d_nextPrefixSum);
+        _prefixSumLx_dev<<<nbCapB, bsB, 0, stream>>>(
+            d_levelSize, d_nextPrefix, d_nextPrefixSum, d_nextConnectMask, d_goingNext, level);
+        _computeNextLevel<<<nbNodes, bs, 0, stream>>>(
+            d_coarseSpaceTables, d_nextConnectMask, level, totalNodes);
+    }
+    _aggregationKernel<<<nbNodes, bs, 0, stream>>>(
+        d_denseLevel, d_coarseTable, d_goingNext, levelnum, totalNodes);
+    m_reorder_stream = stream;
+    return true;
+#endif
 }
 
 
@@ -2892,20 +3212,37 @@ void MASPreconditioner::setPreconditioner_bcoo(Eigen::Matrix3d* triplet_values,
 {
     if(totalNodes < 1)
         return;
-    CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborList,
-                                   d_neighborListInit,
-                                   neighborListSize * sizeof(unsigned int),
-                                   cudaMemcpyDeviceToDevice));
-    //CUDA_SAFE_CALL(cudaMemcpy(ipc.pcg_data.MP.d_neighborStart, tetMesh.neighborStart.data(), ipc.vertexNum * sizeof(unsigned int), cudaMemcpyHostToDevice));
-    CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborNum,
-                                   d_neighborNumInit,
-                                   totalNodes * sizeof(unsigned int),
-                                   cudaMemcpyDeviceToDevice));
+    if(use_static_topo() && m_static_topo_built)
+    {
+        m_reorder_stream = nullptr;
+    }
+    else if(m_reorder_stream != nullptr)
+    {
+        // ReorderRealtime + AggregationKernel already ran on m_reorder_stream concurrently
+        // with GlobalLinearSystem::convert_new() and were joined onto cudaStreamPerThread.
+        m_reorder_stream    = nullptr;
+        h_clevelSize        = _mas_read_levelsize_pinned(d_levelSize + levelnum);
+        totalNumberClusters = h_clevelSize.y;
+        if(use_static_topo())
+            m_static_topo_built = true;
+    }
+    else
+    {
+        CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborList,
+                                       d_neighborListInit,
+                                       neighborListSize * sizeof(unsigned int),
+                                       cudaMemcpyDeviceToDevice));
+        //CUDA_SAFE_CALL(cudaMemcpy(ipc.pcg_data.MP.d_neighborStart, tetMesh.neighborStart.data(), ipc.vertexNum * sizeof(unsigned int), cudaMemcpyHostToDevice));
+        CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborNum,
+                                       d_neighborNumInit,
+                                       totalNodes * sizeof(unsigned int),
+                                       cudaMemcpyDeviceToDevice));
 
-
-    //CUDA_SAFE_CALL(cudaDeviceSynchronize());
-
-    ReorderRealtime(cpNum);
+        const int reorder_cp = use_static_topo() ? 0 : cpNum;
+        ReorderRealtime(reorder_cp);
+        if(use_static_topo())
+            m_static_topo_built = true;
+    }
 
     // [audit lens-A fix] the per-frame cluster count (real contact
     // connectivity) can exceed the init-time zero-contact allocation of the
@@ -3250,6 +3587,7 @@ void MASPreconditioner::initPreconditioner_Neighbor(int vertNum,
     collision_node_Offset = mCollision_node_offset;
     _collisonPairs        = m_collisonPairs;
     totalNodes            = vertNum;
+    m_static_topo_built   = false;
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_denseLevel, vertNum * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_real_map_partId, vertNum * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_coarseTable, vertNum * sizeof(__GEIGEN__::itable)));

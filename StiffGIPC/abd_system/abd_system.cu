@@ -812,14 +812,17 @@ void ABDSystem::_fix_surface_mesh_vertex_masses(muda::DeviceBuffer<Float>& uniqu
     for(auto& smb : m_surface_mesh_bodies)
     {
         const std::vector<int>* orient_ptr = smb.orient.empty() ? nullptr : &smb.orient;
-        double volume = gipc::compute_trimesh_volume(smb.vertices, smb.triangles, orient_ptr);
-        auto   d_it   = m_body_density_override.find(smb.body_id);
+        auto   d_it         = m_body_density_override.find(smb.body_id);
         double body_density = (d_it != m_body_density_override.end()) ? d_it->second
                                                                       : parms.mass_density;
-        auto   m_it = m_body_mass_override.find(smb.body_id);
-        double total_mass = (m_it != m_body_mass_override.end())
-                                ? m_it->second
-                                : std::abs(volume) * body_density;
+        auto   m_it         = m_body_mass_override.find(smb.body_id);
+        const bool   has_m  = (m_it != m_body_mass_override.end());
+        const double m_ov   = has_m ? m_it->second : 0.0;
+
+        auto mom = gipc::compute_trimesh_centered_moments(
+            smb.vertices, smb.triangles, body_density, orient_ptr, has_m, m_ov);
+
+        double total_mass = mom.mass;
         // The full inertia override is authoritative for the dynamic mass
         // matrix below. Use that same mass in the vertex sum/body_mass buffer
         // read by joint drives; otherwise collision geometry silently changes
@@ -838,7 +841,7 @@ void ABDSystem::_fix_surface_mesh_vertex_masses(muda::DeviceBuffer<Float>& uniqu
                    cudaMemcpyHostToDevice);
 
         std::cout << "[SurfaceMesh] body " << smb.body_id
-                  << ": volume=" << volume
+                  << ": volume=" << mom.signed_volume
                   << ", mass=" << total_mass
                   << ", verts=" << smb.point_count << std::endl;
     }
@@ -848,21 +851,18 @@ void ABDSystem::_fix_surface_mesh_mass_centers()
 {
     for(auto& smb : m_surface_mesh_bodies)
     {
-        double m = 0.0;
-        Eigen::Vector3d m_x = Eigen::Vector3d::Zero();
-        Eigen::Matrix3d m_xx = Eigen::Matrix3d::Zero();
         const std::vector<int>* orient_ptr = smb.orient.empty() ? nullptr : &smb.orient;
-        gipc::compute_trimesh_dyadic_mass(smb.vertices, smb.triangles,
-                                          parms.mass_density, m, m_x, m_xx,
-                                          orient_ptr);
+        auto   d_it         = m_body_density_override.find(smb.body_id);
+        double body_density = (d_it != m_body_density_override.end()) ? d_it->second
+                                                                      : parms.mass_density;
+        auto   m_it         = m_body_mass_override.find(smb.body_id);
+        const bool   has_m  = (m_it != m_body_mass_override.end());
+        const double m_ov   = has_m ? m_it->second : 0.0;
 
-        gipc::normalize_trimesh_dyadic_mass_orientation(m, m_x, m_xx);
-        if(!(m > 0.0) || !std::isfinite(m) || !m_x.allFinite()
-           || !m_xx.allFinite())
-            throw std::runtime_error(
-                "[StiffGIPC] ABD surface mesh has zero or non-finite mass moments");
+        auto mom = gipc::compute_trimesh_centered_moments(
+            smb.vertices, smb.triangles, body_density, orient_ptr, has_m, m_ov);
 
-        Eigen::Vector3d center = m_x / m;
+        Eigen::Vector3d center = mom.center;
         // Inertial override: the ABD body frame origin is the COM, which drives
         // the revolute torque arm. Use the authored COM when provided.
         auto inertia_it = m_body_inertia_override.find(smb.body_id);
@@ -882,53 +882,34 @@ void ABDSystem::_apply_surface_mesh_body_overrides(ABDSimData& data)
 
     for(auto& smb : m_surface_mesh_bodies)
     {
-        double out_m = 0.0;
-        Eigen::Vector3d out_m_x = Eigen::Vector3d::Zero();
-        Eigen::Matrix3d out_m_xx = Eigen::Matrix3d::Zero();
         const std::vector<int>* orient_ptr = smb.orient.empty() ? nullptr : &smb.orient;
         auto   d_it2 = m_body_density_override.find(smb.body_id);
         double body_density = (d_it2 != m_body_density_override.end()) ? d_it2->second
                                                                        : parms.mass_density;
-        const double volume = gipc::compute_trimesh_volume(
-            smb.vertices, smb.triangles, orient_ptr);
-        auto m_it = m_body_mass_override.find(smb.body_id);
-        if(m_it != m_body_mass_override.end())
-        {
-            const double abs_volume = std::abs(volume);
-            if(!(abs_volume > 0.0))
-                throw std::runtime_error(
-                    "[StiffGIPC] cannot apply ABD mass override to a zero-volume surface mesh");
-            body_density = m_it->second / abs_volume;
-        }
-        gipc::compute_trimesh_dyadic_mass(smb.vertices, smb.triangles,
-                                          body_density,
-                                          out_m, out_m_x, out_m_xx,
-                                          orient_ptr);
+        auto m_it   = m_body_mass_override.find(smb.body_id);
+        const bool   has_m = (m_it != m_body_mass_override.end());
+        const double m_ov  = has_m ? m_it->second : 0.0;
 
-        const bool reversed_winding =
-            gipc::normalize_trimesh_dyadic_mass_orientation(
-                out_m, out_m_x, out_m_xx);
-        if(!(out_m > 0.0) || !std::isfinite(out_m) || !out_m_x.allFinite()
-           || !out_m_xx.allFinite())
-        {
-            fprintf(stderr,
-                    "[ABD][ERROR] surface-mesh body %d has zero or non-finite "
-                    "integrated mass moments. Fix the mesh closure and "
-                    "triangulation.\n",
-                    smb.body_id);
-            throw std::runtime_error(
-                "[StiffGIPC] ABD surface-mesh body has invalid integrated mass moments");
-        }
-        if(reversed_winding && g_gipc_log_level >= 1)
+        auto mom = gipc::compute_trimesh_centered_moments(
+            smb.vertices, smb.triangles, body_density, orient_ptr, has_m, m_ov);
+
+        if(mom.reversed_winding && g_gipc_log_level >= 1)
             fprintf(stderr,
                     "[ABD][WARN] surface-mesh body %d has globally reversed "
                     "winding; signed mass moments were normalized.\n",
                     smb.body_id);
+        if(mom.used_surface_fallback)
+            fprintf(stderr,
+                    "[ABD][WARN] surface-mesh body %d is open/non-manifold or "
+                    "has non-SPD divergence moments (raw min eig %.3g, tr %.3g); "
+                    "using winding-independent area-weighted SPD fallback "
+                    "(clamped=%d). FIX THE MESH.\n",
+                    smb.body_id, mom.raw_min_eig, mom.raw_trace,
+                    mom.clamped_eigenvalues ? 1 : 0);
 
-        Eigen::Vector3d center = out_m_x / out_m;
-
-        // Centered second moment: m_xx_bar = m_xx - (1/m) * m_x * m_x^T
-        Eigen::Matrix3d m_xx_centered = out_m_xx - (1.0 / out_m) * out_m_x * out_m_x.transpose();
+        double          out_m         = mom.mass;
+        Eigen::Vector3d center        = mom.center;
+        Eigen::Matrix3d m_xx_centered = mom.m_xx_centered;
 
         // Inertial override: replace the mesh-derived mass / COM / centered
         // second moment with authored values (URDF / Newton). The centered
@@ -950,24 +931,12 @@ void ABDSystem::_apply_surface_mesh_body_overrides(ABDSimData& data)
         if(g_gipc_log_level >= 1)
         printf("[abd-mass] body %d: m=%.6g kg (density=%.3g, override=%s) "
                "com=(%.3f,%.3f,%.3f) trMxx=%.3g\n",
-               smb.body_id, out_m, body_density,
-               (m_it != m_body_mass_override.end()) ? "mass"
-                   : ((d_it2 != m_body_density_override.end()) ? "density" : "no"),
+               smb.body_id, out_m, mom.effective_density,
+               (inertia_it != m_body_inertia_override.end()) ? "inertia"
+                   : (has_m ? "mass"
+                       : ((d_it2 != m_body_density_override.end()) ? "density" : "no")),
                center.x(), center.y(), center.z(), m_xx_centered.trace());
 
-        // [inertia-sanity / kick root cause] The centered second moment is
-        // integral rho (x-c)(x-c)^T dV — mathematically PSD. A non-closed or
-        // inconsistently-wound surface (e.g. quads truncated to one triangle
-        // at load) makes the divergence-theorem cubic integral come out
-        // INDEFINITE — a NEGATIVE rotational kinetic curvature that turns the
-        // Newton/line-search into a flip-seeking energy pump: the exact
-        // mechanism behind the 12-16 m/s "resting toy kick" (fd scene,
-        // Toy00.obj: 44 dropped quad-triangles -> trMxx=-0.0159 -> kicks;
-        // libuipc immune only because its loaders triangulate correctly).
-        // Enforce physicality: project to PSD (eigenvalue clamp) and warn
-        // loudly — mass problems must never be silent (problem-record B1
-        // lesson). Globally reversed winding is normalized above; a bad
-        // override must still fail before matrix inversion.
         if(!(out_m > 0.0) || !std::isfinite(out_m))
         {
             fprintf(stderr,
@@ -976,33 +945,38 @@ void ABDSystem::_apply_surface_mesh_body_overrides(ABDSimData& data)
             throw std::runtime_error(
                 "[StiffGIPC] ABD surface-mesh body has invalid mass");
         }
+
+        // Strict SPD safety guard (also protects authored inertia overrides):
+        // NEVER clamp eigenvalues to 0.0 — a rank-deficient M_xx makes the
+        // 12x12 ABD mass matrix singular so M_mat.inverse() produces NaN/Inf
+        // and silently freezes the solver.
         {
+            m_xx_centered = 0.5 * (m_xx_centered + m_xx_centered.transpose());
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(m_xx_centered);
-            const double lmin = es.eigenvalues().minCoeff();
-            if(lmin < 0.0)
+            const double lmax      = (es.info() == Eigen::Success)
+                                         ? std::max(es.eigenvalues().maxCoeff(), 0.0)
+                                         : 0.0;
+            const double eig_floor = std::max(1e-9 * lmax, 1e-15 * out_m * mom.diag_sq);
+            if(es.info() != Eigen::Success || !m_xx_centered.allFinite())
             {
                 fprintf(stderr,
-                        "[ABD][WARN] surface-mesh body %d has an INDEFINITE "
-                        "centered second moment (min eig %.3g, tr %.3g) — the "
-                        "surface is not closed/consistently wound (dropped "
-                        "quads?). Clamping to PSD; rotational inertia will be "
-                        "approximate. FIX THE MESH.\n",
-                        smb.body_id, lmin, m_xx_centered.trace());
-                Eigen::Vector3d ev = es.eigenvalues().cwiseMax(0.0);
+                        "[ABD][WARN] surface-mesh body %d has non-finite M_xx; "
+                        "falling back to isotropic SPD inertia floor %.3g.\n",
+                        smb.body_id, eig_floor);
+                m_xx_centered = eig_floor * Eigen::Matrix3d::Identity();
+            }
+            else if(es.eigenvalues().minCoeff() < eig_floor)
+            {
+                fprintf(stderr,
+                        "[ABD][WARN] surface-mesh body %d has non-SPD centered "
+                        "second moment (min eig %.3g < floor %.3g, tr %.3g); "
+                        "regularizing to strictly SPD to keep M_inv finite.\n",
+                        smb.body_id, es.eigenvalues().minCoeff(), eig_floor,
+                        m_xx_centered.trace());
+                Eigen::Vector3d ev = es.eigenvalues().cwiseMax(eig_floor);
                 m_xx_centered = es.eigenvectors() * ev.asDiagonal()
                                 * es.eigenvectors().transpose();
-                // fully degenerate (all modes clamped ~0): fall back to a
-                // point-cloud second moment so the body still has SOME inertia
-                if(ev.maxCoeff() <= 0.0)
-                {
-                    Eigen::Matrix3d pc = Eigen::Matrix3d::Zero();
-                    for(const auto& v : smb.vertices)
-                    {
-                        Eigen::Vector3d d = v - center;
-                        pc += (out_m / (double)smb.vertices.size()) * d * d.transpose();
-                    }
-                    m_xx_centered = pc;
-                }
+                m_xx_centered = 0.5 * (m_xx_centered + m_xx_centered.transpose());
             }
         }
 
@@ -1019,13 +993,16 @@ void ABDSystem::_apply_surface_mesh_body_overrides(ABDSimData& data)
         // Compute and upload inverse mass matrix
         Matrix12x12 M_mat = dyadic.to_mat();
         Matrix12x12 M_inv = M_mat.inverse();
+        if(!M_inv.allFinite())
+            throw std::runtime_error(
+                "[StiffGIPC] ABD surface-mesh inverse mass matrix is non-finite");
         cudaMemcpy(abd.body_id_to_abd_mass_inv.data() + smb.body_id,
                    &M_inv,
                    sizeof(Matrix12x12),
                    cudaMemcpyHostToDevice);
 
         // Upload volume
-        Float h_vol = static_cast<Float>(std::abs(volume));
+        Float h_vol = static_cast<Float>(mom.abs_volume);
         cudaMemcpy(abd.body_id_to_volume.data() + smb.body_id,
                    &h_vol,
                    sizeof(Float),
@@ -1042,7 +1019,7 @@ void ABDSystem::_apply_surface_mesh_body_overrides(ABDSimData& data)
 
         std::cout << "[SurfaceMesh] body " << smb.body_id
                   << " override: mass=" << out_m
-                  << ", vol=" << std::abs(volume)
+                  << ", vol=" << mom.abs_volume
                   << ", center=(" << center.x() << "," << center.y() << "," << center.z() << ")"
                   << std::endl;
     }

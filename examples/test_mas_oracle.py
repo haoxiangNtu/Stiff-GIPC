@@ -178,7 +178,9 @@ def full_rebuild_oracle(dumpdir, tag):
     rows = np.fromfile(f"{dumpdir}/mas_trip_rows.bin", dtype=np.int32).astype(np.int64)
     cols = np.fromfile(f"{dumpdir}/mas_trip_cols.bin", dtype=np.int32).astype(np.int64)
     vals = np.fromfile(f"{dumpdir}/mas_trip_vals.bin", dtype=np.float64).reshape(-1, 3, 3).transpose(0, 2, 1)
-    tidx = np.fromfile(f"{dumpdir}/mas_trip_idx.bin", dtype=np.uint32).astype(np.int64)
+    idx_path = f"{dumpdir}/mas_trip_idx.bin"
+    tidx = (np.fromfile(idx_path, dtype=np.uint32).astype(np.int64)
+            if os.path.exists(idx_path) else np.arange(rows.shape[0], dtype=np.int64))
 
     map_nodes = pmap.shape[0]
     n_fine = map_nodes // BANK

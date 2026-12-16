@@ -1994,10 +1994,11 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
         {
             const void* fn[5]         = {};
             int         max_blocks[5] = {};
+            int         num_sms       = 0;
             bool        ok            = false;
             CoopKernelTable()
             {
-                int dev = 0, coop_ok = 0, num_sms = 0;
+                int dev = 0, coop_ok = 0;
                 cudaGetDevice(&dev);
                 cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev);
                 cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
@@ -2057,7 +2058,20 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
             if(mas_blocks > work_blocks) work_blocks = mas_blocks;
             if(abd_blocks > work_blocks) work_blocks = abd_blocks;
             if(work_blocks < 1) work_blocks = 1;
-            const int grid_blocks = (work_blocks < max_blks) ? work_blocks : max_blks;
+            static const int s_coop_blk_cap = [] {
+                const char* e = getenv("STIFF_PCG_COOP_MAX_BLKS");
+                return (e && e[0]) ? atoi(e) : 0;
+            }();
+            static const int s_coop_bpsm = [] {
+                const char* e = getenv("STIFF_PCG_COOP_BPSM");
+                return (e && e[0]) ? atoi(e) : 1;
+            }();
+            // Default 1 block/SM minimizes 5x grid.sync() barrier latency & scalar atomic
+            // contention while keeping 100% SM coverage and dedicated per-SM L1 cache.
+            int default_cap = (s_coop_bpsm > 0) ? (s_coop_bpsm * s_coop_tbl.num_sms) : max_blks;
+            if(default_cap > max_blks) default_cap = max_blks;
+            int eff_max_blks = (s_coop_blk_cap > 0 && s_coop_blk_cap < max_blks) ? s_coop_blk_cap : default_cap;
+            const int grid_blocks = (work_blocks < eff_max_blks) ? work_blocks : eff_max_blks;
 
             double*             x_ptr    = x.data();
             const double*       b_ptr    = b.data();

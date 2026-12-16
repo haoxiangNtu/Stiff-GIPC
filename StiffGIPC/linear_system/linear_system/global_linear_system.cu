@@ -94,13 +94,53 @@ bool GlobalLinearSystem::build_linear_system()
     for(auto& subsystem : m_subsystems)
         subsystem->do_assemble(rhs_view);
 
+    static const bool s_no_precond_overlap = [] {
+        const char* e = std::getenv("STIFF_NO_PRECOND_OVERLAP");
+        return e && e[0] && e[0] != '0';
+    }();
+    const bool use_precond_overlap = !s_no_precond_overlap && !std::getenv("STIFF_AUDIT_ABDPRE")
+                                  && !m_local_preconditioners.empty();
+    bool side_stream_used = false;
+    if(use_precond_overlap)
+    {
+        if(!m_precond_stream)
+            CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_precond_stream, cudaStreamNonBlocking));
+        if(!m_precond_fork_ev)
+            CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_precond_fork_ev, cudaEventDisableTiming));
+        if(!m_precond_join_ev)
+            CUDA_SAFE_CALL(cudaEventCreateWithFlags(&m_precond_join_ev, cudaEventDisableTiming));
+    }
+
     int start_preconditioner_id = 0;
     if(m_local_preconditioners.size() && m_local_preconditioners[0]->preconditioner_id == 0)
     {
-        m_local_preconditioners[0]->assemble();
+        if(use_precond_overlap)
+        {
+            m_local_preconditioners[0]->assemble_overlap(m_precond_stream, m_precond_fork_ev);
+            side_stream_used = true;
+        }
+        else
+        {
+            m_local_preconditioners[0]->assemble();
+        }
         start_preconditioner_id++;
     }
+    if(use_precond_overlap && start_preconditioner_id < (int)m_local_preconditioners.size())
+    {
+        CUDA_SAFE_CALL(cudaEventRecord(m_precond_fork_ev, cudaStreamPerThread));
+        CUDA_SAFE_CALL(cudaStreamWaitEvent(m_precond_stream, m_precond_fork_ev, 0));
+        for(int i = start_preconditioner_id; i < (int)m_local_preconditioners.size(); ++i)
+        {
+            if(m_local_preconditioners[i]->prepare_before_convert(m_precond_stream))
+                side_stream_used = true;
+        }
+    }
     convert_new();
+    if(side_stream_used)
+    {
+        CUDA_SAFE_CALL(cudaEventRecord(m_precond_join_ev, m_precond_stream));
+        CUDA_SAFE_CALL(cudaStreamWaitEvent(cudaStreamPerThread, m_precond_join_ev, 0));
+    }
 
     // [audit 2026-10-09] STIFF_AUDIT_ABDPRE=1: compare each ABD body's preconditioner block (before
     // inversion) with the same 12x12 diagonal block of the assembled matrix; print the difference
@@ -205,7 +245,12 @@ IterativeSolver& GlobalLinearSystem::_create_solver(U<IterativeSolver>&& solver)
     return *m_solver;
 }
 
-GlobalLinearSystem::~GlobalLinearSystem() {}
+GlobalLinearSystem::~GlobalLinearSystem()
+{
+    if(m_precond_join_ev) { cudaEventDestroy(m_precond_join_ev); m_precond_join_ev = nullptr; }
+    if(m_precond_fork_ev) { cudaEventDestroy(m_precond_fork_ev); m_precond_fork_ev = nullptr; }
+    if(m_precond_stream)  { cudaStreamDestroy(m_precond_stream); m_precond_stream  = nullptr; }
+}
 
 LocalPreconditioner& GlobalLinearSystem::_create_preconditioner(U<LocalPreconditioner>&& preconditioner)
 {
@@ -421,8 +466,443 @@ namespace gipc
 {
 static bool pcg_split_on() { static const bool on = getenv("STIFF_PCG_SPLIT") != nullptr; return on; }
 
+// [v0.9.5] Multi-block SMEM scatter for large raw triplet counts onto small dense matrix (n <= 48).
+static __global__ void _scatter_small_dense_A_k(double* __restrict__                d_A,
+                                                const Eigen::Matrix3d* __restrict__ vals,
+                                                const int* __restrict__             rows,
+                                                const int* __restrict__             cols,
+                                                int                                 n_raw,
+                                                int                                 n)
+{
+    extern __shared__ double sA[];
+    const int nn  = n * n;
+    const int nb  = n / 3;
+    const int tid = threadIdx.x;
+    for(int k = tid; k < nn; k += blockDim.x)
+        sA[k] = 0.0;
+    __syncthreads();
+
+    const int stride = gridDim.x * blockDim.x;
+    for(int t = blockIdx.x * blockDim.x + tid; t < n_raw; t += stride)
+    {
+        const int rb = rows[t];
+        const int cb = cols[t];
+        if(rb < 0 || cb < 0 || rb >= nb || cb >= nb)
+            continue;
+        const Eigen::Matrix3d M  = vals[t];
+        const int             r0 = rb * 3;
+        const int             c0 = cb * 3;
+#pragma unroll
+        for(int a = 0; a < 3; ++a)
+        {
+#pragma unroll
+            for(int b = 0; b < 3; ++b)
+            {
+                const double v = M(a, b);
+                if(v != 0.0)
+                {
+                    atomicAdd(&sA[(r0 + a) * n + (c0 + b)], v);
+                    if(rb != cb)
+                        atomicAdd(&sA[(c0 + b) * n + (r0 + a)], v);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for(int k = tid; k < nn; k += blockDim.x)
+    {
+        const double v = sA[k];
+        if(v != 0.0)
+            atomicAdd(&d_A[k], v);
+    }
+}
+
+// [v0.9.5] Direct single-block right-looking parallel dense Cholesky solver for small SPD
+// linear systems (n <= 48 DOFs, e.g., 1..4 pure-ABD bodies such as E01/E02/E05..E07).
+// When d_pre_A != nullptr, consumes and clears the pre-scattered dense matrix; otherwise
+// accumulates raw upper-triangular 3x3 triplets directly in SMEM. Computes exact FP64
+// Cholesky A = L L^T with cached inverse diagonals and parallel right-looking forward/back
+// substitution (~4-6 us), falling back in-kernel to Jacobi-PCG if any pivot <= 1e-30.
+static __global__ void _solve_small_direct_cholesky_k(double* __restrict__                x_out,
+                                                      const double* __restrict__          b_in,
+                                                      double* __restrict__                d_pre_A,
+                                                      const Eigen::Matrix3d* __restrict__ vals,
+                                                      const int* __restrict__             rows,
+                                                      const int* __restrict__             cols,
+                                                      int                                 n_raw,
+                                                      int                                 n)
+{
+    constexpr int MAX_N = 48;
+    __shared__ double sA[MAX_N * MAX_N];
+    __shared__ double sL[MAX_N * MAX_N];
+    __shared__ double sInvDiag[MAX_N];
+    __shared__ double sb[MAX_N];
+    __shared__ double sy[MAX_N];
+    __shared__ double sx[MAX_N];
+    __shared__ int    s_chol_ok;
+
+    const int tid = threadIdx.x;
+    const int nn  = n * n;
+    const int nb  = n / 3;
+    const int U   = nb * (nb + 1) / 2;
+
+    if(tid < n)
+    {
+        sb[tid] = b_in[tid];
+        sx[tid] = 0.0;
+    }
+
+    // Fast path: canonical unique upper-triangular 3x3 triplets from _fuse_small_abd_hessian_k
+    // (verified in-kernel via __syncthreads_and -> ZERO SMEM atomicAdd, ZERO symmetrization pass!).
+    bool used_canonical = false;
+    if(!d_pre_A && n_raw == U)
+    {
+        bool match = true;
+        for(int u = tid; u < U; u += blockDim.x)
+        {
+            int rb = 0, rem = u;
+            while(rem >= nb - rb) { rem -= (nb - rb); ++rb; }
+            const int cb = rb + rem;
+            if(rows[u] != rb || cols[u] != cb)
+                match = false;
+        }
+        if(__syncthreads_and(match))
+        {
+            used_canonical = true;
+            for(int u = tid; u < U; u += blockDim.x)
+            {
+                const int             rb = rows[u];
+                const int             cb = cols[u];
+                const Eigen::Matrix3d M  = vals[u];
+                const int             r0 = rb * 3;
+                const int             c0 = cb * 3;
+                if(rb == cb)
+                {
+#pragma unroll
+                    for(int a = 0; a < 3; ++a)
+                    {
+                        sL[(r0 + a) * n + (r0 + a)] = M(a, a);
+                        sA[(r0 + a) * n + (r0 + a)] = M(a, a);
+#pragma unroll
+                        for(int b = a + 1; b < 3; ++b)
+                        {
+                            const double sym = 0.5 * (M(a, b) + M(b, a));
+                            sL[(r0 + a) * n + (r0 + b)] = sym;
+                            sL[(r0 + b) * n + (r0 + a)] = sym;
+                            sA[(r0 + a) * n + (r0 + b)] = sym;
+                            sA[(r0 + b) * n + (r0 + a)] = sym;
+                        }
+                    }
+                }
+                else
+                {
+#pragma unroll
+                    for(int a = 0; a < 3; ++a)
+                    {
+#pragma unroll
+                        for(int b = 0; b < 3; ++b)
+                        {
+                            const double v = M(a, b);
+                            sL[(r0 + a) * n + (c0 + b)] = v;
+                            sL[(c0 + b) * n + (r0 + a)] = v;
+                            sA[(r0 + a) * n + (c0 + b)] = v;
+                            sA[(c0 + b) * n + (r0 + a)] = v;
+                        }
+                    }
+                }
+            }
+            if(tid == 0)
+                s_chol_ok = 1;
+            __syncthreads();
+        }
+    }
+
+    if(!used_canonical)
+    {
+        if(d_pre_A)
+        {
+            for(int idx = tid; idx < nn; idx += blockDim.x)
+            {
+                sA[idx]      = d_pre_A[idx];
+                d_pre_A[idx] = 0.0;
+            }
+        }
+        else
+        {
+            for(int idx = tid; idx < nn; idx += blockDim.x)
+                sA[idx] = 0.0;
+        }
+        __syncthreads();
+
+        if(!d_pre_A)
+        {
+            for(int t = tid; t < n_raw; t += blockDim.x)
+            {
+                const int rb = rows[t];
+                const int cb = cols[t];
+                if(rb < 0 || cb < 0 || rb >= nb || cb >= nb)
+                    continue;
+                const Eigen::Matrix3d M  = vals[t];
+                const int             r0 = rb * 3;
+                const int             c0 = cb * 3;
+#pragma unroll
+                for(int a = 0; a < 3; ++a)
+                {
+#pragma unroll
+                    for(int b = 0; b < 3; ++b)
+                    {
+                        const double v = M(a, b);
+                        if(v != 0.0)
+                        {
+                            atomicAdd(&sA[(r0 + a) * n + (c0 + b)], v);
+                            if(rb != cb)
+                                atomicAdd(&sA[(c0 + b) * n + (r0 + a)], v);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Symmetrize diagonal 3x3 blocks (defensive against 1-ULP asymmetry) and copy to sL.
+        for(int idx = tid; idx < nn; idx += blockDim.x)
+        {
+            const int    r   = idx / n;
+            const int    c   = idx - r * n;
+            const double sym = 0.5 * (sA[idx] + sA[c * n + r]);
+            sL[idx]          = sym;
+        }
+        __syncthreads();
+        for(int idx = tid; idx < nn; idx += blockDim.x)
+            sA[idx] = sL[idx];
+        if(tid == 0)
+            s_chol_ok = 1;
+        __syncthreads();
+    }
+
+    // Parallel right-looking in-SMEM Cholesky factorization: A = L L^T (lower triangle of sL).
+    for(int k = 0; k < n; ++k)
+    {
+        if(tid == 0)
+        {
+            const double d = sL[k * n + k];
+            if(!isfinite(d) || d <= 1e-30)
+            {
+                s_chol_ok = 0;
+            }
+            else
+            {
+                const double lkk = sqrt(d);
+                sL[k * n + k]    = lkk;
+                sInvDiag[k]      = 1.0 / lkk;
+            }
+        }
+        __syncthreads();
+        if(!s_chol_ok)
+            break;
+        const double inv_lkk = sInvDiag[k];
+        for(int i = k + 1 + tid; i < n; i += blockDim.x)
+            sL[i * n + k] *= inv_lkk;
+        __syncthreads();
+
+        const int m = n - 1 - k;
+        const int mm = m * m;
+        for(int idx = tid; idx < mm; idx += blockDim.x)
+        {
+            const int di = idx / m;
+            const int dj = idx - di * m;
+            if(dj <= di)
+            {
+                const int i = k + 1 + di;
+                const int j = k + 1 + dj;
+                sL[i * n + j] -= sL[i * n + k] * sL[j * n + k];
+            }
+        }
+        __syncthreads();
+    }
+
+    if(s_chol_ok)
+    {
+        // Parallel right-looking forward substitution L y = b (zero FP64 divisions!).
+        if(tid < n)
+            sy[tid] = sb[tid];
+        __syncthreads();
+        for(int k = 0; k < n; ++k)
+        {
+            const double yk = sy[k] * sInvDiag[k];
+            if(tid == 0)
+                sy[k] = yk;
+            for(int i = k + 1 + tid; i < n; i += blockDim.x)
+                sy[i] -= sL[i * n + k] * yk;
+            __syncthreads();
+        }
+        // Parallel right-looking back substitution L^T x = y (zero FP64 divisions!).
+        if(tid < n)
+            sx[tid] = sy[tid];
+        __syncthreads();
+        for(int k = n - 1; k >= 0; --k)
+        {
+            const double xk = sx[k] * sInvDiag[k];
+            if(tid == 0)
+                sx[k] = xk;
+            for(int i = tid; i < k; i += blockDim.x)
+                sx[i] -= sL[k * n + i] * xk;
+            __syncthreads();
+        }
+    }
+    else
+    {
+        // Safety fallback for semi-definite/singular small systems: in-SMEM Jacobi-PCG on sA.
+        __shared__ double sr[MAX_N];
+        __shared__ double sp[MAX_N];
+        __shared__ double sAp[MAX_N];
+        __shared__ double sDinv[MAX_N];
+        if(tid < n)
+        {
+            const double diag = sA[tid * n + tid];
+            sDinv[tid] = (isfinite(diag) && fabs(diag) > 1e-30) ? (1.0 / diag) : 0.0;
+            sr[tid]    = sb[tid];
+            sp[tid]    = sr[tid] * sDinv[tid];
+            sx[tid]    = 0.0;
+        }
+        __syncthreads();
+        if(tid == 0)
+        {
+            double rz0 = 0.0;
+            for(int i = 0; i < n; ++i) rz0 += sr[i] * sp[i];
+            double rz = rz0;
+            if(isfinite(rz0) && fabs(rz0) > 0.0)
+            {
+                const double tol = 1e-10 * fabs(rz0);
+                for(int it = 0; it < 96; ++it)
+                {
+                    double pAp = 0.0;
+                    for(int i = 0; i < n; ++i)
+                    {
+                        double acc = 0.0;
+                        for(int j = 0; j < n; ++j)
+                            acc += sA[i * n + j] * sp[j];
+                        sAp[i] = acc;
+                        pAp += sp[i] * acc;
+                    }
+                    if(!isfinite(pAp) || pAp <= 0.0)
+                        break;
+                    const double alpha = rz / pAp;
+                    double rz_new = 0.0;
+                    for(int i = 0; i < n; ++i)
+                    {
+                        sx[i] += alpha * sp[i];
+                        sr[i] -= alpha * sAp[i];
+                        const double zi = sr[i] * sDinv[i];
+                        sy[i] = zi;
+                        rz_new += sr[i] * zi;
+                    }
+                    if(!isfinite(rz_new) || fabs(rz_new) <= tol || rz == 0.0)
+                        break;
+                    const double beta = rz_new / rz;
+                    rz = rz_new;
+                    for(int i = 0; i < n; ++i)
+                        sp[i] = sy[i] + beta * sp[i];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if(tid < n)
+        x_out[tid] = sx[tid];
+}
+
+bool GlobalLinearSystem::try_solve_small_direct_cholesky(SizeT& out_iter)
+{
+    static const bool s_disabled = [] {
+        const char* e = std::getenv("STIFF_NO_SMALL_DIRECT_CHOL");
+        return (e && e[0] && e[0] != '0')
+            || std::getenv("STIFF_SPMV_DET") != nullptr
+            || std::getenv("STIFF_DIAG_BINNED_GRAD") != nullptr
+            || std::getenv("STIFF_AUDIT_ABDPRE") != nullptr
+            || std::getenv("STIFF_PCG_SPLIT") != nullptr
+            || std::getenv("STIFF_KSUM") != nullptr;
+    }();
+    if(s_disabled || m_s4_active || m_live_dof_request > 0 || !gipc_global_triplet)
+        return false;
+    const int n_raw = gipc_global_triplet->global_triplet_offset;
+    if(n_raw <= 0)
+        return false;
+
+    auto gradient_provider_count = m_inner_subsystems.size();
+    if(gradient_provider_count == 0)
+        return false;
+    m_rhs_count_per_subsystem.resize(gradient_provider_count);
+    m_rhs_offset_per_subsystem.resize(gradient_provider_count);
+    for(auto& subsystem : m_subsystems)
+        subsystem->report_subsystem_info();
+    for(auto& gp : m_inner_subsystems)
+    {
+        auto i                       = gp->gid();
+        m_rhs_count_per_subsystem[i] = gp->right_hand_side_dof();
+    }
+    std::exclusive_scan(m_rhs_count_per_subsystem.begin(),
+                        m_rhs_count_per_subsystem.end(),
+                        m_rhs_offset_per_subsystem.begin(),
+                        0);
+    for(auto& gp : m_inner_subsystems)
+    {
+        auto i = gp->gid();
+        gp->dof_offset(m_rhs_offset_per_subsystem[i]);
+    }
+    const SizeT total_rhs_count =
+        m_rhs_offset_per_subsystem.back() + m_rhs_count_per_subsystem.back();
+    if(total_rhs_count < 12 || total_rhs_count > 48 || (total_rhs_count % 3) != 0)
+        return false;
+
+    m_b.resize(total_rhs_count);
+    m_x.resize(total_rhs_count);
+    auto rhs_view = m_b.view();
+    for(auto& subsystem : m_subsystems)
+        subsystem->do_assemble(rhs_view);
+
+    SizeT prev_pending = flush_pending_iters();
+    const int n_dof = static_cast<int>(total_rhs_count);
+    double*   pre_A = nullptr;
+    if(n_raw > 256)
+    {
+        if(m_small_dense_A.size() < 48 * 48)
+        {
+            m_small_dense_A.resize(48 * 48);
+            CUDA_SAFE_CALL(cudaMemsetAsync(
+                m_small_dense_A.data(), 0, 48 * 48 * sizeof(double), cudaStreamPerThread));
+        }
+        const int sbn = std::min(32, (n_raw + 255) / 256);
+        _scatter_small_dense_A_k<<<sbn, 256, (size_t)n_dof * n_dof * sizeof(double), cudaStreamPerThread>>>(
+            m_small_dense_A.data(),
+            gipc_global_triplet->block_values(),
+            gipc_global_triplet->block_row_indices(),
+            gipc_global_triplet->block_col_indices(),
+            n_raw,
+            n_dof);
+        pre_A = m_small_dense_A.data();
+    }
+    _solve_small_direct_cholesky_k<<<1, 128, 0, cudaStreamPerThread>>>(
+        m_x.view().data(),
+        m_b.view().data(),
+        pre_A,
+        gipc_global_triplet->block_values(),
+        gipc_global_triplet->block_row_indices(),
+        gipc_global_triplet->block_col_indices(),
+        n_raw,
+        n_dof);
+    distribute_solution();
+    out_iter = prev_pending + 1;
+    return true;
+}
+
 gipc::SizeT GlobalLinearSystem::solve_linear_system()
 {
+    SizeT chol_iter = 0;
+    if(try_solve_small_direct_cholesky(chol_iter))
+        return chol_iter;
+
     cudaEvent_t sp_a = nullptr, sp_b = nullptr, sp_c = nullptr;
     if(pcg_split_on())
     {

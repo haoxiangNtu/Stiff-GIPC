@@ -91,6 +91,10 @@ class MASPreconditioner
 
 
     int  ReorderRealtime(int cpNum);
+    bool prepareReorderAsync(int cpNum, cudaStream_t stream);
+    cudaStream_t m_reorder_stream    = nullptr;
+    bool         m_static_topo_built = false;
+    bool         use_static_topo() const;
     void BuildConnectMaskL0();           // called in ReorderRealtime
     void PreparePrefixSumL0();           // called in ReorderRealtime
     void BuildLevel1();                  // called in ReorderRealtime

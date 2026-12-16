@@ -46,6 +46,8 @@ Use the documented commit→tag→worktree→build flow.
 PYTHONPATH=. python examples/case_26_arm_cloth_semi_implicit.py
 ```
 
+> **Multi-GPU / high-core host thread hygiene**: Importing `stiff_physics` automatically defaults `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, and `NUMEXPR_NUM_THREADS` to `1` (and caps already-loaded OpenBLAS/MKL/OpenMP pools on Linux) to prevent 200–300 ms host futex stalls when running concurrent multi-GPU processes. Set explicit thread env vars or `STIFF_PRESERVE_HOST_THREADS=1` to opt out.
+
 ## Branch policy
 
 | Branch | Purpose |

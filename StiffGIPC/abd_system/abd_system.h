@@ -118,6 +118,17 @@ class ABDSystem
     int                                       m_num_joints = 0;
     muda::DeviceBuffer<JointConstraintGPUData> m_joint_data;       // [num_joints]
     muda::DeviceBuffer<Matrix12x12>            m_joint_cross_hessian; // [num_joints] H_pc
+    // [v0.9.5 PR3] Cached constant joint Hessians (recomputed only when kappa or topology changes)
+    muda::DeviceBuffer<Matrix12x12>            m_joint_hess_cache_pp;
+    muda::DeviceBuffer<Matrix12x12>            m_joint_hess_cache_cc;
+    muda::DeviceBuffer<Matrix12x12>            m_joint_hess_cache_pc;
+    Float                                      m_joint_hess_cached_kappa = -1.0;
+    int                                        m_joint_hess_cached_num   = 0;
+    void                                       invalidate_joint_hess_cache()
+    {
+        m_joint_hess_cached_num   = 0;
+        m_joint_hess_cached_kappa = -1.0;
+    }
     muda::DeviceVar<Float>                     m_joint_energy;
     muda::DeviceBuffer<Float>                  m_joint_energy_per_joint; // [num_joints]
 
@@ -373,7 +384,9 @@ class ABDSystem
                                    GIPCTripletMatrix& global_triplets,
                                    int fem_reserved_triplets = 0,
                                    bool preconverted_abd_contacts = false);
-    void _cal_abd_system_preconditioner(ABDSimData& sim_data);
+    void _cal_abd_system_preconditioner(ABDSimData&  sim_data,
+                                        cudaStream_t invert_stream = nullptr,
+                                        cudaEvent_t  fork_event    = nullptr);
 
     /********************************************************************************/
 
@@ -394,19 +407,35 @@ class ABDSystem
     // copy_to_host=false leaves the reduced scalar on the device and avoids
     // DeviceVar's implicit blocking D2H conversion.  The default preserves the
     // public API used by diagnostics and non-line-search callers.
-    Float cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host = true);
-    Float cal_abd_shape_energy(ABDSimData& sim_data, bool copy_to_host = true);
-    Float cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host = true);
+    Float cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host = true,
+                                 cudaStream_t stream = cudaStreamPerThread,
+                                 Float* direct_out = nullptr);
+    Float cal_abd_shape_energy(ABDSimData& sim_data, bool copy_to_host = true,
+                               cudaStream_t stream = cudaStreamPerThread,
+                               Float* direct_out = nullptr);
+    Float cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host = true,
+                               cudaStream_t stream = cudaStreamPerThread,
+                               Float* direct_out = nullptr);
     Float cal_abd_revolute_driving_energy(ABDSimData& sim_data,
-                                          bool copy_to_host = true);
-    Float cal_abd_prismatic_energy(ABDSimData& sim_data, bool copy_to_host = true);
+                                          bool copy_to_host = true,
+                                          cudaStream_t stream = cudaStreamPerThread,
+                                          Float* direct_out = nullptr);
+    Float cal_abd_prismatic_energy(ABDSimData& sim_data, bool copy_to_host = true,
+                                   cudaStream_t stream = cudaStreamPerThread,
+                                   Float* direct_out = nullptr);
     Float cal_abd_prismatic_driving_energy(ABDSimData& sim_data,
-                                           bool copy_to_host = true);
+                                           bool copy_to_host = true,
+                                           cudaStream_t stream = cudaStreamPerThread,
+                                           Float* direct_out = nullptr);
 
-    // Launch all six ABD energy reductions and queue their scalar results into
+    // Pre-size per-element energy scratch buffers outside CUDA Graph capture.
+    void ensure_energy_buffers(ABDSimData& sim_data);
+
+    // Launch all six ABD energy reductions and write their scalar results directly into
     // out_six[0..5] (kinetic, shape, joint, revolute drive, prismatic,
-    // prismatic drive).  No device-to-host transfer is performed.
-    void cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six, bool prezeroed = false);
+    // prismatic drive) on `stream`. Zero allocations & capture-safe once ensure_energy_buffers ran.
+    void cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six, bool prezeroed = false,
+                                  cudaStream_t stream = cudaStreamPerThread);
 
     // [multi-env S3] per-env ABD energy. Calls the 6 energy terms (filling their
     // per-element arrays), then segment-sums each by env (env = body_to_group of

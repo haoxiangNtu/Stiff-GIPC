@@ -141,10 +141,10 @@ def main():
                  poisson_rate=0.45, friction_rate=float(os.environ.get("GRASP_FRICTION", "0.5")),
                  relative_dhat=1e-3,
                  newton_tol=5e-2, newton_iter_cap=int(os.environ.get("GRASP_NITER","50")),
-                 # MAS OFF by default: this contact-light grasp runs faster without it
-                 # (N=16: 1300 vs 639 env-steps/s) AND skips metis entirely, so the
-                 # metis-cache trap can't occur. GRASP_PRECOND=1 re-enables MAS.
-                 preconditioner_type=int(os.environ.get("GRASP_PRECOND","0")),
+                 # MAS ON by default (v0.9.5 device-side coarsening + persistent
+                 # cooperative PCG cuts PCG iters ~3x and makes E16 ~1.28x faster
+                 # on H20). Set GRASP_PRECOND=0 to fall back to diagonal precond.
+                 preconditioner_type=int(os.environ.get("GRASP_PRECOND", "1")),
                  semi_implicit_enabled=bool(int(os.environ.get("GRASP_SEMI","0"))),
                  revolute_driving_strength_ratio=100.0,
                  prismatic_strength_ratio=float(os.environ.get("GRASP_GRIP", "2000.0")),

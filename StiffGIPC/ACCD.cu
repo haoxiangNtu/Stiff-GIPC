@@ -424,6 +424,11 @@ __device__ double edge_edge_ccd(const double3& _ea0,
         //    printf("ee  %f  %f  %f\n%f  %f  %f\n%f  %f  %f\n%f  %f  %f\n\n %f  %f  %f\n%f  %f  %f\n%f  %f  %f\n%f  %f  %f\n\n\n", _dea0.x, _dea0.y, _dea0.z, _dea1.x, _dea1.y, _dea1.z,
         //        _deb0.x, _deb0.y, _deb0.z, _deb1.x, _deb1.y, _deb1.z, _ea0.x, _ea0.y, _ea0.z, _ea1.x, _ea1.y, _ea1.z, _eb0.x, _eb0.y, _eb0.z, _eb1.x, _eb1.y, _eb1.z);
         double toc_lower_bound = (1 - eta) * dFunc / ((dist_cur + thickness) * max_disp_mag);
+        // Exact Lipschitz early-exit: on iter 0 (toc == 0), if (toc_lower_bound > 1.0) the
+        // termination check `if (toc && ...)` is dead and toc + toc_lower_bound > 1.0 immediately,
+        // so returning 1.0 skips a wasted second edge_edge_distance_unclassified call (0-ULP exact).
+        if(toc == 0.0 && toc_lower_bound > 1.0)
+            return 1.0;
         ea0 = __GEIGEN__::__add(ea0, __GEIGEN__::__s_vec_multiply(dea0, toc_lower_bound));
         ea1 = __GEIGEN__::__add(ea1, __GEIGEN__::__s_vec_multiply(dea1, toc_lower_bound));
         eb0 = __GEIGEN__::__add(eb0, __GEIGEN__::__s_vec_multiply(deb0, toc_lower_bound));
@@ -501,6 +506,8 @@ __device__ double point_triangle_ccd(const double3& _p,
         //        _dt1.x, _dt1.y, _dt1.z, _dt2.x, _dt2.y, _dt2.z, _p.x, _p.y, _p.z, _t0.x, _t0.y, _t0.z, _t1.x, _t1.y, _t1.z, _t2.x, _t2.y, _t2.z);
         double toc_lower_bound = (1 - eta) * (dist2_cur - thickness * thickness)
                                  / ((dist_cur + thickness) * max_disp_mag);
+        if(toc == 0.0 && toc_lower_bound > 1.0)
+            return 1.0;
 
         p = __GEIGEN__::__add(p, __GEIGEN__::__s_vec_multiply(dp, toc_lower_bound));
         t0 = __GEIGEN__::__add(t0, __GEIGEN__::__s_vec_multiply(dt0, toc_lower_bound));

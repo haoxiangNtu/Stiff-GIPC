@@ -4,6 +4,36 @@ All notable changes to **stiff-physics** are documented here. This project
 follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/).
 
+## [0.9.5] — 2026-12-16
+
+Full NVIDIA `libuipc@40d9d4b1` PR #512–#517 parity + outer-loop CUDA Graph, Verlet-cache collision, direct small-ABD Cholesky, and open-mesh ABD inertia correctness release — winning **7 / 7 on `M1..M7`** and **30 / 31 (`96.8%`, `2.56×` geomean) vs strictly 1:1 boundary-condition-aligned `libuipc@40d9d4b1`** (**27 / 31 · `1.64×` geomean** vs `libuipc_default`) on NVIDIA H20 (`sm_90`), with **31 / 31 zero physical defects** (`0.00 mm` ground penetration, `0` inverted tets, `0` cloth self-intersections), **23 / 23 unit tests passing**, **18 / 18 long-horizon (120–200 step) trajectories passing (`1.62×–20.51×` vs `v0.8.5.5`)**, and **9 Lean 4 + Mathlib formal verification modules (187 theorems/lemmas, 0 `sorry`)**.
+
+### Performance & Solver Architecture
+- **Outer-Loop Line-Search Fixed-Energy CUDA Graph, `E0` Reuse & Dual-Stream Overlap (`StiffGIPC/GIPC.cu`, `StiffGIPC/linear_system/linear_system/global_linear_system.cu`):**
+  - Captured fixed-topology line-search energy evaluations (kinetic, FEM, cloth, ABD, joint) into reusable CUDA Graphs overlapped on dual streams with `filterCPFromSuperset`, reused accepted trial energies across Newton iterations, skipped unused energy evaluations on converged semi-implicit `alpha = 1` exits, and deferred DCD snapshot copies until step acceptance.
+  - Added single-pass fused `initKappa` dot + squared-norm reduction (`_reduct_kappa_dot_sqn_k`).
+- **Swept-AABB ACCD TOI Early-Out, Stored-Pair Verlet Cache & Cross-Newton Candidate Reuse (`StiffGIPC/GIPC.cu`, `StiffGIPC/mlbvh.cu`, `StiffGIPC/ACCD.cu`):**
+  - Added Minkowski-padded stored-pair Verlet cache (`buildFullCPWithVerletCache`), cross-Newton / cross-frame swept candidate superset reuse with fast host CFL skip, swept Euclidean distance triangle-inequality lower bound (`STIFF_SWEPT_LB`), swept-AABB ACCD TOI early-out, warp-ballot compact emission, and Lipschitz iter-0 ACCD early exit.
+- **Structured 2D Cloth Shell `B ⊗ I₃`, Analytical Baraff-Witkin Shear PSD & Quad Bending `Q ⊗ I₃` (`StiffGIPC/femEnergy.cu`):**
+  - Replaced dense `9×9` / `12×12` cloth membrane and quad-bending Hessian assembly with register-only Kronecker-structured `B ⊗ I₃` / `Q ⊗ I₃` contractions and analytical Baraff-Witkin shear PSD projection.
+- **Direct Small-ABD Cholesky, Static MAS Coarsening, Warp-Segmented BCOO & 1-Block/SM Cooperative PCG (`StiffGIPC/MASPreconditioner.cu`, `StiffGIPC/linear_system/utils/converter.cu`, `StiffGIPC/linear_system/solver/pcg_solver.cu`, `StiffGIPC/abd_system/`):**
+  - Added direct single-block right-looking Cholesky solver for ultra-light pure-ABD systems (`E02` accelerated to `3.22 ms/f`, `2.04×` faster than `libuipc`), warp-cooperative head-segmented BCOO reduction (`_conv_warp_seg_reduce_k`), device-side chunked exclusive scan (`_mas_scan_int_k`), static contact-augmented MAS hierarchy reuse, `1 block/SM` grid-stride cooperative PCG tuning, and geometric-growth `TempBuffer` amortization (`muda/tools/temp_buffer.h`).
+- **CUDA 13.1 Compatibility (`StiffGIPC/muda/src/muda/buffer/graph_{var,buffer,buffer_2d,buffer_3d}_view.h`):**
+  - Explicit `ComputeGraphVar<VarView<T>>&` `operator=` return types for simultaneous CUDA 12.x and CUDA 13.1 compatibility.
+
+### Bug Fixes, Thread Hygiene & Examples
+- **Open / Non-Manifold ABD Surface-Mesh Inertia Fix (`StiffGIPC/abd_system/abd_trimesh_utils.h`, `StiffGIPC/abd_system/abd_system.cu`):**
+  - Evaluated Divergence-theorem surface-mesh volume and dyadic mass integrals in vertex-centroid-shifted coordinates (`p' = p - c0`) — algebraically identical for all closed meshes while eliminating `O(|c0|³)` cancellation and making open/non-manifold URDF meshes translation-invariant.
+  - Unified vertex-mass, mass-center, and body-override passes through `compute_trimesh_centered_moments()`, replacing the old zero-eigenvalue PSD clamp (which created singular `M_mat` and `NaN` in `M_mat.inverse()`, freezing `E14`) with a winding-independent area-weighted surface fallback and strict positive eigenvalue floor (`eig_floor > 0`).
+  - Fixes `E14` (`case_27_mobile_s1_obb_except_gripper.py`): robot arms now match `libuipc` to **`0.126 mm`** and the T-shirt drops naturally to `y = -0.500` (`15.23 mm` overall RMSE, `0.00 mm` ground penetration, `0` cloth self-intersections, `52.35 ms/f` = **`1.79×`** faster than `libuipc_aligned` / **`2.05×`** faster than `libuipc_default`).
+- **Host Multi-GPU Thread Hygiene (`stiff_physics/__init__.py`, `stiff_physics/utils.py`, `CLAUDE.md`):**
+  - Automatically defaults `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, and `NUMEXPR_NUM_THREADS` to `1` on import (and caps already-loaded OpenBLAS/MKL/OpenMP thread pools on Linux) to prevent 200–300 ms host futex stalls under multi-GPU concurrency (opt out via `STIFF_PRESERVE_HOST_THREADS=1`).
+- **Example MAS Defaults (`examples/duck_grasp_multienv.py`, `examples/umi_finray_lib.py`, `examples/case_27_mobile_s1_softgripper_cup.py`):**
+  - Unified `E16`, `E18`, and `E20` defaults to `preconditioner_type=1` (MAS), lifting `E16` to `3.12 ms/f` (`1.15×` vs `libuipc`) and `E20` to `48.37 ms/f` (`4.79×` vs `libuipc_aligned`, `2.01×` vs `libuipc_default`).
+
+### Formal Verification (`verification/lean/`)
+- Added `verification/lean/StiffGIPCProofs/V095AccelerationsAndAudit.lean` (56 machine-checked theorems/lemmas, total **9 modules / 187 theorems & lemmas / 0 `sorry`** verified with Lean 4 + Mathlib under standard axioms only), covering every `v0.9.5` CUDA acceleration invariant plus closed-surface centroid-shift volume invariance (`trimesh_centroid_shift_volume_exact`) and centered 12×12 ABD mass strict positive-definiteness (`abd_centered_mass12_strict_spd`).
+
 ## [0.9.4] — 2026-12-15
 
 Solver-quality, contact-conditioning, and launch-overhead release targeting the remaining `M1..M7` and `E01..E31` performance gaps against public `libuipc 40d9d4b1` — delivering **1.63× geomean speedup over 0.9.3 on `M1..M7`** at strict default `absolute_epsv = 1e-4` (with `M2_semi` `1.71×`, `M3_semi` `1.39×` mean / `1.65×` median, `M4_full` `2.50×`, `M4_semi` `2.20×`, `M5_semi` `2.27×`, `M6_full` `1.74×`), beating `libuipc` on **`M4_full` (`2.30×`), `M5_semi` (`1.29×`), `M7_semi` (`1.19×` mean / `1.85×` median)** and matching `M3_semi` median (`15.82` vs `15.09 ms`) under `libuipc`-aligned `epsv`, **31/31 PASS · 31/31 zero physical defects** on the flagship public suite (`B_URDF` `8.01×`, `D_Cloth` `3.32×`, `C_Soft` `1.42×` vs `libuipc` aligned), **`0.00e+00 m` static ground-friction drift**, and **`BatchedEngine B = 4,096` boosted to `8,627.0 env-steps/s` (`+3.3%`, `-10%` PCG iterations)** with all `C1 / C2 / C3` B-IPC gates passed.

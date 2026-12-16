@@ -5,17 +5,69 @@
 #include <linear_system/utils/binned_reduce.cuh>  // [decouple] order-free per-env energy
 namespace gipc
 {
-Float ABDSystem::cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host)
+// [v0.9.5 PR6] Allocation-free, CUDA-Graph-capture-safe single-block reduction
+// directly into a scalar slot (eliminates CUB temp-buffer checks and D2D 8B staging copies).
+__global__ void _abd_sum_to_slot_k(const Float* in, int n, Float* out)
+{
+    __shared__ Float smem[8];
+    Float acc = 0.0;
+    for(int i = threadIdx.x; i < n; i += blockDim.x)
+        acc += in[i];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+#pragma unroll
+    for(int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if(lane == 0) smem[wid] = acc;
+    __syncthreads();
+    if(wid == 0)
+    {
+        const int nwarps = blockDim.x >> 5;
+        Float v = (lane < nwarps) ? smem[lane] : 0.0;
+#pragma unroll
+        for(int off = 4; off > 0; off >>= 1)
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        if(lane == 0) *out = v;
+    }
+}
+
+void abd_reduce_sum_to_slot(const Float* in, int n, Float* out, cudaStream_t stream)
+{
+    _abd_sum_to_slot_k<<<1, 256, 0, stream>>>(in, n, out);
+}
+
+void ABDSystem::ensure_energy_buffers(ABDSimData& sim_data)
+{
+    const auto abd_count = sim_data.abd_fem_count_info().abd_body_num;
+    if(abd_count > 0)
+    {
+        if((int)m_kinetic_energy_per_affine_body.size() != abd_count)
+            m_kinetic_energy_per_affine_body.resize(abd_count);
+        if((int)m_shape_energy_per_affine_body.size() != abd_count)
+            m_shape_energy_per_affine_body.resize(abd_count);
+    }
+    if(m_num_joints > 0 && (int)m_joint_energy_per_joint.size() != m_num_joints)
+        m_joint_energy_per_joint.resize(m_num_joints);
+    if(m_num_revolute_driving > 0 && (int)m_revolute_driving_energy_per.size() != m_num_revolute_driving)
+        m_revolute_driving_energy_per.resize(m_num_revolute_driving);
+    if(m_num_prismatic > 0 && (int)m_prismatic_energy_per.size() != m_num_prismatic)
+        m_prismatic_energy_per.resize(m_num_prismatic);
+    if(m_num_prismatic_driving > 0 && (int)m_prismatic_driving_energy_per.size() != m_num_prismatic_driving)
+        m_prismatic_driving_energy_per.resize(m_num_prismatic_driving);
+}
+
+Float ABDSystem::cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host,
+                                        cudaStream_t stream, Float* direct_out)
 {
     using namespace muda;
     auto& abd       = sim_data.device;
     auto  abd_count = sim_data.abd_fem_count_info().abd_body_num;
-    m_kinetic_energy_per_affine_body.resize(abd_count);
-    auto& abd_body_count = sim_data.abd_fem_count_info().abd_body_num;
-    auto  boundry_type   = sim_data.body_id_to_boundary_type();
     if(!abd_count)
         return 0;
-    ParallelFor(abd_small_block())
+    if((int)m_kinetic_energy_per_affine_body.size() != abd_count)
+        m_kinetic_energy_per_affine_body.resize(abd_count);
+    auto  boundry_type   = sim_data.body_id_to_boundary_type();
+    ParallelFor(abd_small_block(), stream)
         .kernel_name(__FUNCTION__)
         .apply(abd_count,
                [kinetic_energies = m_kinetic_energy_per_affine_body.viewer().name("kinetic_energies"),
@@ -119,12 +171,18 @@ Float ABDSystem::cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host)
                        }
                    }
                });
+    if(direct_out != nullptr)
+    {
+        abd_reduce_sum_to_slot(m_kinetic_energy_per_affine_body.data(), abd_count, direct_out, stream);
+        return 0.0;
+    }
     muda::DeviceReduce().Sum(m_kinetic_energy_per_affine_body.data(),
                              m_kinetic_energy.data(),
                              abd_count);
     return copy_to_host ? Float(m_kinetic_energy) : 0.0;
 }
-Float ABDSystem::cal_abd_shape_energy(ABDSimData& sim_data, bool copy_to_host)
+Float ABDSystem::cal_abd_shape_energy(ABDSimData& sim_data, bool copy_to_host,
+                                      cudaStream_t stream, Float* direct_out)
 {
     using namespace muda;
     auto& abd       = sim_data.device;
@@ -133,9 +191,10 @@ Float ABDSystem::cal_abd_shape_energy(ABDSimData& sim_data, bool copy_to_host)
     auto  dt        = parms.dt;
     if(!abd_count)
         return 0;
-    m_shape_energy_per_affine_body.resize(abd_count);
+    if((int)m_shape_energy_per_affine_body.size() != abd_count)
+        m_shape_energy_per_affine_body.resize(abd_count);
 
-    ParallelFor(abd_small_block())
+    ParallelFor(abd_small_block(), stream)
         .kernel_name(__FUNCTION__)
         .apply(abd_count,
                [shape_energies = m_shape_energy_per_affine_body.viewer().name("abd_shape_energy"),
@@ -151,13 +210,19 @@ Float ABDSystem::cal_abd_shape_energy(ABDSimData& sim_data, bool copy_to_host)
                    V = kappa * volume * dt * dt * shape_energy(q);
                });
 
+    if(direct_out != nullptr)
+    {
+        abd_reduce_sum_to_slot(m_shape_energy_per_affine_body.data(), abd_count, direct_out, stream);
+        return 0.0;
+    }
     muda::DeviceReduce().Sum(
         m_shape_energy_per_affine_body.data(), m_shape_energy.data(), abd_count);
 
     return copy_to_host ? Float(m_shape_energy) : 0.0;
 }
 
-Float ABDSystem::cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host)
+Float ABDSystem::cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host,
+                                      cudaStream_t stream, Float* direct_out)
 {
     using namespace muda;
     auto& abd       = sim_data.device;
@@ -168,9 +233,10 @@ Float ABDSystem::cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host)
 
     auto kappa_fallback = parms.joint_strength_ratio;  // fallback; per-joint kappa takes priority
 
-    m_joint_energy_per_joint.resize(num_joints);
+    if((int)m_joint_energy_per_joint.size() != num_joints)
+        m_joint_energy_per_joint.resize(num_joints);
 
-    ParallelFor(abd_small_block())
+    ParallelFor(abd_small_block(), stream)
         .kernel_name(__FUNCTION__)
         .apply(num_joints,
                [energies       = m_joint_energy_per_joint.viewer().name("joint_energies"),
@@ -184,47 +250,47 @@ Float ABDSystem::cal_abd_joint_energy(ABDSimData& sim_data, bool copy_to_host)
                    energies(j) = joint_constraint_energy(joint, q_parent, q_child, kappa_fallback);
                });
 
+    if(direct_out != nullptr)
+    {
+        abd_reduce_sum_to_slot(m_joint_energy_per_joint.data(), num_joints, direct_out, stream);
+        return 0.0;
+    }
     muda::DeviceReduce().Sum(
         m_joint_energy_per_joint.data(), m_joint_energy.data(), num_joints);
 
     return copy_to_host ? Float(m_joint_energy) : 0.0;
 }
 
-void ABDSystem::cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six, bool prezeroed)
+void ABDSystem::cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six, bool prezeroed,
+                                         cudaStream_t stream)
 {
     const auto abd_count = sim_data.abd_fem_count_info().abd_body_num;
 
     if(abd_count > 0)
     {
-        cal_abd_kinetic_energy(sim_data, false);
-        cal_abd_shape_energy(sim_data, false);
+        cal_abd_kinetic_energy(sim_data, false, stream, out_six + 0);
+        cal_abd_shape_energy(sim_data, false, stream, out_six + 1);
+    }
+    else if(!prezeroed)
+    {
+        CUDA_SAFE_CALL(cudaMemsetAsync(out_six + 0, 0, 2 * sizeof(Float), stream));
     }
     if(m_num_joints > 0)
-        cal_abd_joint_energy(sim_data, false);
+        cal_abd_joint_energy(sim_data, false, stream, out_six + 2);
+    else if(!prezeroed)
+        CUDA_SAFE_CALL(cudaMemsetAsync(out_six + 2, 0, sizeof(Float), stream));
     if(m_num_revolute_driving > 0)
-        cal_abd_revolute_driving_energy(sim_data, false);
+        cal_abd_revolute_driving_energy(sim_data, false, stream, out_six + 3);
+    else if(!prezeroed)
+        CUDA_SAFE_CALL(cudaMemsetAsync(out_six + 3, 0, sizeof(Float), stream));
     if(m_num_prismatic > 0)
-        cal_abd_prismatic_energy(sim_data, false);
+        cal_abd_prismatic_energy(sim_data, false, stream, out_six + 4);
+    else if(!prezeroed)
+        CUDA_SAFE_CALL(cudaMemsetAsync(out_six + 4, 0, sizeof(Float), stream));
     if(m_num_prismatic_driving > 0)
-        cal_abd_prismatic_driving_energy(sim_data, false);
-
-    // Keep zero-size terms explicit unless caller already zeroed out_six.
-    auto stage = [out_six, prezeroed](int i, const Float* src, bool present) {
-        if(present)
-            CUDA_SAFE_CALL(cudaMemcpyAsync(out_six + i,
-                                           src,
-                                           sizeof(Float),
-                                           cudaMemcpyDeviceToDevice,
-                                           cudaStreamPerThread));
-        else if(!prezeroed)
-            CUDA_SAFE_CALL(cudaMemsetAsync(out_six + i, 0, sizeof(Float), cudaStreamPerThread));
-    };
-    stage(0, m_kinetic_energy.data(), abd_count > 0);
-    stage(1, m_shape_energy.data(), abd_count > 0);
-    stage(2, m_joint_energy.data(), m_num_joints > 0);
-    stage(3, m_revolute_driving_energy.data(), m_num_revolute_driving > 0);
-    stage(4, m_prismatic_energy.data(), m_num_prismatic > 0);
-    stage(5, m_prismatic_driving_energy.data(), m_num_prismatic_driving > 0);
+        cal_abd_prismatic_driving_energy(sim_data, false, stream, out_six + 5);
+    else if(!prezeroed)
+        CUDA_SAFE_CALL(cudaMemsetAsync(out_six + 5, 0, sizeof(Float), stream));
 }
 
 // [multi-env S3] per-env ABD energy: segment-sum each per-element energy array by

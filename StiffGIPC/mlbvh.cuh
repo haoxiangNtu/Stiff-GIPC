@@ -85,6 +85,54 @@ void filterSupersetDCD(const double3*  _vertexes,
                        int             edgeNum,
                        cudaStream_t    stream = 0);
 
+void filterSupersetDCD_dev(const double3*  _vertexes,
+                           const double3*  _rest_vertexes,
+                           const int4*     superset_pairs,
+                           const uint32_t* superset_obj_idx,
+                           const int*      d_superset_count,
+                           double          dHat,
+                           uint32_t*       _cpNum,
+                           int*            _MatIndex,
+                           int4*           _collisionPair,
+                           int4*           _ccd_collisionPair,
+                           int             edgeNum,
+                           int             grid_blocks,
+                           int             block_threads,
+                           cudaStream_t    stream = 0);
+
+// [v0.9.5 PR2] Stored-pair Verlet cache helpers (libuipc 3704967c Part 3)
+void recordVerletVertBvs(const double3* _vertexes,
+                         const double3* moveDir,
+                         double         alpha,
+                         const double*  alpha_dev,
+                         AABB*          out_vert_bvs,
+                         double         pad,
+                         int            vertexNum,
+                         cudaStream_t   stream = 0);
+
+void checkVerletContainment(const double3*  _vertexes,
+                            const uint32_t* _surfVerts,
+                            const double3*  moveDir,
+                            double          alpha,
+                            const double*   alpha_dev,
+                            const AABB*     vert_bvs,
+                            int*            d_miss_flag,
+                            int             surf_vertexNum,
+                            cudaStream_t    stream = 0);
+
+void judgeVerletPairs(const double3*  _vertexes,
+                      const double3*  moveDir,
+                      double          alpha,
+                      const double*   alpha_dev,
+                      const int4*     verlet_pairs,
+                      const uint32_t* verlet_ee_obj_idx,
+                      uint32_t        verlet_count,
+                      double          gapl,
+                      int4*           out_pairs,
+                      uint32_t*       out_ee_obj_idx,
+                      uint32_t*       out_count,
+                      cudaStream_t    stream = 0);
+
 class lbvh
 {
   public:

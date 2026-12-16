@@ -2944,7 +2944,8 @@ _selfQuery_vf_warp(const int*      _bodyID,
     }
 }
 
-__global__ void __launch_bounds__(128, 3)
+template <int WARPS_PER_BLOCK>
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK == 1 ? 8 : 3)
 _selfQuery_vf_ccd_warp(const int*      _bodyID,
                        const int*      _btype,
                        const double3*  _vertexes,
@@ -2964,10 +2965,11 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
                        const int*      _body_id_to_is_fem,
                        const double*   alpha_dev,
                        double          gapl_override,
-                       const int*      node_env)
+                       const int*      node_env,
+                       int             use_swept_lb)
 {
-    __shared__ VfWarpShared smem[4];
-    const int               warp_id = threadIdx.x >> 5;
+    __shared__ VfWarpShared smem[WARPS_PER_BLOCK];
+    const int               warp_id = (WARPS_PER_BLOCK == 1) ? 0 : (threadIdx.x >> 5);
     const int               lane    = threadIdx.x & 31;
     VfWarpShared&           s       = smem[warp_id];
 
@@ -3023,23 +3025,66 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
     int32_t      my_env    = qenv;
     uint32_t     my_pinned = qpin;
 
-    auto eval_leaf = [&](uint32_t qs, uint32_t obj_idx) {
-        const uint32_t idx = s.q_vid[qs];
-        const uint3    f   = _faces[obj_idx];
-        if(idx == f.x || idx == f.y || idx == f.z)
-            return;
-        const int fb = _bodyID[f.x];
-        const int qb = s.q_body[qs];
-        if(!_should_check_pair(qb, fb, _body_id_to_is_fem))
-            return;
-        if(_is_collision_excluded(qb, fb, _collision_skip_matrix, _collision_body_count))
-            return;
-        if(_cross_env_skip(idx, f.x) || !_same_env(idx, f.x))
-            return;
-        if(s.q_pinned[qs] && _btype[f.x] >= 2 && _btype[f.y] >= 2 && _btype[f.z] >= 2)
-            return;
-        _ccd_collisionPair[_emit_slot(_cpNum, g_ccd_cp_cap)] =
-            make_int4(-(int)idx - 1, (int)f.x, (int)f.y, (int)f.z);
+    auto eval_leaf_batch = [&](bool active_lane, uint32_t qs, uint32_t obj_idx) {
+        bool emit     = false;
+        int4 out_pair = make_int4(0, 0, 0, 0);
+        if(active_lane)
+        {
+            const uint32_t idx = s.q_vid[qs];
+            const uint3    f   = _faces[obj_idx];
+            if(idx != f.x && idx != f.y && idx != f.z)
+            {
+                const int fb = _bodyID[f.x];
+                const int qb = s.q_body[qs];
+                if(_should_check_pair(qb, fb, _body_id_to_is_fem)
+                   && !_is_collision_excluded(qb, fb, _collision_skip_matrix, _collision_body_count)
+                   && !_cross_env_skip(idx, f.x) && _same_env(idx, f.x)
+                   && !(s.q_pinned[qs] && _btype[f.x] >= 2 && _btype[f.y] >= 2 && _btype[f.z] >= 2))
+                {
+                    bool keep = true;
+                    if(use_swept_lb)
+                    {
+                        const double3 p   = _vertexes[idx];
+                        const double3 t0  = _vertexes[f.x];
+                        const double3 t1  = _vertexes[f.y];
+                        const double3 t2  = _vertexes[f.z];
+                        const double  qa  = fabs(_resolve_ccd_alpha((int)idx, alpha));
+                        const double  fa  = fabs(_resolve_ccd_alpha((int)f.x, alpha));
+                        const double3 dp  = moveDir[idx];
+                        const double3 dt0 = moveDir[f.x];
+                        const double3 dt1 = moveDir[f.y];
+                        const double3 dt2 = moveDir[f.z];
+                        const double  mp  = qa * sqrt(dp.x * dp.x + dp.y * dp.y + dp.z * dp.z);
+                        const double  m0  = dt0.x * dt0.x + dt0.y * dt0.y + dt0.z * dt0.z;
+                        const double  m1  = dt1.x * dt1.x + dt1.y * dt1.y + dt1.z * dt1.z;
+                        const double  m2  = dt2.x * dt2.x + dt2.y * dt2.y + dt2.z * dt2.z;
+                        const double  m01 = (m0 >= m1 || isnan(m0)) ? m0 : m1;
+                        const double  m2m = (m01 >= m2 || isnan(m01)) ? m01 : m2;
+                        const double  thr = gapl + mp + fa * sqrt(m2m) + 1e-12;
+                        if(gipc::fp32_contact_lower_bound::point_triangle_farther_than(p, t0, t1, t2, thr))
+                            keep = false;
+                    }
+                    if(keep)
+                    {
+                        emit     = true;
+                        out_pair = make_int4(-(int)idx - 1, (int)f.x, (int)f.y, (int)f.z);
+                    }
+                }
+            }
+        }
+        const uint32_t emask = __ballot_sync(0xffffffffu, emit);
+        const uint32_t wcnt  = (uint32_t)__popc(emask);
+        uint32_t       wbase = 0u;
+        if(wcnt > 0u && lane == 0)
+            wbase = atomicAdd(_cpNum, wcnt);
+        wbase = __shfl_sync(0xffffffffu, wbase, 0);
+        if(emit)
+        {
+            const uint32_t rank = (uint32_t)__popc(emask & ((1u << lane) - 1u));
+            const uint32_t raw  = wbase + rank;
+            const uint32_t slot = (raw < (uint32_t)g_ccd_cp_cap) ? raw : (uint32_t)g_ccd_cp_cap;
+            _ccd_collisionPair[slot] = out_pair;
+        }
     };
 
     while(true)
@@ -3146,7 +3191,7 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
 
         if(lcnt >= 32)
         {
-            eval_leaf(s.leaf_qslot[lane], s.leaf_obj[lane]);
+            eval_leaf_batch(true, s.leaf_qslot[lane], s.leaf_obj[lane]);
             __syncwarp();
             const int rem = lcnt - 32;
             if(lane < rem)
@@ -3161,9 +3206,10 @@ _selfQuery_vf_ccd_warp(const int*      _bodyID,
     }
 
     const int rem = s.leaf_cnt;
-    if(lane < rem)
+    if(rem > 0)
     {
-        eval_leaf(s.leaf_qslot[lane], s.leaf_obj[lane]);
+        const bool active = (lane < rem);
+        eval_leaf_batch(active, active ? s.leaf_qslot[lane] : 0u, active ? s.leaf_obj[lane] : 0u);
     }
 }
 
@@ -3395,7 +3441,8 @@ _selfQuery_ee_warp(const int*      _bodyID,
     }
 }
 
-__global__ void __launch_bounds__(128, 3)
+template <int WARPS_PER_BLOCK>
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK == 1 ? 8 : 3)
 _selfQuery_ee_ccd_warp(const int*      _bodyID,
                        const int*      _btype,
                        const double3*  _vertexes,
@@ -3415,15 +3462,13 @@ _selfQuery_ee_ccd_warp(const int*      _bodyID,
                        const int*      node_env,
                        const double*   alpha_dev,
                        double          gapl_override,
-                       uint32_t*       _ccd_ee_obj_idx)
+                       uint32_t*       _ccd_ee_obj_idx,
+                       int             use_swept_lb)
 {
-    (void)_vertexes;
-    (void)moveDir;
-    (void)alpha;
-    (void)alpha_dev;
+    if(alpha_dev) alpha = *alpha_dev;
 
-    __shared__ EeWarpShared smem[4];
-    const int               warp_id = threadIdx.x >> 5;
+    __shared__ EeWarpShared smem[WARPS_PER_BLOCK];
+    const int               warp_id = (WARPS_PER_BLOCK == 1) ? 0 : (threadIdx.x >> 5);
     const int               lane    = threadIdx.x & 31;
     EeWarpShared&           s       = smem[warp_id];
 
@@ -3478,29 +3523,72 @@ _selfQuery_ee_ccd_warp(const int*      _bodyID,
     int32_t      my_env       = qenv;
     uint32_t     my_pinned    = qpin;
 
-    auto eval_leaf = [&](uint32_t qs, uint32_t obj_idx) {
-        const uint32_t self_eid = s.q_eid[qs];
-        if(self_eid == obj_idx)
-            return;
-        const uint2 qedge = s.q_edge[qs];
-        const uint2 oedge = _edges[obj_idx];
-        if(qedge.x == oedge.x || qedge.x == oedge.y || qedge.y == oedge.x || qedge.y == oedge.y)
-            return;
-        if(!g_ee_nodedup && (g_ee_canon ? (_edge_lkey(oedge) < _edge_lkey(qedge)) : (obj_idx < self_eid)))
-            return;
-        const int qb = s.q_body[qs];
-        const int ob = _bodyID[oedge.x];
-        if(!_should_check_pair(qb, ob, _body_id_to_is_fem))
-            return;
-        if(_is_collision_excluded(qb, ob, _collision_skip_matrix, _collision_body_count))
-            return;
-        if(_cross_env_skip(qedge.x, oedge.x) || !_same_env(qedge.x, oedge.x))
-            return;
-        if(s.q_pinned[qs] && _btype[oedge.x] >= 2 && _btype[oedge.y] >= 2)
-            return;
-        const uint32_t slot      = _emit_slot(_cpNum, g_ccd_cp_cap);
-        _ccd_collisionPair[slot] = make_int4((int)qedge.x, (int)qedge.y, (int)oedge.x, (int)oedge.y);
-        if(_ccd_ee_obj_idx) _ccd_ee_obj_idx[slot] = obj_idx;
+    auto eval_leaf_batch = [&](bool active_lane, uint32_t qs, uint32_t obj_idx) {
+        bool emit     = false;
+        int4 out_pair = make_int4(0, 0, 0, 0);
+        if(active_lane)
+        {
+            const uint32_t self_eid = s.q_eid[qs];
+            if(self_eid != obj_idx)
+            {
+                const uint2 qedge = s.q_edge[qs];
+                const uint2 oedge = _edges[obj_idx];
+                if(qedge.x != oedge.x && qedge.x != oedge.y && qedge.y != oedge.x && qedge.y != oedge.y
+                   && (g_ee_nodedup || !(g_ee_canon ? (_edge_lkey(oedge) < _edge_lkey(qedge)) : (obj_idx < self_eid))))
+                {
+                    const int qb = s.q_body[qs];
+                    const int ob = _bodyID[oedge.x];
+                    if(_should_check_pair(qb, ob, _body_id_to_is_fem)
+                       && !_is_collision_excluded(qb, ob, _collision_skip_matrix, _collision_body_count)
+                       && !_cross_env_skip(qedge.x, oedge.x) && _same_env(qedge.x, oedge.x)
+                       && !(s.q_pinned[qs] && _btype[oedge.x] >= 2 && _btype[oedge.y] >= 2))
+                    {
+                        bool keep = true;
+                        if(use_swept_lb)
+                        {
+                            const double3 ea0 = _vertexes[qedge.x];
+                            const double3 ea1 = _vertexes[qedge.y];
+                            const double3 eb0 = _vertexes[oedge.x];
+                            const double3 eb1 = _vertexes[oedge.y];
+                            const double  qa  = fabs(_resolve_ccd_alpha((int)qedge.x, alpha));
+                            const double  oa  = fabs(_resolve_ccd_alpha((int)oedge.x, alpha));
+                            const double3 da0 = moveDir[qedge.x];
+                            const double3 da1 = moveDir[qedge.y];
+                            const double3 db0 = moveDir[oedge.x];
+                            const double3 db1 = moveDir[oedge.y];
+                            const double  sa0 = da0.x * da0.x + da0.y * da0.y + da0.z * da0.z;
+                            const double  sa1 = da1.x * da1.x + da1.y * da1.y + da1.z * da1.z;
+                            const double  sb0 = db0.x * db0.x + db0.y * db0.y + db0.z * db0.z;
+                            const double  sb1 = db1.x * db1.x + db1.y * db1.y + db1.z * db1.z;
+                            const double  sa  = (sa0 >= sa1 || isnan(sa0)) ? sa0 : sa1;
+                            const double  sb  = (sb0 >= sb1 || isnan(sb0)) ? sb0 : sb1;
+                            const double  thr = gapl + qa * sqrt(sa) + oa * sqrt(sb) + 1e-12;
+                            if(gipc::fp32_contact_lower_bound::edge_edge_farther_than(ea0, ea1, eb0, eb1, thr))
+                                keep = false;
+                        }
+                        if(keep)
+                        {
+                            emit     = true;
+                            out_pair = make_int4((int)qedge.x, (int)qedge.y, (int)oedge.x, (int)oedge.y);
+                        }
+                    }
+                }
+            }
+        }
+        const uint32_t emask = __ballot_sync(0xffffffffu, emit);
+        const uint32_t wcnt  = (uint32_t)__popc(emask);
+        uint32_t       wbase = 0u;
+        if(wcnt > 0u && lane == 0)
+            wbase = atomicAdd(_cpNum, wcnt);
+        wbase = __shfl_sync(0xffffffffu, wbase, 0);
+        if(emit)
+        {
+            const uint32_t rank = (uint32_t)__popc(emask & ((1u << lane) - 1u));
+            const uint32_t raw  = wbase + rank;
+            const uint32_t slot = (raw < (uint32_t)g_ccd_cp_cap) ? raw : (uint32_t)g_ccd_cp_cap;
+            _ccd_collisionPair[slot] = out_pair;
+            if(_ccd_ee_obj_idx) _ccd_ee_obj_idx[slot] = obj_idx;
+        }
     };
 
     while(true)
@@ -3609,7 +3697,7 @@ _selfQuery_ee_ccd_warp(const int*      _bodyID,
 
         if(lcnt >= 32)
         {
-            eval_leaf(s.leaf_qslot[lane], s.leaf_obj[lane]);
+            eval_leaf_batch(true, s.leaf_qslot[lane], s.leaf_obj[lane]);
             __syncwarp();
             const int rem = lcnt - 32;
             if(lane < rem)
@@ -3624,9 +3712,10 @@ _selfQuery_ee_ccd_warp(const int*      _bodyID,
     }
 
     const int rem = s.leaf_cnt;
-    if(lane < rem)
+    if(rem > 0)
     {
-        eval_leaf(s.leaf_qslot[lane], s.leaf_obj[lane]);
+        const bool active = (lane < rem);
+        eval_leaf_batch(active, active ? s.leaf_qslot[lane] : 0u, active ? s.leaf_obj[lane] : 0u);
     }
 }
 
@@ -3693,7 +3782,13 @@ void filterSupersetDCD(const double3*  _vertexes,
 {
     if(superset_count < 1)
         return;
-    const unsigned int threadNum = 256;
+    static const bool s_no_spread = [] {
+        const char* e = getenv("STIFF_NO_SPREAD_BLOCK");
+        return e && e[0] && e[0] != '0';
+    }();
+    const unsigned int threadNum = s_no_spread
+        ? 256u
+        : ((superset_count <= 4096) ? 32u : ((superset_count <= 32768) ? 64u : 128u));
     const int          blockNum  = (superset_count + threadNum - 1) / threadNum;
     _filterSupersetDCD<<<blockNum, threadNum, 0, stream>>>(_vertexes,
                                                            _rest_vertexes,
@@ -3706,6 +3801,303 @@ void filterSupersetDCD(const double3*  _vertexes,
                                                            _collisionPair,
                                                            _ccd_collisionPair,
                                                            edgeNum);
+}
+
+__global__ void _filterSupersetDCD_dev(const double3*  _vertexes,
+                                       const double3*  _rest_vertexes,
+                                       const int4*     superset_pairs,
+                                       const uint32_t* superset_obj_idx,
+                                       const int*      d_superset_count,
+                                       double          dHat,
+                                       uint32_t*       _cpNum,
+                                       int*            _MatIndex,
+                                       int4*           _collisionPair,
+                                       int4*           _ccd_collisionPair,
+                                       int             edgeNum)
+{
+    const int superset_count = *d_superset_count;
+    const int stride         = gridDim.x * blockDim.x;
+    for(int i = blockIdx.x * blockDim.x + threadIdx.x; i < superset_count; i += stride)
+    {
+        const int4 p = superset_pairs[i];
+        if(p.x < 0)
+        {
+            _checkPTintersection(_vertexes,
+                                 (uint32_t)(-p.x - 1),
+                                 (uint32_t)p.y,
+                                 (uint32_t)p.z,
+                                 (uint32_t)p.w,
+                                 dHat,
+                                 _cpNum,
+                                 _MatIndex,
+                                 _collisionPair,
+                                 _ccd_collisionPair);
+        }
+        else
+        {
+            const uint32_t obj_idx = superset_obj_idx ? superset_obj_idx[i] : 0u;
+            _checkEEintersection(_vertexes,
+                                 _rest_vertexes,
+                                 (uint32_t)p.x,
+                                 (uint32_t)p.y,
+                                 (uint32_t)p.z,
+                                 (uint32_t)p.w,
+                                 obj_idx,
+                                 dHat,
+                                 _cpNum,
+                                 _MatIndex,
+                                 _collisionPair,
+                                 _ccd_collisionPair,
+                                 edgeNum);
+        }
+    }
+}
+
+void filterSupersetDCD_dev(const double3*  _vertexes,
+                           const double3*  _rest_vertexes,
+                           const int4*     superset_pairs,
+                           const uint32_t* superset_obj_idx,
+                           const int*      d_superset_count,
+                           double          dHat,
+                           uint32_t*       _cpNum,
+                           int*            _MatIndex,
+                           int4*           _collisionPair,
+                           int4*           _ccd_collisionPair,
+                           int             edgeNum,
+                           int             grid_blocks,
+                           int             block_threads,
+                           cudaStream_t    stream)
+{
+    _filterSupersetDCD_dev<<<grid_blocks, block_threads, 0, stream>>>(_vertexes,
+                                                                      _rest_vertexes,
+                                                                      superset_pairs,
+                                                                      superset_obj_idx,
+                                                                      d_superset_count,
+                                                                      dHat,
+                                                                      _cpNum,
+                                                                      _MatIndex,
+                                                                      _collisionPair,
+                                                                      _ccd_collisionPair,
+                                                                      edgeNum);
+}
+
+// [v0.9.5 PR2] Stored-pair Verlet cache kernels (libuipc 3704967c Part 3)
+__global__ void _record_verlet_vert_bvs_k(const double3* __restrict__ _vertexes,
+                                          const double3* __restrict__ moveDir,
+                                          double                      alpha,
+                                          const double* __restrict__  alpha_dev,
+                                          AABB* __restrict__          out_vert_bvs,
+                                          double                      pad,
+                                          int                         vertexNum)
+{
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if(v >= vertexNum)
+        return;
+    const double  a = alpha_dev ? *alpha_dev : alpha;
+    const double3 p = _vertexes[v];
+    const double3 d = moveDir[v];
+    const double  qx = p.x - d.x * a;
+    const double  qy = p.y - d.y * a;
+    const double  qz = p.z - d.z * a;
+    AABB          b;
+    b.lower = make_double3((p.x < qx ? p.x : qx) - pad,
+                           (p.y < qy ? p.y : qy) - pad,
+                           (p.z < qz ? p.z : qz) - pad);
+    b.upper = make_double3((p.x > qx ? p.x : qx) + pad,
+                           (p.y > qy ? p.y : qy) + pad,
+                           (p.z > qz ? p.z : qz) + pad);
+    out_vert_bvs[v] = b;
+}
+
+__global__ void _check_verlet_containment_k(const double3* __restrict__  _vertexes,
+                                            const uint32_t* __restrict__ _surfVerts,
+                                            const double3* __restrict__  moveDir,
+                                            double                       alpha,
+                                            const double* __restrict__   alpha_dev,
+                                            const AABB* __restrict__     vert_bvs,
+                                            int* __restrict__            d_miss_flag,
+                                            int                          surf_vertexNum)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if(i >= surf_vertexNum)
+        return;
+    const uint32_t v = _surfVerts[i];
+    const double   a = alpha_dev ? *alpha_dev : alpha;
+    const double3  p = _vertexes[v];
+    const double3  d = moveDir[v];
+    const double   qx = p.x - d.x * a;
+    const double   qy = p.y - d.y * a;
+    const double   qz = p.z - d.z * a;
+    const AABB     b  = vert_bvs[v];
+    // Note: NaN makes any >= / <= comparison false, so non-finite coords force miss=1.
+    const bool inside =
+        (p.x >= b.lower.x && p.x <= b.upper.x) && (p.y >= b.lower.y && p.y <= b.upper.y)
+        && (p.z >= b.lower.z && p.z <= b.upper.z) && (qx >= b.lower.x && qx <= b.upper.x)
+        && (qy >= b.lower.y && qy <= b.upper.y) && (qz >= b.lower.z && qz <= b.upper.z);
+    if(!inside)
+        *d_miss_flag = 1;
+}
+
+__global__ void _judge_verlet_pairs_k(const double3* __restrict__  _vertexes,
+                                      const double3* __restrict__  moveDir,
+                                      double                       alpha,
+                                      const double* __restrict__   alpha_dev,
+                                      const int4* __restrict__     verlet_pairs,
+                                      const uint32_t* __restrict__ verlet_ee_obj_idx,
+                                      uint32_t                     verlet_count,
+                                      double                       gapl,
+                                      int4* __restrict__           out_pairs,
+                                      uint32_t* __restrict__       out_ee_obj_idx,
+                                      uint32_t* __restrict__       out_count)
+{
+    const uint32_t i    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int      lane = threadIdx.x & 31;
+    const double   a    = alpha_dev ? *alpha_dev : alpha;
+
+    bool     keep    = false;
+    int4     p       = make_int4(0, 0, 0, 0);
+    uint32_t obj_idx = 0u;
+    if(i < verlet_count)
+    {
+        p = verlet_pairs[i];
+        if(p.x < 0)
+        {
+            const uint32_t v  = (uint32_t)(-p.x - 1);
+            const uint32_t f0 = (uint32_t)p.y;
+            const uint32_t f1 = (uint32_t)p.z;
+            const uint32_t f2 = (uint32_t)p.w;
+
+            const double3 pv = _vertexes[v];
+            const double3 dv = moveDir[v];
+            AABB          bv_v;
+            bv_v.lower = pv;
+            bv_v.upper = pv;
+            bv_v.combines(pv.x - dv.x * a, pv.y - dv.y * a, pv.z - dv.z * a);
+
+            const double3 p0 = _vertexes[f0], d0 = moveDir[f0];
+            const double3 p1 = _vertexes[f1], d1 = moveDir[f1];
+            const double3 p2 = _vertexes[f2], d2 = moveDir[f2];
+            AABB          bv_f;
+            bv_f.lower = p0;
+            bv_f.upper = p0;
+            bv_f.combines(p0.x - d0.x * a, p0.y - d0.y * a, p0.z - d0.z * a);
+            bv_f.combines(p1.x, p1.y, p1.z);
+            bv_f.combines(p1.x - d1.x * a, p1.y - d1.y * a, p1.z - d1.z * a);
+            bv_f.combines(p2.x, p2.y, p2.z);
+            bv_f.combines(p2.x - d2.x * a, p2.y - d2.y * a, p2.z - d2.z * a);
+            keep = overlap(bv_v, bv_f, gapl);
+        }
+        else
+        {
+            const uint32_t a0 = (uint32_t)p.x;
+            const uint32_t a1 = (uint32_t)p.y;
+            const uint32_t b0 = (uint32_t)p.z;
+            const uint32_t b1 = (uint32_t)p.w;
+
+            const double3 pa0 = _vertexes[a0], da0 = moveDir[a0];
+            const double3 pa1 = _vertexes[a1], da1 = moveDir[a1];
+            AABB          bv_a;
+            bv_a.lower = pa0;
+            bv_a.upper = pa0;
+            bv_a.combines(pa0.x - da0.x * a, pa0.y - da0.y * a, pa0.z - da0.z * a);
+            bv_a.combines(pa1.x, pa1.y, pa1.z);
+            bv_a.combines(pa1.x - da1.x * a, pa1.y - da1.y * a, pa1.z - da1.z * a);
+
+            const double3 pb0 = _vertexes[b0], db0 = moveDir[b0];
+            const double3 pb1 = _vertexes[b1], db1 = moveDir[b1];
+            AABB          bv_b;
+            bv_b.lower = pb0;
+            bv_b.upper = pb0;
+            bv_b.combines(pb0.x - db0.x * a, pb0.y - db0.y * a, pb0.z - db0.z * a);
+            bv_b.combines(pb1.x, pb1.y, pb1.z);
+            bv_b.combines(pb1.x - db1.x * a, pb1.y - db1.y * a, pb1.z - db1.z * a);
+            keep = overlap(bv_a, bv_b, gapl);
+            if(keep && verlet_ee_obj_idx)
+                obj_idx = verlet_ee_obj_idx[i];
+        }
+    }
+
+    const uint32_t mask  = __ballot_sync(0xffffffffu, keep);
+    const uint32_t wcnt  = (uint32_t)__popc(mask);
+    uint32_t       wbase = 0u;
+    if(wcnt > 0u && lane == 0)
+        wbase = atomicAdd(out_count, wcnt);
+    wbase = __shfl_sync(0xffffffffu, wbase, 0);
+    if(keep)
+    {
+        const uint32_t rank = (uint32_t)__popc(mask & ((1u << lane) - 1u));
+        const uint32_t raw  = wbase + rank;
+        const uint32_t slot = (raw < (uint32_t)g_ccd_cp_cap) ? raw : (uint32_t)g_ccd_cp_cap;
+        out_pairs[slot]     = p;
+        if(p.x >= 0 && out_ee_obj_idx)
+            out_ee_obj_idx[slot] = obj_idx;
+    }
+}
+
+void recordVerletVertBvs(const double3* _vertexes,
+                         const double3* moveDir,
+                         double         alpha,
+                         const double*  alpha_dev,
+                         AABB*          out_vert_bvs,
+                         double         pad,
+                         int            vertexNum,
+                         cudaStream_t   stream)
+{
+    if(vertexNum < 1)
+        return;
+    const int tn = 256;
+    const int bn = (vertexNum + tn - 1) / tn;
+    _record_verlet_vert_bvs_k<<<bn, tn, 0, stream>>>(
+        _vertexes, moveDir, alpha, alpha_dev, out_vert_bvs, pad, vertexNum);
+}
+
+void checkVerletContainment(const double3*  _vertexes,
+                            const uint32_t* _surfVerts,
+                            const double3*  moveDir,
+                            double          alpha,
+                            const double*   alpha_dev,
+                            const AABB*     vert_bvs,
+                            int*            d_miss_flag,
+                            int             surf_vertexNum,
+                            cudaStream_t    stream)
+{
+    CUDA_SAFE_CALL(cudaMemsetAsync(d_miss_flag, 0, sizeof(int), stream));
+    if(surf_vertexNum < 1)
+        return;
+    const int tn = 256;
+    const int bn = (surf_vertexNum + tn - 1) / tn;
+    _check_verlet_containment_k<<<bn, tn, 0, stream>>>(
+        _vertexes, _surfVerts, moveDir, alpha, alpha_dev, vert_bvs, d_miss_flag, surf_vertexNum);
+}
+
+void judgeVerletPairs(const double3*  _vertexes,
+                      const double3*  moveDir,
+                      double          alpha,
+                      const double*   alpha_dev,
+                      const int4*     verlet_pairs,
+                      const uint32_t* verlet_ee_obj_idx,
+                      uint32_t        verlet_count,
+                      double          gapl,
+                      int4*           out_pairs,
+                      uint32_t*       out_ee_obj_idx,
+                      uint32_t*       out_count,
+                      cudaStream_t    stream)
+{
+    if(verlet_count < 1)
+        return;
+    const unsigned int tn = 256u;
+    const unsigned int bn = (verlet_count + tn - 1u) / tn;
+    _judge_verlet_pairs_k<<<bn, tn, 0, stream>>>(_vertexes,
+                                                 moveDir,
+                                                 alpha,
+                                                 alpha_dev,
+                                                 verlet_pairs,
+                                                 verlet_ee_obj_idx,
+                                                 verlet_count,
+                                                 gapl,
+                                                 out_pairs,
+                                                 out_ee_obj_idx,
+                                                 out_count);
 }
 
 ///////////////////////////////////////host//////////////////////////////////////////////
@@ -4049,13 +4441,34 @@ void fullCCDselfQuery_ee(const int*      _bodyID,
         return;
     if(_meta != nullptr && !use_perlane_bvh())
     {
-        const unsigned int threadNum = 128;
-        const int          blockNum  = (numbers + threadNum - 1) / threadNum;
-        _selfQuery_ee_ccd_warp<<<blockNum, threadNum, 0, stream>>>(
-            _bodyID, _btype, _vertexes, moveDir, alpha, _edges, _bvs, _nodes, _meta,
-            _ccd_collisonPairs, _cpNum, dHat, numbers,
-            _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, node_env,
-            alpha_dev, gapl_override, _ccd_ee_obj_idx);
+        static const int s_use_swept_lb = [] {
+            const char* e = getenv("STIFF_SWEPT_LB");
+            return (e && e[0] && e[0] != '0') ? 1 : 0;
+        }();
+        static const bool s_no_bvh_spread = [] {
+            const char* e = getenv("STIFF_NO_BVH_SPREAD");
+            return e && e[0] && e[0] != '0';
+        }();
+        if(!s_no_bvh_spread && numbers <= 4096)
+        {
+            const unsigned int threadNum = 32;
+            const int          blockNum  = (numbers + threadNum - 1) / threadNum;
+            _selfQuery_ee_ccd_warp<1><<<blockNum, threadNum, 0, stream>>>(
+                _bodyID, _btype, _vertexes, moveDir, alpha, _edges, _bvs, _nodes, _meta,
+                _ccd_collisonPairs, _cpNum, dHat, numbers,
+                _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, node_env,
+                alpha_dev, gapl_override, _ccd_ee_obj_idx, s_use_swept_lb);
+        }
+        else
+        {
+            const unsigned int threadNum = 128;
+            const int          blockNum  = (numbers + threadNum - 1) / threadNum;
+            _selfQuery_ee_ccd_warp<4><<<blockNum, threadNum, 0, stream>>>(
+                _bodyID, _btype, _vertexes, moveDir, alpha, _edges, _bvs, _nodes, _meta,
+                _ccd_collisonPairs, _cpNum, dHat, numbers,
+                _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, node_env,
+                alpha_dev, gapl_override, _ccd_ee_obj_idx, s_use_swept_lb);
+        }
         return;
     }
     const unsigned int threadNum = 256;
@@ -4163,13 +4576,34 @@ void fullCCDselfQuery_vf(const int*      _bodyID,
         return;
     if(_meta != nullptr && !use_perlane_bvh())
     {
-        const unsigned int threadNum = 128;
-        const int          blockNum  = (numbers + threadNum - 1) / threadNum;
-        _selfQuery_vf_ccd_warp<<<blockNum, threadNum, 0, stream>>>(
-            _bodyID, _btype, _vertexes, moveDir, alpha, _faces, _surfVerts, _bvs, _nodes, _meta,
-            _ccd_collisonPairs, _cpNum, dHat, numbers,
-            _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, alpha_dev,
-            gapl_override, node_env);
+        static const int s_use_swept_lb = [] {
+            const char* e = getenv("STIFF_SWEPT_LB");
+            return (e && e[0] && e[0] != '0') ? 1 : 0;
+        }();
+        static const bool s_no_bvh_spread = [] {
+            const char* e = getenv("STIFF_NO_BVH_SPREAD");
+            return e && e[0] && e[0] != '0';
+        }();
+        if(!s_no_bvh_spread && numbers <= 4096)
+        {
+            const unsigned int threadNum = 32;
+            const int          blockNum  = (numbers + threadNum - 1) / threadNum;
+            _selfQuery_vf_ccd_warp<1><<<blockNum, threadNum, 0, stream>>>(
+                _bodyID, _btype, _vertexes, moveDir, alpha, _faces, _surfVerts, _bvs, _nodes, _meta,
+                _ccd_collisonPairs, _cpNum, dHat, numbers,
+                _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, alpha_dev,
+                gapl_override, node_env, s_use_swept_lb);
+        }
+        else
+        {
+            const unsigned int threadNum = 128;
+            const int          blockNum  = (numbers + threadNum - 1) / threadNum;
+            _selfQuery_vf_ccd_warp<4><<<blockNum, threadNum, 0, stream>>>(
+                _bodyID, _btype, _vertexes, moveDir, alpha, _faces, _surfVerts, _bvs, _nodes, _meta,
+                _ccd_collisonPairs, _cpNum, dHat, numbers,
+                _collision_skip_matrix, _collision_body_count, _body_id_to_is_fem, alpha_dev,
+                gapl_override, node_env, s_use_swept_lb);
+        }
         return;
     }
     const unsigned int threadNum = 256;

@@ -1,6 +1,12 @@
 """stiff_physics - Python interface for the StiffGIPC IPC physics engine."""
 
-__version__ = "0.9.4"
+from stiff_physics.utils import configure_host_thread_hygiene
+
+# Bound host BLAS/OpenMP thread pools by default to prevent multi-process /
+# multi-GPU futex stalls on high-core servers. Opt out via STIFF_PRESERVE_HOST_THREADS=1.
+configure_host_thread_hygiene(1)
+
+__version__ = "0.9.5"
 
 
 def __getattr__(name):
@@ -33,6 +39,7 @@ def __getattr__(name):
 
 __all__ = [
     "__version__",
+    "configure_host_thread_hygiene",
     "Engine",
     "Config",
     "BatchedEngine",

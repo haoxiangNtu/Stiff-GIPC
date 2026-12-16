@@ -196,7 +196,9 @@ def prepare_scene(name):
         # all scenes; CASE39_FRICTION overrides. (The UMI episodes recorded 0.4,
         # which let the object slip — 1.0 holds better.)
         p["friction"] = float(os.environ.get("CASE39_FRICTION", "1.0"))
-        p["precond"] = 0 if name == "beaker" else 1
+        # MAS ON by default for all UMI Fin-Ray scenes (including beaker: ~1.34x
+        # faster on H20 with v0.9.5 persistent PCG). CASE39_PRECOND=0 overrides.
+        p["precond"] = 1
         p["abs_dhat"] = 0.00239 if name == "beaker" else 0.0019
         if name == "foldshirt":
             ck = next(k for k, v in oi.items() if v.get("body_type") != "ABD")

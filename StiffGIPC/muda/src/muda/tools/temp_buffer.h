@@ -102,7 +102,12 @@ class TempBuffer
             m_size = size;
             return;
         }
-        reserve(size, stream);
+        // Geometric growth (2x with 64 KB floor) avoids repeated cudaMalloc+cudaFree
+        // full-device sync stalls when CUB temp storage grows slightly with contact count.
+        size_t grow = m_capacity > 0 ? (m_capacity * 2) : (size_t(65536) / (sizeof(T) > 0 ? sizeof(T) : 1));
+        if(grow < size)
+            grow = size;
+        reserve(grow, stream);
         m_size = size;
     }
 
