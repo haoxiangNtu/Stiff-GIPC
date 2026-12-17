@@ -12,7 +12,9 @@ class Converter
                  const int&         start,
                  const int&         length,
                  const int&         out_start_id,
-                 int                coord_upper_bound = 0);
+                 int                coord_upper_bound = 0,
+                 bool               sync_host_count   = true,
+                 int                fem_block_offset  = -1);
 
 
     void _radix_sort_indices_and_blocks(GIPCTripletMatrix& global_triplets,
@@ -41,7 +43,9 @@ class Converter
                                  const int&         start,
                                  const int&         length,
                                  const int&         out_start_id,
-                                 int                coord_upper_bound = 0);
+                                 int                coord_upper_bound = 0,
+                                 bool               sync_host_count   = true,
+                                 int                fem_block_offset  = -1);
 
     ~Converter();
 

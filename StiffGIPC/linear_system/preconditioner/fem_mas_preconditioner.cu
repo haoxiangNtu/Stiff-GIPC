@@ -79,13 +79,33 @@ bool MAS_Preconditioner::prepare_before_convert(cudaStream_t side_stream)
 
 void MAS_Preconditioner::assemble()
 {
+    const GlobalLinearSystem* sys = system_ptr();
+    const int n_blocks = MAS_Prec.get_coop_pointers().totalNodes;
+    if(n_blocks <= 0)
+        return;  // Pure-ABD or empty FEM subsystem
+    if(sys && sys->gipc_global_triplet && sys->gipc_global_triplet->m_dev_bcoo_counts_valid
+       && sys->gipc_global_triplet->d_unique_key_number)
+    {
+        gipc::Timer timer{"precomputing mas Preconditioner"};
+        MAS_Prec.set_active_env_mask(sys->m_s4_active, sys->m_s4_ng);
+        const int  off     = get_offset();
+        const int* d_start = (off > 0) ? sys->gipc_global_triplet->d_fem_bcoo_start : nullptr;
+        MAS_Prec.setPreconditioner_bcoo_dev(system_bcoo_matrix(),
+                                            system_bcoo_rows(),
+                                            system_bcoo_cols(),
+                                            d_start,
+                                            sys->gipc_global_triplet->d_unique_key_number,
+                                            off,
+                                            sys->gipc_global_triplet->m_raw_triplet_length,
+                                            static_cast<int>(*cpNum));
+        return;
+    }
     int       triplet_number = 0;
     uint32_t* indices        = calculate_subsystem_bcoo_indices(triplet_number);
     if(triplet_number <= 0)
         return;  // Pure-ABD or empty FEM subsystem
     double collision_num = *cpNum;
     gipc::Timer timer{"precomputing mas Preconditioner"};
-    const GlobalLinearSystem* sys = system_ptr();
     MAS_Prec.set_active_env_mask(sys ? sys->m_s4_active : nullptr, sys ? sys->m_s4_ng : 0);
     MAS_Prec.setPreconditioner_bcoo(system_bcoo_matrix(),
                                     system_bcoo_rows(),

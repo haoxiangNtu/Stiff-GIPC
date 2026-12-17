@@ -46,13 +46,15 @@ class Spmv
     double* m_seg_dot_partials = nullptr;   // [seg-fused dot] null = off
     int     m_seg_dot_ng       = 0;
     // [v0.9.3] Device-side triplet count for graph-invariant fixed-grid SpMV
-    int*    m_d_triplet_count  = nullptr;
-    int*    m_h_triplet_count  = nullptr;   // pinned host slot (4 bytes)
-    int     m_fixed_grid       = 0;
-    bool    m_use_dev_count    = false;
+    int*       m_d_triplet_count      = nullptr;
+    const int* m_d_triplet_count_ext  = nullptr;
+    int*       m_h_triplet_count      = nullptr;   // pinned host slot (4 bytes)
+    int        m_fixed_grid           = 0;
+    bool       m_use_dev_count        = false;
 
   public:
     void set_dev_triplet_count(int n_trip);
+    void set_dev_triplet_count_ptr(const int* d_cnt, int n_trip_bound);
     void enable_dev_count(bool on) { m_use_dev_count = on; }
     bool dev_count_enabled() const { return m_use_dev_count; }
     int  fixed_grid() const { return m_fixed_grid; }

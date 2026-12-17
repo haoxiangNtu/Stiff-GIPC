@@ -100,13 +100,20 @@ __device__ double __cal_ARAP_energy_3D(const double3*                vertexes,
 
 
 void set_bend_phys_scale(double s);   // GIPC_BEND_PHYS (femEnergy.cu)
+void PrepareDihedralRestInfo(const double3* rest_vertexes,
+                             const uint2*   tri_edges,
+                             const uint2*   tri_edge_adj_vertex,
+                             int            edge_num,
+                             double3*       rest_info_output);
 __device__ double __cal_bending_energy(const double3* vertexes,
                                        const double3* rest_vertexes,
                                        const uint2&   edge,
                                        const uint2&   adj,
                                        double         length,
                                        double         bendStiff,
-                                       double         theta_p = 0.0);
+                                       double         theta_p = 0.0,
+                                       const double3* hinge_rest_info = nullptr,
+                                       int            edge_idx = -1);
 
 // plastic hinge: theta_p[e] += (|dtheta| - yield) * rate * sign(dtheta) wherever the elastic hinge
 // angle dtheta = theta - theta_rest - theta_p exceeds the yield angle (rate 1 = perfectly plastic)
@@ -137,7 +144,9 @@ __global__ void _calculate_bending_gradient_hessian(const double3* vertexes,
                                                     int*   col_ids,
                                                     double IPC_dt,
                                                     int global_hessian_fem_offset,
-                                                    const double* theta_p = nullptr);
+                                                    const double* theta_p = nullptr,
+                                                    const double3* hinge_rest_info = nullptr,
+                                                    const int* d_global_offset = nullptr);
 
 
 #ifdef USE_QUADRATIC_BENDING
@@ -169,7 +178,8 @@ __global__ void _calculate_quad_bending_gradient_hessian(const double3* vertexes
                                                          int*   row_ids,
                                                          int*   col_ids,
                                                          double IPC_dt,
-                                                         int global_hessian_fem_offset);
+                                                         int global_hessian_fem_offset,
+                                                         const int* d_global_offset = nullptr);
 #endif
 
 __global__ void _calculate_triangle_fem_strain_limiting_gradient_hessian(
@@ -231,7 +241,8 @@ __global__ void _calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInvers
                                                 int*             col_ids,
                                                 double           IPC_dt,
                                                 int global_hessian_fem_offset,
-                                                const int* tet_to_abd_body /* nullable */);
+                                                const int* tet_to_abd_body /* nullable */,
+                                                const int* d_global_offset = nullptr);
 // [nv-port 7] same contract, structured dF/dx products (STIFF_FEM_DENSE=1 selects the dense kernel)
 __global__ void _calculate_fem_gradient_hessian_sparse(__GEIGEN__::Matrix3x3d* DmInverses,
                                                 const double3* vertexes,
@@ -248,7 +259,8 @@ __global__ void _calculate_fem_gradient_hessian_sparse(__GEIGEN__::Matrix3x3d* D
                                                 int*             col_ids,
                                                 double           IPC_dt,
                                                 int global_hessian_fem_offset,
-                                                const int* tet_to_abd_body /* nullable */);
+                                                const int* tet_to_abd_body /* nullable */,
+                                                const int* d_global_offset = nullptr);
 __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* trimInverses,
                                                          const double3* vertexes,
                                                          const uint3* triangles,
@@ -263,7 +275,8 @@ __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d*
                                                          int*   row_ids,
                                                          int*   col_ids,
                                                          double strainRate,
-                                                         int global_hessian_fem_offset);
+                                                         int global_hessian_fem_offset,
+                                                         const int* d_global_offset = nullptr);
 
 __global__ void _calculate_triangle_fem_deformationF(__GEIGEN__::Matrix2x2d* trimInverses,
                                                      const double3* vertexes,

@@ -12,14 +12,24 @@ namespace details
     {
         using namespace muda;
 
+        const bool dev_valid = global_triplets.m_dev_bcoo_counts_valid
+                            && global_triplets.d_unique_key_number != nullptr;
+        const int  launch_n  = dev_valid ? global_triplets.m_raw_triplet_length
+                                         : global_triplets.h_unique_key_number;
+        const int* d_nuniq   = dev_valid ? global_triplets.d_unique_key_number : nullptr;
+        if(launch_n <= 0)
+            return;
         ParallelFor()
             .file_line(__FILE__, __LINE__)
-            .apply(global_triplets.h_unique_key_number,
+            .apply(launch_n,
                    [diag = diag_inv.viewer().name("diag"),
                     hessian = global_triplets.block_values(),
                     rows = global_triplets.block_row_indices(),
-                    cols = global_triplets.block_col_indices()] __device__(int I) mutable
+                    cols = global_triplets.block_col_indices(),
+                    d_nuniq] __device__(int I) mutable
                    {
+                       if(d_nuniq && I >= *d_nuniq)
+                           return;
                        auto i           = rows[I];
                        auto j           = cols[I];
                        auto H           = hessian[I];

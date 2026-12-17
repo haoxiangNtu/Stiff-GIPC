@@ -39,6 +39,11 @@ void device_TetraData::Malloc_DEVICE_MEM(const int& vertex_num,
 #ifdef USE_QUADRATIC_BENDING
     CUDA_SAFE_CALL(cudaMalloc((void**)&quad_bending_Q, tri_edgeNum * sizeof(Eigen::Matrix4d)));
 #endif
+    if(tri_edgeNum > 0)
+    {
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_hinge_rest_info, tri_edgeNum * sizeof(double3)));
+        CUDA_SAFE_CALL(cudaMemset(d_hinge_rest_info, 0, tri_edgeNum * sizeof(double3)));
+    }
     CUDA_SAFE_CALL(cudaMalloc((void**)&bend_theta_p, std::max<size_t>(1, tri_edgeNum) * sizeof(double)));
     CUDA_SAFE_CALL(cudaMemset(bend_theta_p, 0, std::max<size_t>(1, tri_edgeNum) * sizeof(double)));
 
@@ -147,6 +152,11 @@ void device_TetraData::FREE_DEVICE_MEM()
 #ifdef USE_QUADRATIC_BENDING
     CUDA_SAFE_CALL(cudaFree(quad_bending_Q));
 #endif
+    if(d_hinge_rest_info)
+    {
+        CUDA_SAFE_CALL(cudaFree(d_hinge_rest_info));
+        d_hinge_rest_info = nullptr;
+    }
     CUDA_SAFE_CALL(cudaFree(bend_theta_p));
 
     CUDA_SAFE_CALL(cudaFree(body_id_to_boundary_type));

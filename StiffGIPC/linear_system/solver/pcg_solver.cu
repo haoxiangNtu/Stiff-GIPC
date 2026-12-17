@@ -1107,7 +1107,7 @@ static __global__ void __launch_bounds__(256, 4) _pcg_coop_persistent_k(
     } smem;
 
     const int n         = desc.total_dofs;
-    const int n_trip    = desc.n_trip;
+    const int n_trip    = desc.d_n_trip ? (*desc.d_n_trip) : desc.n_trip;
     const int gtid      = blockIdx.x * 256 + threadIdx.x;
     const int gstride   = gridDim.x * 256;
     const int lane_id   = threadIdx.x & 31;
@@ -1390,7 +1390,8 @@ static __global__ void _pcg_small_abd_persistent_k(double* __restrict__         
                                                    const Eigen::Matrix3d* __restrict__  vals,
                                                    const int* __restrict__              rows,
                                                    const int* __restrict__              cols,
-                                                   int                                  n_trip,
+                                                   int                                  n_trip_in,
+                                                   const int* __restrict__              d_n_trip,
                                                    const gipc::Matrix12x12* __restrict__ inv_diag,
                                                    const double* __restrict__           coupled_inv,
                                                    double                               pcg_tol,
@@ -1403,6 +1404,7 @@ static __global__ void _pcg_small_abd_persistent_k(double* __restrict__         
     __shared__ double sAp[768];
     __shared__ double sRed[8];
 
+    const int n_trip = d_n_trip ? (*d_n_trip) : n_trip_in;
     const int tid = threadIdx.x;
     for(int i = tid; i < n; i += blockDim.x)
     {
@@ -1934,15 +1936,16 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
             (getenv("STIFF_NO_SMALL_ABD_PCG") != nullptr)
             || (getenv("STIFF_SPMV_DET") != nullptr)
             || (getenv("STIFF_KSUM") != nullptr);
-        const Eigen::Matrix3d* sm_vals   = nullptr;
-        const int*             sm_rows   = nullptr;
-        const int*             sm_cols   = nullptr;
-        int                    sm_ntrip  = 0;
-        const Matrix12x12*     sm_invd   = nullptr;
-        const double*          sm_cinv   = nullptr;
+        const Eigen::Matrix3d* sm_vals    = nullptr;
+        const int*             sm_rows    = nullptr;
+        const int*             sm_cols    = nullptr;
+        int                    sm_ntrip   = 0;
+        const int*             sm_d_ntrip = nullptr;
+        const Matrix12x12*     sm_invd    = nullptr;
+        const double*          sm_cinv    = nullptr;
         if(!s_no_small_abd && m_live_n == 0 && system_ptr()
            && system_ptr()->try_get_small_abd_pcg(
-               (SizeT)b.size(), sm_vals, sm_rows, sm_cols, sm_ntrip, sm_invd, sm_cinv))
+               (SizeT)b.size(), sm_vals, sm_rows, sm_cols, sm_ntrip, sm_d_ntrip, sm_invd, sm_cinv))
         {
             SizeT prev_harvested = flush_pending_iters();
             if(!m_h_graph_state_mapped)
@@ -1958,7 +1961,7 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
                                                               : m_config.global_tol_rate;
             _pcg_small_abd_persistent_k<<<1, 256, 0, cudaStreamPerThread>>>(
                 x.data(), b.data(), (int)b.size(),
-                sm_vals, sm_rows, sm_cols, sm_ntrip,
+                sm_vals, sm_rows, sm_cols, sm_ntrip, sm_d_ntrip,
                 sm_invd, sm_cinv, pcg_tol_sm, (int)max_iter,
                 m_d_graph_state_mapped);
             CUDA_SAFE_CALL(cudaEventRecord(m_while_done_event, cudaStreamPerThread));
@@ -2050,7 +2053,11 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
             }
             const double pcg_tol_c = getenv("STIFF_PCG_TOL") ? atof(getenv("STIFF_PCG_TOL"))
                                                              : m_config.global_tol_rate;
-            int work_blocks = (cdesc.n_trip + 255) / 256;
+            const int struct_est = cdesc.abd_bodies * 32 + (cdesc.total_dofs / 3) * 8;
+            const int trip_est   = cdesc.d_n_trip
+                                 ? std::min(std::max(1, cdesc.n_trip_bound / 4), std::max(256, struct_est))
+                                 : cdesc.n_trip;
+            int       work_blocks = (trip_est + 255) / 256;
             const int dof_blocks = (cdesc.total_dofs + 255) / 256;
             const int mas_blocks = cdesc.mas_total_clust / 16;
             const int abd_blocks = (cdesc.abd_bodies + 7) / 8;

@@ -47,6 +47,7 @@ class device_TetraData
 #ifdef USE_QUADRATIC_BENDING
     Eigen::Matrix4d* quad_bending_Q = nullptr;  // Precomputed Q matrices for quadratic bending
 #endif
+    double3* d_hinge_rest_info = nullptr;  // Precomputed (rest_theta, rest_len, l0_sq_over_area) per tri-edge for nonlinear dihedral bending
     double* bend_theta_p = nullptr;  // per tri-edge plastic rest-angle offset (dihedral bending with yield); zeros = elastic
     double3* tet_plastic = nullptr;  // per tet volumetric plasticity: x = yield stress (Pa, 0 = elastic), y = linear hardening (Pa), z = accumulated plastic strain
 

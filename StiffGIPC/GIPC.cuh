@@ -180,6 +180,32 @@ class GIPC
     // ground-mu directly.
     double*   d_vert_mu    = nullptr;
     double*   d_vert_mu_gd = nullptr;
+    // [per-body / per-pair contact stiffness (contact_tabular)]
+    struct PairKappaEntry { int body_a; int body_b; double scale; };
+    bool                m_perbody_kappa_cfg     = true;
+    bool                m_perbody_kappa_enabled = false;
+    bool                m_auto_perbody_kappa    = false;
+    int                 m_perbody_count         = 0;
+    std::vector<double> m_h_body_mean_mass;
+    std::vector<int>    m_h_body_kappa_role;      // 0=fixed/kinematic ABD, 1=free ABD, 2=FEM/cloth
+    std::vector<double> m_h_user_body_kappa;      // >0 user multiplier (default 1.0)
+    std::vector<double> m_h_user_body_gd_kappa;   // <0 = follow body multiplier
+    double*             m_h_pinned_body_kappa  = nullptr; // pinned [2 * N_body]: body_scale, gd_scale
+    double*             d_body_kappa_scale     = nullptr; // device [2 * N_body]: [0..N) body, [N..2N) gd
+    double*             d_body_gd_kappa_scale  = nullptr; // aliases d_body_kappa_scale + N_body
+    int*                d_body_kappa_role      = nullptr; // device [N_body]
+    double*             d_pair_kappa_table     = nullptr; // optional device [N_body * N_body] explicit overrides
+    double              m_fem_kappa_gap_floor  = 0.0;
+    int*                m_h_fem_gap_crush_flag = nullptr; // mapped pinned int for zero-sync FEM gap guard
+    void setupPerBodyKappa(int                                  n_bodies,
+                           const std::vector<double>&           body_mean_mass,
+                           const std::vector<int>&              body_role,
+                           const std::vector<double>&           user_body_kappa,
+                           const std::vector<double>&           user_body_gd_kappa,
+                           const std::vector<PairKappaEntry>&   user_pair_kappa,
+                           bool                                 has_user_override);
+    void updatePerBodyKappaScales(double fem_grad_kappa);
+    void syncBodyKappaDesc();
     // [per-env productization] per-env solve telemetry, reset each solve_subIP.
     // Filled by the HOST S1 path (per_env_exit / STIFF_PERENV_ALPHA without the
     // dev-mask fast path). frozen_iter[g]: Newton iter at which env g froze
@@ -593,6 +619,46 @@ class GIPC
     bool                m_fixed_energy_key_valid   = false;
     bool launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream);
 
+    struct FemHessGraphKey
+    {
+        const void* vertexes        = nullptr;
+        const void* rest_vertexes   = nullptr;
+        const void* shape_grads     = nullptr;
+        const void* trip_vals       = nullptr;
+        const void* trip_rows       = nullptr;
+        const void* trip_cols       = nullptr;
+        const void* dm_inv          = nullptr;
+        const void* tets            = nullptr;
+        const void* tri_dm_inv      = nullptr;
+        const void* tris            = nullptr;
+        const void* edges           = nullptr;
+        const void* quad_Q          = nullptr;
+        const void* hinge_rest      = nullptr;
+        const void* theta_p         = nullptr;
+        const void* target_v        = nullptr;
+        const void* target_i        = nullptr;
+        const void* stitch_pv       = nullptr;
+        const void* abd_q           = nullptr;
+        const void* grad_binned     = nullptr;
+        int         counts[8]       = {};
+        double      params[8]       = {};
+        bool operator==(const FemHessGraphKey& o) const
+        {
+            return std::memcmp(this, &o, sizeof(FemHessGraphKey)) == 0;
+        }
+    };
+    cudaStream_t    m_fem_hess_capture_stream = nullptr;
+    cudaGraphExec_t m_fem_hess_graph_exec     = nullptr;
+    FemHessGraphKey m_fem_hess_key{};
+    bool            m_fem_hess_key_valid      = false;
+    int*            m_h_fem_asm_offsets       = nullptr;  // mapped [4]: tet, bend, tri, soft
+    int*            m_d_fem_asm_offsets       = nullptr;
+    bool launchFemHessGraph(device_TetraData& TetMesh,
+                            double3*          shape_grads,
+                            int               fem_triplet_start,
+                            int               fem_global_hessian_index_offset,
+                            cudaStream_t      stream);
+
     // [v0.9.5 outer-graph] Single-sync fused line-search trial CUDA Graph
     // (step_forward + reset + GroundDetect + filterSupersetDCD || FixedEnergy
     //  + device-count Barrier/Ground/Friction Energy + combine + D2H pack).
@@ -647,6 +713,8 @@ class GIPC
         const void*         lambda_last_gd     = nullptr;
         const void*         vert_mu            = nullptr;
         const void*         vert_mu_gd         = nullptr;
+        const void*         body_kappa_scale   = nullptr;
+        const void*         pair_kappa_table   = nullptr;
         const void*         point_body_id      = nullptr;
         const void*         ground_skip_body   = nullptr;
         int                 surf_vert_num      = 0;
@@ -725,7 +793,8 @@ class GIPC
     void calBarrierGradient(double3* _gradient, double mKap,
                             int2* ec_pair = nullptr, double3* ec_force = nullptr,
                             const int* ec_pbid = nullptr, double ec_inv_dt2 = 0.0,
-                            bool use_group_kappa = true);
+                            bool use_group_kappa  = true,
+                            bool apply_body_kappa = true);
 
     // [Step B] per-contact force export for the Newton ContactSensor. Fills
     // out_pair[i]=(bodyA,bodyB) (bodyB=-1 for ground) and out_force[i]=world
@@ -748,11 +817,13 @@ class GIPC
     void partitionContactHessian();
 
     void  computeGroundGradient(double3* _gradient, double mKap,
-                                bool use_group_kappa = true);
+                                bool use_group_kappa  = true,
+                                bool apply_body_kappa = true);
     void computeSoftConstraintGradientAndHessian(double3* _gradient,
                                                  int global_hessian_fem_offset,
                                                  int triplet_offset_override = -1,
-                                                 cudaStream_t stream = 0);
+                                                 cudaStream_t stream = 0,
+                                                 const int* d_global_offset = nullptr);
 
     void getTotalForce(double3* _gradient, double3* _gradient2);
 

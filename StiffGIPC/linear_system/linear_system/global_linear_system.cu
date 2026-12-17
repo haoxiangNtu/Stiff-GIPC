@@ -932,7 +932,13 @@ gipc::SizeT GlobalLinearSystem::solve_linear_system()
     const bool use_devcount = !s_no_devcount && !n_live && !m_s4_active && gipc_global_triplet != nullptr;
     m_spmv.enable_dev_count(use_devcount);
     if(use_devcount)
-        m_spmv.set_dev_triplet_count(gipc_global_triplet->h_unique_key_number);
+    {
+        if(gipc_global_triplet->m_dev_bcoo_counts_valid && gipc_global_triplet->d_unique_key_number)
+            m_spmv.set_dev_triplet_count_ptr(gipc_global_triplet->d_unique_key_number,
+                                             gipc_global_triplet->m_raw_triplet_length);
+        else
+            m_spmv.set_dev_triplet_count(gipc_global_triplet->h_unique_key_number);
+    }
     SizeT       iter   = 0;
     if(n_live && getenv("STIFF_PCG_LIVE_VERIFY"))
     {
@@ -969,9 +975,11 @@ bool GlobalLinearSystem::try_get_small_abd_pcg(SizeT                   total_dof
                                                const int*&             rows,
                                                const int*&             cols,
                                                int&                    n_trip,
+                                               const int*&             d_n_trip,
                                                const Matrix12x12*&     inv_diag,
                                                const double*&          coupled_inv) const
 {
+    d_n_trip = nullptr;
     if(m_s4_active || m_spmv_live_blocks > 0 || !gipc_global_triplet)
         return false;
     if(total_dofs < 12 || total_dofs > 288)
@@ -990,10 +998,18 @@ bool GlobalLinearSystem::try_get_small_abd_pcg(SizeT                   total_dof
     }
     if(!found)
         return false;
-    vals   = gipc_global_triplet->block_values();
-    rows   = gipc_global_triplet->block_row_indices();
-    cols   = gipc_global_triplet->block_col_indices();
-    n_trip = (m_spmv_triplets >= 0) ? m_spmv_triplets : gipc_global_triplet->h_unique_key_number;
+    vals = gipc_global_triplet->block_values();
+    rows = gipc_global_triplet->block_row_indices();
+    cols = gipc_global_triplet->block_col_indices();
+    if(gipc_global_triplet->m_dev_bcoo_counts_valid && gipc_global_triplet->d_unique_key_number)
+    {
+        d_n_trip = gipc_global_triplet->d_unique_key_number;
+        n_trip   = gipc_global_triplet->m_raw_triplet_length;
+    }
+    else
+    {
+        n_trip = (m_spmv_triplets >= 0) ? m_spmv_triplets : gipc_global_triplet->h_unique_key_number;
+    }
     return n_trip > 0 && n_trip <= 1536;
 }
 
@@ -1006,7 +1022,17 @@ bool GlobalLinearSystem::try_get_coop_pcg(SizeT total_dofs, CoopPcgDesc& out) co
     out.vals       = gipc_global_triplet->block_values();
     out.rows       = gipc_global_triplet->block_row_indices();
     out.cols       = gipc_global_triplet->block_col_indices();
-    out.n_trip     = (m_spmv_triplets >= 0) ? m_spmv_triplets : gipc_global_triplet->h_unique_key_number;
+    if(gipc_global_triplet->m_dev_bcoo_counts_valid && gipc_global_triplet->d_unique_key_number)
+    {
+        out.d_n_trip     = gipc_global_triplet->d_unique_key_number;
+        out.n_trip_bound = gipc_global_triplet->m_raw_triplet_length;
+        out.n_trip       = out.n_trip_bound;
+    }
+    else
+    {
+        out.n_trip       = (m_spmv_triplets >= 0) ? m_spmv_triplets : gipc_global_triplet->h_unique_key_number;
+        out.n_trip_bound = out.n_trip;
+    }
     if(!out.vals || !out.rows || !out.cols || out.n_trip <= 0)
         return false;
 
@@ -1207,12 +1233,40 @@ void GlobalLinearSystem::convert_new()
             }
         }
     }
+    static const bool s_no_dev_bcoo = [] {
+        const char* e = std::getenv("STIFF_NO_DEV_BCOO_SYNC");
+        return (e && e[0] && e[0] != '0')
+            || std::getenv("STIFF_SPMV_DET") != nullptr
+            || std::getenv("STIFF_DIAG_BINNED_GRAD") != nullptr
+            || std::getenv("STIFF_CONV_BINNED") != nullptr
+            || std::getenv("STIFF_NO_CONV_WARP") != nullptr
+            || std::getenv("STIFF_AUDIT_ABDPRE") != nullptr
+            || std::getenv("STIFF_KSUM") != nullptr
+            || std::getenv("STIFF_MAS_DUMP") != nullptr
+            || std::getenv("STIFF_NO_MAS_DIRECT") != nullptr
+            || std::getenv("STIFF_PCG_LIVE_VERIFY") != nullptr;
+    }();
+    int fem_block_off = -1;
+    for(const auto& p : m_local_preconditioners)
+    {
+        if(p && p->preconditioner_id == 1 && p->m_subsystem && p->m_subsystem->right_hand_side_dof() > 0)
+        {
+            fem_block_off = p->get_offset();
+            break;
+        }
+    }
+    const bool can_dev_bcoo = !s_no_dev_bcoo
+                           && !m_s4_active
+                           && live_prefix_for_solve(m_b.size()) == 0
+                           && gipc_global_triplet->global_triplet_offset >= 1;
     m_converter.convert(*gipc_global_triplet,
                         0,
                         gipc_global_triplet->global_triplet_offset,
                         gipc_global_triplet->global_triplet_offset,
                         std::max(gipc_global_triplet->block_rows(),
-                                 gipc_global_triplet->block_cols()));
+                                 gipc_global_triplet->block_cols()),
+                        /*sync_host_count=*/!can_dev_bcoo,
+                        fem_block_off);
 //#ifndef SymGH
 //    m_converter.ge2sym(*gipc_global_triplet);
 //#endif

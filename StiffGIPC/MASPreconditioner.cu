@@ -3296,6 +3296,351 @@ void MASPreconditioner::setPreconditioner_bcoo(Eigen::Matrix3d* triplet_values,
     //CUDA_SAFE_CALL(cudaDeviceSynchronize());
 }
 
+__global__ void _prepareHessian_bcoo_fine_dev_k(const Eigen::Matrix3d* __restrict__ triplet_values,
+                                                const int* __restrict__             row_ids,
+                                                const int* __restrict__             col_ids,
+                                                const int* __restrict__             d_start,
+                                                const int* __restrict__             d_end,
+                                                int                                 offset,
+                                                int                                 total_nodes,
+                                                int                                 levelNum,
+                                                const int* __restrict__             _goingNext,
+                                                const int* __restrict__             _real_map_partId,
+                                                __GEIGEN__::MasMatrixSymT*          _invMatrix)
+{
+    const int start_idx = d_start ? (*d_start) : 0;
+    const int end_idx   = *d_end;
+    const int stride    = gridDim.x * blockDim.x;
+    for(int index = start_idx + blockIdx.x * blockDim.x + threadIdx.x; index < end_idx; index += stride)
+    {
+        const int vertRid_real = row_ids[index] - offset;
+        const int vertCid_real = col_ids[index] - offset;
+        if(vertRid_real < 0 || vertCid_real < 0 || vertRid_real >= total_nodes || vertCid_real >= total_nodes)
+            continue;
+        const Eigen::Matrix3d H = triplet_values[index];
+        int vertCid = _real_map_partId[vertCid_real];
+        int vertRid = _real_map_partId[vertRid_real];
+        int cPid    = vertCid / BANKSIZE;
+
+        if(vertCid / BANKSIZE == vertRid / BANKSIZE)
+        {
+            if(vertCid >= vertRid)
+            {
+                const int bvRid = vertRid % BANKSIZE;
+                const int bvCid = vertCid % BANKSIZE;
+                const int slot  = BANKSIZE * bvRid - bvRid * (bvRid + 1) / 2 + bvCid;
+                _invMatrix[cPid].M[slot] = H;
+            }
+            else
+            {
+                const int bvRid = vertRid % BANKSIZE;
+                const int bvCid = vertCid % BANKSIZE;
+                const int slot  = BANKSIZE * bvCid - bvCid * (bvCid + 1) / 2 + bvRid;
+                _invMatrix[cPid].M[slot] = H.transpose();
+            }
+        }
+        else
+        {
+            int level = 0;
+            while(level < levelNum - 1)
+            {
+                level++;
+                if(level == 1)
+                {
+                    vertCid = _goingNext[vertCid_real];
+                    vertRid = _goingNext[vertRid_real];
+                }
+                else
+                {
+                    vertCid = _goingNext[vertCid];
+                    vertRid = _goingNext[vertRid];
+                }
+                cPid = vertCid / BANKSIZE;
+                if(vertCid / BANKSIZE == vertRid / BANKSIZE)
+                {
+                    if(vertCid >= vertRid)
+                    {
+                        const int bvRid = vertRid % BANKSIZE;
+                        const int bvCid = vertCid % BANKSIZE;
+                        const int slot  = BANKSIZE * bvRid - bvRid * (bvRid + 1) / 2 + bvCid;
+#pragma unroll
+                        for(int i = 0; i < 3; i++)
+                        {
+#pragma unroll
+                            for(int j = 0; j < 3; j++)
+                            {
+                                const double v = (vertCid == vertRid) ? (H(i, j) + H(j, i)) : H(i, j);
+                                atomicAdd(&_invMatrix[cPid].M[slot](i, j), v);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const int bvRid = vertRid % BANKSIZE;
+                        const int bvCid = vertCid % BANKSIZE;
+                        const int slot  = BANKSIZE * bvCid - bvCid * (bvCid + 1) / 2 + bvRid;
+#pragma unroll
+                        for(int i = 0; i < 3; i++)
+                        {
+#pragma unroll
+                            for(int j = 0; j < 3; j++)
+                            {
+                                atomicAdd(&_invMatrix[cPid].M[slot](i, j), H(j, i));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ void _prepareHessian_bcoo_coarse_direct_k(int                        tripletNum,
+                                                     int                        levelNum,
+                                                     const int* __restrict__    _goingNext,
+                                                     const int* __restrict__    _partId_map_real,
+                                                     const int* __restrict__    _prefix0,
+                                                     __GEIGEN__::MasMatrixSymT* _invMatrix)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if(idx >= tripletNum)
+        return;
+
+    constexpr int HSIZE = (BANKSIZE * BANKSIZE);
+    const int Hid   = idx / HSIZE;
+    const int LMRid = (idx % HSIZE) / BANKSIZE;
+    const int LMCid = (idx % HSIZE) % BANKSIZE;
+    const int MRid  = Hid * BANKSIZE + LMRid;
+    const int MCid  = Hid * BANKSIZE + LMCid;
+
+    int            rdx = _partId_map_real[MRid];
+    int            cdx = _partId_map_real[MCid];
+    __shared__ int prefix;
+    if(threadIdx.x == 0)
+        prefix = _prefix0[Hid];
+    __syncthreads();
+
+    Eigen::Matrix3d mat3;
+    if(LMCid >= LMRid)
+    {
+        const int slot = BANKSIZE * LMRid - LMRid * (LMRid + 1) / 2 + LMCid;
+        mat3           = _invMatrix[Hid].M[slot];
+    }
+    else
+    {
+        const int slot = BANKSIZE * LMCid - LMCid * (LMCid + 1) / 2 + LMRid;
+        mat3           = _invMatrix[Hid].M[slot].transpose();
+    }
+
+    const bool validPair = (rdx >= 0) && (cdx >= 0);
+    if(prefix == 1)
+    {
+        Eigen::Matrix3d mat3_c;
+        if(validPair)
+            mat3_c = mat3;
+        else
+            mat3_c.setZero();
+        for(int iter = 1; iter < 32; iter <<= 1)
+        {
+#pragma unroll
+            for(int i = 0; i < 3; i++)
+#pragma unroll
+                for(int j = 0; j < 3; j++)
+                    mat3_c(i, j) += __shfl_down_sync(0xffffffffu, mat3_c(i, j), iter);
+        }
+        const unsigned validMsk = __ballot_sync(0xffffffffu, validPair);
+        const int      leadLane = validMsk ? (__ffs(validMsk) - 1) : 0;
+        const int      leadRdx  = __shfl_sync(0xffffffffu, rdx, leadLane);
+        if((threadIdx.x & 0x1f) == 0 && validMsk)
+        {
+            int level  = 0;
+            int nextId = leadRdx;
+            while(level < levelNum - 1)
+            {
+                level++;
+                nextId          = _goingNext[nextId];
+                const int cPid  = nextId / BANKSIZE;
+                const int bvRid = nextId % BANKSIZE;
+                const int slot  = BANKSIZE * bvRid - bvRid * (bvRid + 1) / 2 + bvRid;
+#pragma unroll
+                for(int i = 0; i < 3; i++)
+#pragma unroll
+                    for(int j = 0; j < 3; j++)
+                        atomicAdd(&_invMatrix[cPid].M[slot](i, j), mat3_c(i, j));
+            }
+        }
+    }
+    else if(validPair)
+    {
+        int level = 0;
+        while(level < levelNum - 1)
+        {
+            level++;
+            rdx             = _goingNext[rdx];
+            cdx             = _goingNext[cdx];
+            const int cPid  = cdx / BANKSIZE;
+            if(rdx / BANKSIZE == cdx / BANKSIZE && cdx >= rdx)
+            {
+                const int bvRid = rdx % BANKSIZE;
+                const int bvCid = cdx % BANKSIZE;
+                const int slot  = BANKSIZE * bvRid - bvRid * (bvRid + 1) / 2 + bvCid;
+#pragma unroll
+                for(int i = 0; i < 3; i++)
+#pragma unroll
+                    for(int j = 0; j < 3; j++)
+                        atomicAdd(&_invMatrix[cPid].M[slot](i, j), mat3(i, j));
+            }
+        }
+    }
+}
+
+void MASPreconditioner::setPreconditioner_bcoo_dev(Eigen::Matrix3d* triplet_values,
+                                                   int*             row_ids,
+                                                   int*             col_ids,
+                                                   const int*       d_start,
+                                                   const int*       d_end,
+                                                   int              offset,
+                                                   int              max_triplets,
+                                                   int              cpNum)
+{
+    if(totalNodes < 1 || !d_end)
+        return;
+    if(use_static_topo() && m_static_topo_built)
+    {
+        m_reorder_stream = nullptr;
+    }
+    else if(m_reorder_stream != nullptr)
+    {
+        m_reorder_stream    = nullptr;
+        h_clevelSize        = _mas_read_levelsize_pinned(d_levelSize + levelnum);
+        totalNumberClusters = h_clevelSize.y;
+        if(use_static_topo())
+            m_static_topo_built = true;
+    }
+    else
+    {
+        CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborList,
+                                       d_neighborListInit,
+                                       neighborListSize * sizeof(unsigned int),
+                                       cudaMemcpyDeviceToDevice));
+        CUDA_SAFE_CALL(cudaMemcpyAsync(d_neighborNum,
+                                       d_neighborNumInit,
+                                       totalNodes * sizeof(unsigned int),
+                                       cudaMemcpyDeviceToDevice));
+        const int reorder_cp = use_static_topo() ? 0 : cpNum;
+        ReorderRealtime(reorder_cp);
+        if(use_static_topo())
+            m_static_topo_built = true;
+    }
+
+    ensureOutputClusterCapacity(totalNumberClusters);
+
+    const int nmat = totalNumberClusters / BANKSIZE;
+    if(nmat <= 0)
+        return;
+
+    const int fem_est = std::min(max_triplets, std::max(256, totalNodes * 8));
+    const int need    = std::max(1, (fem_est + 255) / 256);
+    const int bucket  = (need <= 16) ? 16
+                      : (need <= 64) ? 64
+                      : (need <= 256) ? 256
+                      : (need <= 512) ? 512
+                      : (need <= 1024) ? 1024 : 2048;
+    if(bucket > m_mas_prep_grid)
+        m_mas_prep_grid = bucket;
+
+    const int coarse_triplets = totalMapNodes * BANKSIZE;
+    const int coarse_threads  = BANKSIZE * BANKSIZE;
+    const int coarse_blocks   = (coarse_triplets + coarse_threads - 1) / coarse_threads;
+    const int l0_mats         = totalMapNodes / BANKSIZE;
+    const int seg_n           = (m_d_env_active && m_active_mask_ng > 1)
+                              ? _mas_envSegN(l0_mats, m_numEnvs)
+                              : 1;
+    const int l0_wpe          = (seg_n > 1) ? (l0_mats / seg_n) : 0;
+
+    auto emit_ops = [&](cudaStream_t st) {
+        CUDA_SAFE_CALL(cudaMemsetAsync(
+            d_inverseMatMas, 0, (size_t)nmat * sizeof(__GEIGEN__::MasMatrixSymT), st));
+        _prepareHessian_bcoo_fine_dev_k<<<m_mas_prep_grid, 256, 0, st>>>(
+            triplet_values, row_ids, col_ids, d_start, d_end, offset, totalNodes,
+            levelnum, d_goingNext, d_real_map_partId, d_inverseMatMas);
+        if(coarse_blocks > 0)
+        {
+            _prepareHessian_bcoo_coarse_direct_k<<<coarse_blocks, coarse_threads, 0, st>>>(
+                coarse_triplets, levelnum, d_goingNext, d_partId_map_real, d_prefixOriginal, d_inverseMatMas);
+        }
+        _mas_inverse_sweep48<<<nmat, MAS_SWEEP_THREADS, 0, st>>>(
+            d_precondMatMas, d_inverseMatMas, nmat,
+            (seg_n > 1) ? m_d_env_active : nullptr, l0_mats, l0_wpe, seg_n);
+    };
+
+    static const bool s_no_mas_graph = [] {
+        const char* e = getenv("STIFF_NO_MAS_ASM_GRAPH");
+        return (e && e[0] && e[0] != '0')
+            || getenv("STIFF_MAS_INV_GJ") != nullptr
+            || getenv("STIFF_MAS_INV_CHECK") != nullptr;
+    }();
+    const bool can_graph = !s_no_mas_graph && use_static_topo() && m_static_topo_built && seg_n == 1;
+    if(!can_graph)
+    {
+        emit_ops(cudaStreamPerThread);
+        return;
+    }
+
+    MasAsmGraphKey key{};
+    key.vals        = triplet_values;
+    key.rows        = row_ids;
+    key.cols        = col_ids;
+    key.d_start     = d_start;
+    key.d_end       = d_end;
+    key.inv_mat     = d_inverseMatMas;
+    key.precond_mat = d_precondMatMas;
+    key.offset      = offset;
+    key.total_nodes = totalNodes;
+    key.total_map   = totalMapNodes;
+    key.total_clust = totalNumberClusters;
+    key.levelnum    = levelnum;
+    key.prep_grid   = m_mas_prep_grid;
+
+    if(!m_mas_asm_capture_stream)
+        CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_mas_asm_capture_stream, cudaStreamNonBlocking));
+
+    if(!m_mas_asm_graph_exec || !m_mas_asm_key_valid || !(key == m_mas_asm_key))
+    {
+        if(m_mas_asm_graph_exec)
+        {
+            CUDA_SAFE_CALL(cudaGraphExecDestroy(m_mas_asm_graph_exec));
+            m_mas_asm_graph_exec = nullptr;
+        }
+        cudaGraph_t graph = nullptr;
+        cudaError_t err   = cudaStreamBeginCapture(m_mas_asm_capture_stream, cudaStreamCaptureModeThreadLocal);
+        if(err != cudaSuccess)
+        {
+            emit_ops(cudaStreamPerThread);
+            return;
+        }
+        emit_ops(m_mas_asm_capture_stream);
+        err = cudaStreamEndCapture(m_mas_asm_capture_stream, &graph);
+        if(err != cudaSuccess || !graph)
+        {
+            if(graph) cudaGraphDestroy(graph);
+            emit_ops(cudaStreamPerThread);
+            return;
+        }
+        err = cudaGraphInstantiate(&m_mas_asm_graph_exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if(err != cudaSuccess || !m_mas_asm_graph_exec)
+        {
+            m_mas_asm_graph_exec = nullptr;
+            emit_ops(cudaStreamPerThread);
+            return;
+        }
+        m_mas_asm_key       = key;
+        m_mas_asm_key_valid = true;
+    }
+    CUDA_SAFE_CALL(cudaGraphLaunch(m_mas_asm_graph_exec, cudaStreamPerThread));
+}
+
 
 static void _mas_ksum(const char* name, const void* dptr, size_t nbytes)
 {
@@ -3709,11 +4054,29 @@ void MASPreconditioner::ensureOutputClusterCapacity(int need)
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_matbin,
                               (size_t)(newCap / BANKSIZE) * MAS_NB * 9 * BINNED_K
                                   * sizeof(double)));
+    if(m_mas_asm_graph_exec)
+    {
+        CUDA_SAFE_CALL(cudaGraphExecDestroy(m_mas_asm_graph_exec));
+        m_mas_asm_graph_exec = nullptr;
+    }
+    m_mas_asm_key_valid = false;
     m_outputClusterCap = newCap;
 }
 
 void MASPreconditioner::FreeMAS()
 {
+    if(m_mas_asm_graph_exec)
+    {
+        CUDA_SAFE_CALL(cudaGraphExecDestroy(m_mas_asm_graph_exec));
+        m_mas_asm_graph_exec = nullptr;
+    }
+    if(m_mas_asm_capture_stream)
+    {
+        CUDA_SAFE_CALL(cudaStreamDestroy(m_mas_asm_capture_stream));
+        m_mas_asm_capture_stream = nullptr;
+    }
+    m_mas_asm_key_valid = false;
+    m_mas_prep_grid     = 0;
     if(totalNodes < 1)
         return;
     // [per-env MAS] env-segmentation scratch (allocated unconditionally in init)

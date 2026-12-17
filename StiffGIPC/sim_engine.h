@@ -44,6 +44,9 @@ struct SimEngineConfig
     // vertex mass / vertex count, which falls with the number of massless ABD surface
     // vertices (refining a rigid collision mesh alone softens contact). >0 pins the scale.
     double kappa_mean_mass = 0.0;
+    // [per-body / per-pair contact stiffness] Automatic heterogeneous body/domain
+    // barrier-stiffness conditioning + explicit contact_tabular overrides.
+    bool   per_body_kappa      = true;
     double pcg_tol             = 1e-4;
     double relative_dhat       = 1e-3;
 
@@ -336,6 +339,16 @@ class SimEngine
     /// If no body is ever overridden the engine runs the legacy global-mu
     /// path bit-identically.
     void set_body_friction(int body_offset, double mu, double ground_mu = -1.0);
+
+    /// [per-body / per-pair contact stiffness (contact_tabular)]
+    /// Override one body's relative contact barrier stiffness multiplier (> 0)
+    /// and optional ground barrier stiffness multiplier (< 0 = follow kappa_scale).
+    /// `body_offset` = index into get_load_records(); call AFTER loading and BEFORE finalize().
+    void set_body_contact_stiffness(int body_offset, double kappa_scale, double ground_kappa_scale = -1.0);
+
+    /// Explicitly override the contact barrier stiffness multiplier (> 0) between
+    /// two loaded bodies (`body_offset_a`, `body_offset_b` in get_load_records()).
+    void set_pair_contact_stiffness(int body_offset_a, int body_offset_b, double kappa_scale);
 
     /// [contact-force distribution] Per-vertex physical contact FORCES (N,3)
     /// in NEWTONS: -gradient/dt^2 (body-body barrier; ground barrier added

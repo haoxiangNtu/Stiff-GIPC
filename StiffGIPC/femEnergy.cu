@@ -1736,11 +1736,14 @@ __global__ void _calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInvers
                                                 int*             row_ids,
                                                 int*             col_ids,
                                                 double IPC_dt,int global_hessian_fem_offset,
-                                                const int* tet_to_abd_body /* nullable */)
+                                                const int* tet_to_abd_body /* nullable */,
+                                                const int* d_global_offset)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= tetrahedraNum)
         return;
+    if(d_global_offset)
+        global_offset = *d_global_offset;
 
     // [Phase 4 hybrid] If this tet is rigid-internal (all 4 verts pinned to
     // the SAME ABD body), its strain energy is structurally redundant w.r.t.
@@ -1894,11 +1897,14 @@ __global__ void _calculate_fem_gradient_hessian_sparse(__GEIGEN__::Matrix3x3d* D
                                                 int*             row_ids,
                                                 int*             col_ids,
                                                 double IPC_dt,int global_hessian_fem_offset,
-                                                const int* tet_to_abd_body /* nullable */)
+                                                const int* tet_to_abd_body /* nullable */,
+                                                const int* d_global_offset)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= tetrahedraNum)
         return;
+    if(d_global_offset)
+        global_offset = *d_global_offset;
 
     // [Phase 4 hybrid] If this tet is rigid-internal (all 4 verts pinned to
     // the SAME ABD body), its strain energy is structurally redundant w.r.t.
@@ -2373,11 +2379,14 @@ __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d*
                                                          int*   row_ids,
                                                          int*   col_ids,
                                                          double strainRate,
-                                                         int global_hessian_fem_offset)
+                                                         int global_hessian_fem_offset,
+                                                         const int* d_global_offset)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= triangleNum)
         return;
+    if(d_global_offset)
+        global_offset = *d_global_offset;
 
     // [v0.9.5 PR4] Structured dF/dx = B (x) I_3 analytical Baraff-Witkin shell
     // gradient + PSD-projected Hessian in registers (zero Matrix6x9/6x6/9x9 stack spill).
@@ -2717,6 +2726,77 @@ __device__ __forceinline__ double bend_hinge_weight(const double3& r0, const dou
 }
 
 
+void PrepareDihedralRestInfo(const double3* rest_vertexes,
+                             const uint2*   tri_edges,
+                             const uint2*   tri_edge_adj_vertex,
+                             int            edge_num,
+                             double3*       rest_info_output)
+{
+    for(int i = 0; i < edge_num; ++i)
+    {
+        const uint2& edge = tri_edges[i];
+        const uint2& adj  = tri_edge_adj_vertex[i];
+        if(adj.y == (unsigned int)(-1))
+        {
+            rest_info_output[i] = make_double3(0.0, 0.0, 0.0);
+            continue;
+        }
+        const double3 r0 = rest_vertexes[edge.x];
+        const double3 r1 = rest_vertexes[edge.y];
+        const double3 r2 = rest_vertexes[adj.x];
+        const double3 r3 = rest_vertexes[adj.y];
+        const Eigen::Vector3d r0e(r0.x, r0.y, r0.z);
+        const Eigen::Vector3d r1e(r1.x, r1.y, r1.z);
+        const Eigen::Vector3d r2e(r2.x, r2.y, r2.z);
+        const Eigen::Vector3d r3e(r3.x, r3.y, r3.z);
+        const double rest_t = LibShell::edgeTheta(r0e, r1e, r2e, r3e, nullptr, nullptr);
+        const double3 e0 = __GEIGEN__::__minus(r1, r0);
+        const double3 e1 = __GEIGEN__::__minus(r2, r0);
+        const double3 e2 = __GEIGEN__::__minus(r3, r0);
+        const double l0_sq = __GEIGEN__::__squaredNorm(e0);
+        const double l0    = std::sqrt(l0_sq);
+        const double a     = 0.5 * __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(e0, e1))
+                           + 0.5 * __GEIGEN__::__norm(__GEIGEN__::__v_vec_cross(e0, e2));
+        const double l0_sq_over_a = (a <= 1e-20) ? 0.0 : (l0_sq / a);
+        rest_info_output[i] = make_double3(rest_t, l0, l0_sq_over_a);
+    }
+}
+
+namespace
+{
+__device__ __forceinline__ int _helmert9_uidx(int p, int q)
+{
+    if(p > q) { int t = p; p = q; q = t; }
+    return ((p * (19 - p)) >> 1) + (q - p);
+}
+
+__device__ __forceinline__ double3 _cross_unit_basis(const double3& u, int c)
+{
+    if(c == 0) return make_double3(0.0, u.z, -u.y);
+    if(c == 1) return make_double3(-u.z, 0.0, u.x);
+    return make_double3(u.y, -u.x, 0.0);
+}
+
+__device__ __forceinline__ double _mat3_quad(const double M[9], const double3& a, const double3& b)
+{
+    const double mb0 = M[0] * b.x + M[1] * b.y + M[2] * b.z;
+    const double mb1 = M[3] * b.x + M[4] * b.y + M[5] * b.z;
+    const double mb2 = M[6] * b.x + M[7] * b.y + M[8] * b.z;
+    return a.x * mb0 + a.y * mb1 + a.z * mb2;
+}
+
+__device__ __forceinline__ double _skew_entry(const double3& v, int r, int c)
+{
+    if(r == c) return 0.0;
+    if(r == 0 && c == 1) return -v.z;
+    if(r == 0 && c == 2) return  v.y;
+    if(r == 1 && c == 0) return  v.z;
+    if(r == 1 && c == 2) return -v.x;
+    if(r == 2 && c == 0) return -v.y;
+    return v.x;
+}
+}  // namespace
+
 __global__ void _calculate_bending_gradient_hessian(const double3* vertexes,
                                                     const double3* rest_vertexes,
                                                     const uint2* edges,
@@ -2730,127 +2810,460 @@ __global__ void _calculate_bending_gradient_hessian(const double3* vertexes,
                                                     int*   col_ids,
                                                     double IPC_dt,
                                                     int global_hessian_fem_offset,
-                                                    const double* theta_p)
+                                                    const double* theta_p,
+                                                    const double3* hinge_rest_info,
+                                                    const int* d_global_offset)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    // Shared-memory workspace for zero-stack-spill 9x9 orthonormal Helmert Jacobi SPD projection
+    // (32 threads/block * (45 + 81) doubles = 32,256 bytes < 48 KB default SMEM).
+    __shared__ double s_A_all[32][45];
+    __shared__ double s_V_all[32][81];
+
+    const int idx       = blockIdx.x * blockDim.x + threadIdx.x;
+    const int base_off  = d_global_offset ? (*d_global_offset) : global_offset;
     if(idx >= edgeNum)
         return;
-    uint2 edge = edges[idx];
-    uint2 adj  = edges_adj_vertex[idx];
-    if(adj.y == -1)
+    const uint2 edge    = edges[idx];
+    const uint2 adj     = edges_adj_vertex[idx];
+    const int   gtrioff = base_off + idx * 10;
+    if(adj.y == (unsigned int)(-1))
     {
-        int default_index[4] = {0, 1, 2, 3};
-        int gtrioff          = global_offset + idx * 10;
-        int kk               = 0;
-        for(int ii = 0; ii < 4; ii++)
+        for(int kk = 0; kk < 10; ++kk)
         {
-            for(int jj = ii; jj < 4; jj++)
+            row_ids[gtrioff + kk] = 0;
+            col_ids[gtrioff + kk] = 0;
+            triplet_values[gtrioff + kk].setZero();
+        }
+        return;
+    }
+
+    const double3 x0 = vertexes[edge.x];
+    const double3 x1 = vertexes[edge.y];
+    const double3 x2 = vertexes[adj.x];
+    const double3 x3 = vertexes[adj.y];
+
+    const double3 axis  = __GEIGEN__::__minus(x1, x0);
+    const double3 q0_q2 = __GEIGEN__::__minus(x0, x2);
+    const double3 q1_q2 = __GEIGEN__::__minus(x1, x2);
+    const double3 q1_q3 = __GEIGEN__::__minus(x1, x3);
+    const double3 q0_q3 = __GEIGEN__::__minus(x0, x3);
+    const double3 n0    = __GEIGEN__::__v_vec_cross(q0_q2, q1_q2);
+    const double3 n1    = __GEIGEN__::__v_vec_cross(q1_q3, q0_q3);
+
+    const double an2 = __GEIGEN__::__squaredNorm(axis);
+    const double vn2 = __GEIGEN__::__squaredNorm(n0);
+    const double wn2 = __GEIGEN__::__squaredNorm(n1);
+    if(an2 <= 1e-40 || vn2 <= 1e-60 || wn2 <= 1e-60)
+    {
+        for(int kk = 0; kk < 10; ++kk)
+        {
+            row_ids[gtrioff + kk] = 0;
+            col_ids[gtrioff + kk] = 0;
+            triplet_values[gtrioff + kk].setZero();
+        }
+        return;
+    }
+
+    const double  an      = sqrt(an2);
+    const double  inv_an  = 1.0 / an;
+    const double  inv_vn2 = 1.0 / vn2;
+    const double  inv_wn2 = 1.0 / wn2;
+    const double3 n0_x_n1 = __GEIGEN__::__v_vec_cross(n0, n1);
+    const double  t       = 2.0 * atan2(__GEIGEN__::__v_vec_dot(n0_x_n1, axis) * inv_an,
+                                        __GEIGEN__::__v_vec_dot(n0, n1) + sqrt(vn2 * wn2));
+
+    double rest_t = 0.0;
+    double length = 0.0;
+    if(hinge_rest_info)
+    {
+        const double3 rinfo = hinge_rest_info[idx];
+        rest_t = rinfo.x;
+        length = (g_bend_phys <= 0.0) ? rinfo.y : (g_bend_phys * rinfo.z);
+    }
+    else
+    {
+        const double3 rest_x0 = rest_vertexes[edge.x];
+        const double3 rest_x1 = rest_vertexes[edge.y];
+        const double3 rest_x2 = rest_vertexes[adj.x];
+        const double3 rest_x3 = rest_vertexes[adj.y];
+        length = __GEIGEN__::__norm(__GEIGEN__::__minus(rest_x0, rest_x1));
+        rest_t = LibShell::edgeTheta(Eigen::Vector3d(rest_x0.x, rest_x0.y, rest_x0.z),
+                                     Eigen::Vector3d(rest_x1.x, rest_x1.y, rest_x1.z),
+                                     Eigen::Vector3d(rest_x2.x, rest_x2.y, rest_x2.z),
+                                     Eigen::Vector3d(rest_x3.x, rest_x3.y, rest_x3.z),
+                                     nullptr, nullptr);
+        length = bend_hinge_weight(rest_x0, rest_x1, rest_x2, rest_x3, length);
+    }
+
+    const double  dth     = t - rest_t - (theta_p ? theta_p[idx] : 0.0);
+    const double3 ax_x_n0 = __GEIGEN__::__v_vec_cross(axis, n0);
+    const double3 ax_x_n1 = __GEIGEN__::__v_vec_cross(axis, n1);
+    const double3 ad0     = __GEIGEN__::__s_vec_multiply(ax_x_n0, -inv_vn2 * inv_an);
+    const double3 ad1     = __GEIGEN__::__s_vec_multiply(ax_x_n1,  inv_wn2 * inv_an);
+
+    const double3 g0 = __GEIGEN__::__add(__GEIGEN__::__v_vec_cross(ad0, __GEIGEN__::__minus(x2, x1)),
+                                         __GEIGEN__::__v_vec_cross(ad1, q1_q3));
+    const double3 g1 = __GEIGEN__::__add(__GEIGEN__::__v_vec_cross(ad0, q0_q2),
+                                         __GEIGEN__::__v_vec_cross(ad1, __GEIGEN__::__minus(x3, x0)));
+    const double3 g2 = __GEIGEN__::__v_vec_cross(ad0, axis);
+    const double3 g3 = __GEIGEN__::__v_vec_cross(ad1, __GEIGEN__::__minus(x0, x1));
+
+    const double scale_w  = IPC_dt * IPC_dt * length * bendStiff;
+    const double g_factor = 2.0 * dth * scale_w;
+    {
+        binned_deposit(g_gbin + ((size_t)(edge.x) * 3 + 0) * BINNED_K, g_factor * g0.x);
+        binned_deposit(g_gbin + ((size_t)(edge.x) * 3 + 1) * BINNED_K, g_factor * g0.y);
+        binned_deposit(g_gbin + ((size_t)(edge.x) * 3 + 2) * BINNED_K, g_factor * g0.z);
+
+        binned_deposit(g_gbin + ((size_t)(edge.y) * 3 + 0) * BINNED_K, g_factor * g1.x);
+        binned_deposit(g_gbin + ((size_t)(edge.y) * 3 + 1) * BINNED_K, g_factor * g1.y);
+        binned_deposit(g_gbin + ((size_t)(edge.y) * 3 + 2) * BINNED_K, g_factor * g1.z);
+
+        binned_deposit(g_gbin + ((size_t)(adj.x) * 3 + 0) * BINNED_K, g_factor * g2.x);
+        binned_deposit(g_gbin + ((size_t)(adj.x) * 3 + 1) * BINNED_K, g_factor * g2.y);
+        binned_deposit(g_gbin + ((size_t)(adj.x) * 3 + 2) * BINNED_K, g_factor * g2.z);
+
+        binned_deposit(g_gbin + ((size_t)(adj.y) * 3 + 0) * BINNED_K, g_factor * g3.x);
+        binned_deposit(g_gbin + ((size_t)(adj.y) * 3 + 1) * BINNED_K, g_factor * g3.y);
+        binned_deposit(g_gbin + ((size_t)(adj.y) * 3 + 2) * BINNED_K, g_factor * g3.z);
+    }
+
+    const unsigned int fem_global_index[4] = {edge.x + global_hessian_fem_offset,
+                                              edge.y + global_hessian_fem_offset,
+                                              adj.x  + global_hessian_fem_offset,
+                                              adj.y  + global_hessian_fem_offset};
+
+    // Fast exact rank-1 PSD shortcut when hinge is at rest angle (|dth| <= 1e-13):
+    // H = 2 * scale_w * g * g^T is already positive semi-definite -> zero EVD sweeps!
+    if(fabs(dth) <= 1e-13 || scale_w == 0.0)
+    {
+        const double3 gv[4] = {g0, g1, g2, g3};
+        const double   two_s = 2.0 * scale_w;
+        int kk = 0;
+        for(int ii = 0; ii < 4; ++ii)
+        {
+            const double gi[3] = {gv[ii].x, gv[ii].y, gv[ii].z};
+            for(int jj = ii; jj < 4; ++jj)
             {
-                row_ids[gtrioff + kk]        = 0;
-                col_ids[gtrioff + kk]        = 0;
-                triplet_values[gtrioff + kk].setZero();
-                kk++;
+                const double gj[3] = {gv[jj].x, gv[jj].y, gv[jj].z};
+                const int    row   = fem_global_index[ii];
+                const int    col   = fem_global_index[jj];
+                Eigen::Matrix3d B;
+                if(row <= col)
+                {
+                    row_ids[gtrioff + kk] = row;
+                    col_ids[gtrioff + kk] = col;
+                    for(int r = 0; r < 3; ++r)
+                        for(int c = 0; c < 3; ++c)
+                            B(r, c) = two_s * gi[r] * gj[c];
+                }
+                else
+                {
+                    row_ids[gtrioff + kk] = col;
+                    col_ids[gtrioff + kk] = row;
+                    for(int r = 0; r < 3; ++r)
+                        for(int c = 0; c < 3; ++c)
+                            B(r, c) = two_s * gj[r] * gi[c];
+                }
+                triplet_values[gtrioff + kk] = B;
+                ++kk;
+            }
+        }
+        return;
+    }
+
+    // Exact 9x9 Orthonormal Helmert Translation-Reduced SPD Projection in Shared Memory:
+    // U4 columns are orthonormal and orthogonal to (1,1,1,1)^T/2, so
+    // makeSPD_12(M12) == (U4 (x) I3) * makeSPD_9((U4^T (x) I3) M12 (U4 (x) I3)) * (U4^T (x) I3).
+    constexpr double c1    = 0.70710678118654752440;  // 1 / sqrt(2)
+    constexpr double c2    = 0.40824829046386301637;  // 1 / sqrt(6)
+    constexpr double c3    = 0.28867513459481288225;  // 1 / sqrt(12)
+    constexpr double sqrt2 = 1.41421356237309504880;
+    constexpr double sqrt3 = 1.73205080756887729353;
+    constexpr double inv_sqrt3  = 0.57735026918962576451;
+    constexpr double sqrt_8_3   = 1.63299316185545206546;  // sqrt(8/3)
+
+    const int lane = threadIdx.x & 31;
+    double*   sA   = s_A_all[lane];
+    double*   sV   = s_V_all[lane];
+
+    // Precompute compact 3x3 blocks ah00, ah11, ah02, ah12 (row-major 9-arrays in registers)
+    double ah00[9], ah11[9], ah02[9], ah12[9];
+    const double s_v2a = 2.0 * inv_vn2 * inv_vn2 * inv_an;
+    const double s_va  = inv_vn2 * inv_an;
+    const double s_w2a = -2.0 * inv_wn2 * inv_wn2 * inv_an;
+    const double s_wa  = inv_wn2 * inv_an;
+    const double inv_an3 = inv_an * inv_an * inv_an;
+    const double ax_arr[3] = {axis.x, axis.y, axis.z};
+    const double n0_arr[3] = {n0.x, n0.y, n0.z};
+    const double n1_arr[3] = {n1.x, n1.y, n1.z};
+    const double axn0_arr[3] = {ax_x_n0.x, ax_x_n0.y, ax_x_n0.z};
+    const double axn1_arr[3] = {ax_x_n1.x, ax_x_n1.y, ax_x_n1.z};
+
+    for(int r = 0; r < 3; ++r)
+    {
+        const double3 n0_xr = _cross_unit_basis(n0, r);  // col r of [n0]_x; row r is -(n0 x e_r)
+        const double3 n1_xr = _cross_unit_basis(n1, r);
+        for(int c = 0; c < 3; ++c)
+        {
+            const double sk_ax = _skew_entry(axis, r, c);
+            ah00[r * 3 + c] = s_v2a * axn0_arr[r] * n0_arr[c] - s_va * sk_ax;
+            ah11[r * 3 + c] = s_w2a * axn1_arr[r] * n1_arr[c] + s_wa * sk_ax;
+            // row r of [n0]_x is (-n0_xr.x, -n0_xr.y, -n0_xr.z); dahat(k, c) = delta_{kc}/an - ax_k*ax_c/an^3
+            const double dot_n0_ax = (-n0_xr.x) * ax_arr[0] + (-n0_xr.y) * ax_arr[1] + (-n0_xr.z) * ax_arr[2];
+            const double row_n0_c  = (c == 0 ? -n0_xr.x : (c == 1 ? -n0_xr.y : -n0_xr.z));
+            ah02[r * 3 + c] = inv_vn2 * (row_n0_c * inv_an - dot_n0_ax * ax_arr[c] * inv_an3);
+
+            const double dot_n1_ax = (-n1_xr.x) * ax_arr[0] + (-n1_xr.y) * ax_arr[1] + (-n1_xr.z) * ax_arr[2];
+            const double row_n1_c  = (c == 0 ? -n1_xr.x : (c == 1 ? -n1_xr.y : -n1_xr.z));
+            ah12[r * 3 + c] = -inv_wn2 * (row_n1_c * inv_an - dot_n1_ax * ax_arr[c] * inv_an3);
+        }
+    }
+
+    // Helmert skew vectors: Vt[0..1] (Vt[2] == 0!) and Wt[0..2]
+    const double3 vt_vec[2] = {
+        make_double3(c1 * (x0.x + x1.x - 2.0 * x2.x),
+                     c1 * (x0.y + x1.y - 2.0 * x2.y),
+                     c1 * (x0.z + x1.z - 2.0 * x2.z)),
+        __GEIGEN__::__s_vec_multiply(axis, 3.0 * c2)
+    };
+    const double3 wt_vec[3] = {
+        make_double3(c1 * (2.0 * x3.x - x0.x - x1.x),
+                     c1 * (2.0 * x3.y - x0.y - x1.y),
+                     c1 * (2.0 * x3.z - x0.z - x1.z)),
+        __GEIGEN__::__s_vec_multiply(axis, -c2),
+        __GEIGEN__::__s_vec_multiply(axis, -4.0 * c3)
+    };
+
+    // Transformed 9-gradient g9 = (U4^T (x) I3) * g
+    const double g9[9] = {
+        -c1 * g0.x + c1 * g1.x,
+        -c1 * g0.y + c1 * g1.y,
+        -c1 * g0.z + c1 * g1.z,
+        -c2 * g0.x - c2 * g1.x + 2.0 * c2 * g2.x,
+        -c2 * g0.y - c2 * g1.y + 2.0 * c2 * g2.y,
+        -c2 * g0.z - c2 * g1.z + 2.0 * c2 * g2.z,
+        -c3 * g0.x - c3 * g1.x - c3 * g2.x + 3.0 * c3 * g3.x,
+        -c3 * g0.y - c3 * g1.y - c3 * g2.y + 3.0 * c3 * g3.y,
+        -c3 * g0.z - c3 * g1.z - c3 * g2.z + 3.0 * c3 * g3.z
+    };
+
+    // Assemble symmetrized upper-triangle sA[0..44] of M9 = 2 * (dth * H9 + g9 * g9^T)
+    double max_abs_a = 0.0;
+    for(int bi = 0; bi < 3; ++bi)
+    {
+        for(int bj = bi; bj < 3; ++bj)
+        {
+            // Skew K1/K2 scalar weights for block (bi, bj) (bi <= bj)
+            const double k1_ij = (bi == 0 && bj == 1) ? (-sqrt3) : 0.0;
+            const double k2_ij = (bi == 0 && bj == 1) ? inv_sqrt3 : ((bi == 0 && bj == 2) ? sqrt_8_3 : 0.0);
+
+            for(int r = 0; r < 3; ++r)
+            {
+                const int p    = bi * 3 + r;
+                const int c_st = (bi == bj) ? r : 0;
+                for(int c = c_st; c < 3; ++c)
+                {
+                    const int q = bj * 3 + c;
+                    double hij  = 0.0;
+                    double hji  = 0.0;
+
+                    if(bi < 2 && bj < 2)
+                    {
+                        const double3 vir = _cross_unit_basis(vt_vec[bi], r);
+                        const double3 vjc = _cross_unit_basis(vt_vec[bj], c);
+                        hij += _mat3_quad(ah00, vir, vjc);
+                        hji += _mat3_quad(ah00, vjc, vir);
+                    }
+                    {
+                        const double3 wir = _cross_unit_basis(wt_vec[bi], r);
+                        const double3 wjc = _cross_unit_basis(wt_vec[bj], c);
+                        hij += _mat3_quad(ah11, wir, wjc);
+                        hji += _mat3_quad(ah11, wjc, wir);
+                    }
+                    // Axis coupling E_ax * U = [sqrt(2)*I3, 0, 0]: nonzero on column block 0!
+                    if(bj == 0)
+                    {
+                        if(bi < 2)
+                        {
+                            const double3 vir = _cross_unit_basis(vt_vec[bi], r);
+                            hij += sqrt2 * (vir.x * ah02[0 * 3 + c] + vir.y * ah02[1 * 3 + c] + vir.z * ah02[2 * 3 + c]);
+                        }
+                        const double3 wir = _cross_unit_basis(wt_vec[bi], r);
+                        hij += sqrt2 * (wir.x * ah12[0 * 3 + c] + wir.y * ah12[1 * 3 + c] + wir.z * ah12[2 * 3 + c]);
+                    }
+                    if(bi == 0)
+                    {
+                        if(bj < 2)
+                        {
+                            const double3 vjc = _cross_unit_basis(vt_vec[bj], c);
+                            hji += sqrt2 * (vjc.x * ah02[0 * 3 + r] + vjc.y * ah02[1 * 3 + r] + vjc.z * ah02[2 * 3 + r]);
+                        }
+                        const double3 wjc = _cross_unit_basis(wt_vec[bj], c);
+                        hji += sqrt2 * (wjc.x * ah12[0 * 3 + r] + wjc.y * ah12[1 * 3 + r] + wjc.z * ah12[2 * 3 + r]);
+                    }
+                    if(k1_ij != 0.0)
+                    {
+                        const double sk1 = k1_ij * _skew_entry(ad0, r, c);
+                        hij += sk1;
+                        hji += sk1;  // K1^T * d1^T = (-K1) * (-d1) = +K1 * d1 (already symmetric!)
+                    }
+                    if(k2_ij != 0.0)
+                    {
+                        const double sk2 = k2_ij * _skew_entry(ad1, r, c);
+                        hij += sk2;
+                        hji += sk2;
+                    }
+
+                    const double val = 2.0 * (0.5 * dth * (hij + hji) + g9[p] * g9[q]);
+                    sA[_helmert9_uidx(p, q)] = val;
+                    const double av = fabs(val);
+                    if(av > max_abs_a) max_abs_a = av;
+                }
+            }
+        }
+    }
+
+    // Cyclic Jacobi EVD on packed upper-triangular 9x9 matrix sA[45] with eigenvectors sV[81]
+    for(int k = 0; k < 81; ++k)
+        sV[k] = ((k % 10) == 0) ? 1.0 : 0.0;
+
+    if(max_abs_a > 1e-30)
+    {
+        const double eps2     = (1e-13 * max_abs_a) * (1e-13 * max_abs_a);
+        const double tol_elem = 1e-15 * max_abs_a;
+        for(int sw = 0; sw < 12; ++sw)
+        {
+            double off2 = 0.0;
+            for(int p = 0; p < 8; ++p)
+                for(int q = p + 1; q < 9; ++q)
+                {
+                    const double apq = sA[_helmert9_uidx(p, q)];
+                    off2 += apq * apq;
+                }
+            if(off2 <= eps2)
+                break;
+
+            for(int p = 0; p < 8; ++p)
+            {
+                for(int q = p + 1; q < 9; ++q)
+                {
+                    const int    ipq = _helmert9_uidx(p, q);
+                    const double apq = sA[ipq];
+                    if(fabs(apq) <= tol_elem)
+                        continue;
+                    const int    ipp = _helmert9_uidx(p, p);
+                    const int    iqq = _helmert9_uidx(q, q);
+                    const double app = sA[ipp];
+                    const double aqq = sA[iqq];
+                    const double tau = (aqq - app) / (2.0 * apq);
+                    const double t_j = (tau >= 0.0)
+                                         ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                                         : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+                    const double c_j = rsqrt(1.0 + t_j * t_j);
+                    const double s_j = t_j * c_j;
+
+                    sA[ipp] = app - t_j * apq;
+                    sA[iqq] = aqq + t_j * apq;
+                    sA[ipq] = 0.0;
+
+                    for(int k = 0; k < 9; ++k)
+                    {
+                        if(k != p && k != q)
+                        {
+                            const int    ikp = _helmert9_uidx(k, p);
+                            const int    ikq = _helmert9_uidx(k, q);
+                            const double akp = sA[ikp];
+                            const double akq = sA[ikq];
+                            sA[ikp] = c_j * akp - s_j * akq;
+                            sA[ikq] = s_j * akp + c_j * akq;
+                        }
+                    }
+                    for(int k = 0; k < 9; ++k)
+                    {
+                        const double vkp = sV[k * 9 + p];
+                        const double vkq = sV[k * 9 + q];
+                        sV[k * 9 + p] = c_j * vkp - s_j * vkq;
+                        sV[k * 9 + q] = s_j * vkp + c_j * vkq;
+                    }
+                }
             }
         }
 
-        return;
-    }
-    auto x0 = vertexes[edge.x];
-    auto x1 = vertexes[edge.y];
-    auto x2 = vertexes[adj.x];
-    auto x3 = vertexes[adj.y];
-
-    Matrix<double, 1, 12>  grad_transpose;
-    Matrix<double, 12, 12> H;
-
-    Eigen::Matrix<double, 3, 1> x0_eigen =
-        Eigen::Matrix<double, 3, 1>(x0.x, x0.y, x0.z);
-    Eigen::Matrix<double, 3, 1> x1_eigen =
-        Eigen::Matrix<double, 3, 1>(x1.x, x1.y, x1.z);
-    Eigen::Matrix<double, 3, 1> x2_eigen =
-        Eigen::Matrix<double, 3, 1>(x2.x, x2.y, x2.z);
-    Eigen::Matrix<double, 3, 1> x3_eigen =
-        Eigen::Matrix<double, 3, 1>(x3.x, x3.y, x3.z);
-    double t =
-        LibShell::edgeTheta(x0_eigen, x1_eigen, x2_eigen, x3_eigen, &grad_transpose, &H);
-    //            cout << "t: " << t << endl;
-
-    auto   rest_x0 = rest_vertexes[edge.x];
-    auto   rest_x1 = rest_vertexes[edge.y];
-    auto   rest_x2 = rest_vertexes[adj.x];
-    auto   rest_x3 = rest_vertexes[adj.y];
-    double length  = __GEIGEN__::__norm(__GEIGEN__::__minus(rest_x0, rest_x1));
-    Eigen::Vector3d rest_x0_eigen =
-        Eigen::Vector3d(rest_x0.x, rest_x0.y, rest_x0.z);
-    Eigen::Vector3d rest_x1_eigen =
-        Eigen::Vector3d(rest_x1.x, rest_x1.y, rest_x1.z);
-    Eigen::Vector3d rest_x2_eigen =
-        Eigen::Vector3d(rest_x2.x, rest_x2.y, rest_x2.z);
-    Eigen::Vector3d rest_x3_eigen =
-        Eigen::Vector3d(rest_x3.x, rest_x3.y, rest_x3.z);
-    double rest_t = LibShell::edgeTheta(
-        rest_x0_eigen, rest_x1_eigen, rest_x2_eigen, rest_x3_eigen, nullptr, nullptr);
-
-    const double dth = t - rest_t - (theta_p ? theta_p[idx] : 0.0);
-    length = bend_hinge_weight(rest_x0, rest_x1, rest_x2, rest_x3, length);   // GIPC_BEND_PHYS: discrete-shells weight
-    H = 2 * (dth * H + grad_transpose.transpose() * grad_transpose);
-    grad_transpose = 2 * dth * grad_transpose * IPC_dt * IPC_dt * length * bendStiff;
-    makePDSNK<double, 12>(H);
-    //__GEIGEN__::Vector12 f;
-    //for(int i = 0; i < 12; i++)
-    //{
-    //    f.v[i] = IPC_dt * IPC_dt * length * grad_transpose(0, i) * bendStiff;
-    //}
-
-
-    {
-        binned_deposit(g_gbin + ((size_t)(edge.x) * 3 + 0) * BINNED_K, grad_transpose(0, 0));
-        binned_deposit(g_gbin + ((size_t)(edge.x) * 3 + 1) * BINNED_K, grad_transpose(0, 1));
-        binned_deposit(g_gbin + ((size_t)(edge.x) * 3 + 2) * BINNED_K, grad_transpose(0, 2));
-
-        binned_deposit(g_gbin + ((size_t)(edge.y) * 3 + 0) * BINNED_K, grad_transpose(0, 3));
-        binned_deposit(g_gbin + ((size_t)(edge.y) * 3 + 1) * BINNED_K, grad_transpose(0, 4));
-        binned_deposit(g_gbin + ((size_t)(edge.y) * 3 + 2) * BINNED_K, grad_transpose(0, 5));
-
-        binned_deposit(g_gbin + ((size_t)(adj.x) * 3 + 0) * BINNED_K, grad_transpose(0, 6));
-        binned_deposit(g_gbin + ((size_t)(adj.x) * 3 + 1) * BINNED_K, grad_transpose(0, 7));
-        binned_deposit(g_gbin + ((size_t)(adj.x) * 3 + 2) * BINNED_K, grad_transpose(0, 8));
-
-        binned_deposit(g_gbin + ((size_t)(adj.y) * 3 + 0) * BINNED_K, grad_transpose(0, 9));
-        binned_deposit(g_gbin + ((size_t)(adj.y) * 3 + 1) * BINNED_K, grad_transpose(0, 10));
-        binned_deposit(g_gbin + ((size_t)(adj.y) * 3 + 2) * BINNED_K, grad_transpose(0, 11));
-    }
-
-    H = IPC_dt * IPC_dt * length * bendStiff * H;
-    //Hessians[idx + offset] = d_H;
-    uint4 global_index = make_uint4(edge.x, edge.y, adj.x, adj.y);
-    //Indices[idx + offset]  = global_index;
-    unsigned int fem_global_index[4] = {edge.x + global_hessian_fem_offset,
-                                        edge.y + global_hessian_fem_offset,
-                                        adj.x + global_hessian_fem_offset,
-                                        adj.y + global_hessian_fem_offset};
-
-    int gtrioff = global_offset + idx * 10;
-    int kk      = 0;
-    for(int ii = 0; ii < 4; ii++)
-    {
-        for(int jj = ii; jj < 4; jj++)
+        // Reconstruct scaled SPD upper-triangle M9^+ = scale_w * V * max(Lambda, 0) * V^T back into sA[45]
+        double lam[9];
+#pragma unroll
+        for(int r = 0; r < 9; ++r)
         {
-            int row = fem_global_index[ii];
-            int col = fem_global_index[jj];
+            const double ev = sA[_helmert9_uidx(r, r)];
+            lam[r] = (ev > 0.0) ? (scale_w * ev) : 0.0;
+        }
+        for(int p = 0; p < 9; ++p)
+        {
+            for(int q = p; q < 9; ++q)
+            {
+                double sum = 0.0;
+#pragma unroll
+                for(int r = 0; r < 9; ++r)
+                    sum += lam[r] * sV[p * 9 + r] * sV[q * 9 + r];
+                sA[_helmert9_uidx(p, q)] = sum;
+            }
+        }
+    }
+    else
+    {
+        for(int k = 0; k < 45; ++k)
+            sA[k] = 0.0;
+    }
+
+    // Back-project 10 upper-triangular 3x3 vertex blocks: H12^+_{ii,jj} = sum_{a,b} U4(ii,a)*U4(jj,b)*M9^+_{a,b}
+    const double U4[4][3] = {
+        {-c1, -c2,       -c3},
+        { c1, -c2,       -c3},
+        {0.0,  2.0 * c2, -c3},
+        {0.0,  0.0,       3.0 * c3}
+    };
+    int kk = 0;
+    for(int ii = 0; ii < 4; ++ii)
+    {
+        const int a_start = (ii < 2) ? 0 : (ii == 2 ? 1 : 2);
+        for(int jj = ii; jj < 4; ++jj)
+        {
+            const int b_start = (jj < 2) ? 0 : (jj == 2 ? 1 : 2);
+            const int row     = fem_global_index[ii];
+            const int col     = fem_global_index[jj];
+            Eigen::Matrix3d B;
+            for(int r = 0; r < 3; ++r)
+            {
+                for(int c = 0; c < 3; ++c)
+                {
+                    double acc = 0.0;
+                    for(int a = a_start; a < 3; ++a)
+                    {
+                        const double ua = U4[ii][a];
+                        for(int b = b_start; b < 3; ++b)
+                        {
+                            acc += (ua * U4[jj][b]) * sA[_helmert9_uidx(a * 3 + r, b * 3 + c)];
+                        }
+                    }
+                    if(row <= col)
+                        B(r, c) = acc;
+                    else
+                        B(c, r) = acc;
+                }
+            }
             if(row <= col)
             {
-                row_ids[gtrioff + kk]        = row;
-                col_ids[gtrioff + kk]        = col;
-                triplet_values[gtrioff + kk] = H.block<3, 3>(ii * 3, jj * 3);
+                row_ids[gtrioff + kk] = row;
+                col_ids[gtrioff + kk] = col;
             }
             else
             {
                 row_ids[gtrioff + kk] = col;
                 col_ids[gtrioff + kk] = row;
-                triplet_values[gtrioff + kk] = H.block<3, 3>(ii * 3, jj * 3).transpose();
             }
-            kk++;
+            triplet_values[gtrioff + kk] = B;
+            ++kk;
         }
     }
 }
@@ -3005,11 +3418,14 @@ __global__ void _calculate_quad_bending_gradient_hessian(const double3* vertexes
                                                          int*   row_ids,
                                                          int*   col_ids,
                                                          double IPC_dt,
-                                                         int global_hessian_fem_offset)
+                                                         int global_hessian_fem_offset,
+                                                         const int* d_global_offset)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= edgeNum)
         return;
+    if(d_global_offset)
+        global_offset = *d_global_offset;
 
     uint2 edge = edges[idx];
     uint2 adj  = edges_adj_vertex[idx];
@@ -3147,42 +3563,50 @@ __device__ double __cal_bending_energy(const double3* vertexes,
                                        const uint2&   adj,
                                        double         length,
                                        double         bendStiff,
-                                       double         theta_p)
+                                       double         theta_p,
+                                       const double3* hinge_rest_info,
+                                       int            edge_idx)
 {
-    if(adj.y == -1)
+    if(adj.y == (unsigned int)(-1))
         return 0;
-    auto                        x0 = vertexes[edge.x];
-    auto                        x1 = vertexes[edge.y];
-    auto                        x2 = vertexes[adj.x];
-    auto                        x3 = vertexes[adj.y];
-    Eigen::Matrix<double, 3, 1> x0_eigen =
-        Eigen::Matrix<double, 3, 1>(x0.x, x0.y, x0.z);
-    Eigen::Matrix<double, 3, 1> x1_eigen =
-        Eigen::Matrix<double, 3, 1>(x1.x, x1.y, x1.z);
-    Eigen::Matrix<double, 3, 1> x2_eigen =
-        Eigen::Matrix<double, 3, 1>(x2.x, x2.y, x2.z);
-    Eigen::Matrix<double, 3, 1> x3_eigen =
-        Eigen::Matrix<double, 3, 1>(x3.x, x3.y, x3.z);
-    double t = LibShell::edgeTheta(x0_eigen, x1_eigen, x2_eigen, x3_eigen, nullptr, nullptr);
-    //            cout << "t: " << t << endl;
+    const double3 x0    = vertexes[edge.x];
+    const double3 x1    = vertexes[edge.y];
+    const double3 x2    = vertexes[adj.x];
+    const double3 x3    = vertexes[adj.y];
+    const double3 axis  = __GEIGEN__::__minus(x1, x0);
+    const double3 n0    = __GEIGEN__::__v_vec_cross(__GEIGEN__::__minus(x0, x2), __GEIGEN__::__minus(x1, x2));
+    const double3 n1    = __GEIGEN__::__v_vec_cross(__GEIGEN__::__minus(x1, x3), __GEIGEN__::__minus(x0, x3));
+    const double  an2   = __GEIGEN__::__squaredNorm(axis);
+    const double  vn2   = __GEIGEN__::__squaredNorm(n0);
+    const double  wn2   = __GEIGEN__::__squaredNorm(n1);
+    if(an2 <= 1e-40 || vn2 <= 1e-60 || wn2 <= 1e-60)
+        return 0.0;
+    const double t = 2.0 * atan2(__GEIGEN__::__v_vec_dot(__GEIGEN__::__v_vec_cross(n0, n1), axis) * rsqrt(an2),
+                                 __GEIGEN__::__v_vec_dot(n0, n1) + sqrt(vn2 * wn2));
 
-    auto                        rest_x0 = rest_vertexes[edge.x];
-    auto                        rest_x1 = rest_vertexes[edge.y];
-    auto                        rest_x2 = rest_vertexes[adj.x];
-    auto                        rest_x3 = rest_vertexes[adj.y];
-    Eigen::Matrix<double, 3, 1> rest_x0_eigen =
-        Eigen::Matrix<double, 3, 1>(rest_x0.x, rest_x0.y, rest_x0.z);
-    Eigen::Matrix<double, 3, 1> rest_x1_eigen =
-        Eigen::Matrix<double, 3, 1>(rest_x1.x, rest_x1.y, rest_x1.z);
-    Eigen::Matrix<double, 3, 1> rest_x2_eigen =
-        Eigen::Matrix<double, 3, 1>(rest_x2.x, rest_x2.y, rest_x2.z);
-    Eigen::Matrix<double, 3, 1> rest_x3_eigen =
-        Eigen::Matrix<double, 3, 1>(rest_x3.x, rest_x3.y, rest_x3.z);
-    double rest_t = LibShell::edgeTheta(
-        rest_x0_eigen, rest_x1_eigen, rest_x2_eigen, rest_x3_eigen, nullptr, nullptr);
-    length = bend_hinge_weight(rest_x0, rest_x1, rest_x2, rest_x3, length);   // GIPC_BEND_PHYS: discrete-shells weight
-    double bend_energy = bendStiff * (t - rest_t - theta_p) * (t - rest_t - theta_p) * length;
-    return bend_energy;
+    double rest_t = 0.0;
+    if(hinge_rest_info && edge_idx >= 0)
+    {
+        const double3 rinfo = hinge_rest_info[edge_idx];
+        rest_t = rinfo.x;
+        length = (g_bend_phys <= 0.0) ? rinfo.y : (g_bend_phys * rinfo.z);
+    }
+    else
+    {
+        auto                        rest_x0 = rest_vertexes[edge.x];
+        auto                        rest_x1 = rest_vertexes[edge.y];
+        auto                        rest_x2 = rest_vertexes[adj.x];
+        auto                        rest_x3 = rest_vertexes[adj.y];
+        Eigen::Matrix<double, 3, 1> rest_x0_eigen(rest_x0.x, rest_x0.y, rest_x0.z);
+        Eigen::Matrix<double, 3, 1> rest_x1_eigen(rest_x1.x, rest_x1.y, rest_x1.z);
+        Eigen::Matrix<double, 3, 1> rest_x2_eigen(rest_x2.x, rest_x2.y, rest_x2.z);
+        Eigen::Matrix<double, 3, 1> rest_x3_eigen(rest_x3.x, rest_x3.y, rest_x3.z);
+        rest_t = LibShell::edgeTheta(
+            rest_x0_eigen, rest_x1_eigen, rest_x2_eigen, rest_x3_eigen, nullptr, nullptr);
+        length = bend_hinge_weight(rest_x0, rest_x1, rest_x2, rest_x3, length);
+    }
+    const double dth = t - rest_t - theta_p;
+    return bendStiff * dth * dth * length;
 }
 
 

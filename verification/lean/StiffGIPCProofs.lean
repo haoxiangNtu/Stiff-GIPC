@@ -7,6 +7,7 @@ import StiffGIPCProofs.SolverAndPreconditioners
 import StiffGIPCProofs.CollisionAndLineSearch
 import StiffGIPCProofs.ClothJointsAndMPM
 import StiffGIPCProofs.V095AccelerationsAndAudit
+import StiffGIPCProofs.V097NarrowGapOptimizations
 
 /-!
 # Stiff-GIPC Complete Formal Verification Master Suite (Lean 4 + Mathlib)
@@ -176,3 +177,21 @@ physics formulations) and audits axioms of headline theorems to prove zero
 #print axioms StiffGIPC.V095AccelerationsAndAudit.abd_centered_mass12_strict_spd
 #print axioms StiffGIPC.V095AccelerationsAndAudit.dihedral_bending_nonneg_and_uipc_match
 #print axioms StiffGIPC.V095AccelerationsAndAudit.runtime_bending_graph_key_injective
+
+-- 11. Narrow-Gap Accuracy-Preserving Optimizations (9x9 Helmert Dihedral, Per-Body/Pair Kappa, Zero-Sync Suffix MAS & Assembly Graphs)
+#print axioms StiffGIPC.V097NarrowGapOptimizations.precomputed_dihedral_rest_exact
+#print axioms StiffGIPC.V097NarrowGapOptimizations.dihedral_rank1_zero_angle_psd
+#print axioms StiffGIPC.V097NarrowGapOptimizations.helmert4_col_sum_zero
+#print axioms StiffGIPC.V097NarrowGapOptimizations.helmert4_orthonormal
+#print axioms StiffGIPC.V097NarrowGapOptimizations.helmert4_projector_on_zero_sum
+#print axioms StiffGIPC.V097NarrowGapOptimizations.helmert12x9_lift_preserves_psd_and_trans_null
+#print axioms StiffGIPC.V097NarrowGapOptimizations.pairKappaScale_pos
+#print axioms StiffGIPC.V097NarrowGapOptimizations.pairKappaScale_symm
+#print axioms StiffGIPC.V097NarrowGapOptimizations.pairKappaScale_self_and_homogeneous
+#print axioms StiffGIPC.V097NarrowGapOptimizations.pairKappaScale_compliant_dominant
+#print axioms StiffGIPC.V097NarrowGapOptimizations.scaled_barrier_variational_consistency
+#print axioms StiffGIPC.V097NarrowGapOptimizations.auto_perbody_kappa_corridor
+#print axioms StiffGIPC.V097NarrowGapOptimizations.upper_bcoo_fem_submatrix_iff_row_ge
+#print axioms StiffGIPC.V097NarrowGapOptimizations.sorted_rows_lower_bound_suffix_exact
+#print axioms StiffGIPC.V097NarrowGapOptimizations.exclusive_scan_last_uid_plus_one_bounds
+#print axioms StiffGIPC.V097NarrowGapOptimizations.fem_graph_mapped_offsets_partition_exact

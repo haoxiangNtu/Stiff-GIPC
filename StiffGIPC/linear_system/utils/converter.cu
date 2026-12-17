@@ -56,14 +56,19 @@ void Converter::convert(GIPCTripletMatrix& global_triplets,
                         const int&                          start,
                         const int&                          length,
                         const int&                          out_start_id,
-                        int                                 coord_upper_bound)
+                        int                                 coord_upper_bound,
+                        bool                                sync_host_count,
+                        int                                 fem_block_offset)
 {
     gipc::Timer timer("convert3x3");
+    global_triplets.m_raw_triplet_length    = length;
+    global_triplets.m_dev_bcoo_counts_valid = false;
     if(length < 1)
         return;
     if(!conv_strict_merge())
     {
-        _convert_segmented_fast(global_triplets, start, length, out_start_id, coord_upper_bound);
+        _convert_segmented_fast(
+            global_triplets, start, length, out_start_id, coord_upper_bound, sync_host_count, fem_block_offset);
         return;
     }
     _radix_sort_indices_and_blocks(global_triplets, start, length, out_start_id);
@@ -349,11 +354,52 @@ __global__ void _conv_warp_seg_reduce_k(const Eigen::Matrix3d* __restrict__ src_
     }
 }
 
+__global__ void _conv_finalize_copy_and_cut_k(Eigen::Matrix3d* __restrict__       dst_blocks,
+                                              const Eigen::Matrix3d* __restrict__ scratch,
+                                              const int* __restrict__             sorted_rows,
+                                              const uint32_t* __restrict__        uid,
+                                              int                                 raw_len,
+                                              int                                 fem_block_offset,
+                                              int* __restrict__                   d_nuniq_out,
+                                              int* __restrict__                   d_fem_start_out)
+{
+    const int nuniq = static_cast<int>(uid[raw_len - 1]) + 1;
+    const int gtid  = blockIdx.x * blockDim.x + threadIdx.x;
+    if(gtid == 0)
+    {
+        *d_nuniq_out = nuniq;
+        if(d_fem_start_out)
+        {
+            if(fem_block_offset <= 0)
+            {
+                *d_fem_start_out = 0;
+            }
+            else
+            {
+                int lo = 0, hi = nuniq;
+                while(lo < hi)
+                {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    if(sorted_rows[mid] < fem_block_offset)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                *d_fem_start_out = lo;
+            }
+        }
+    }
+    for(int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < nuniq; idx += gridDim.x * blockDim.x)
+        dst_blocks[idx] = scratch[idx];
+}
+
 void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
                                         const int&         start,
                                         const int&         length,
                                         const int&         out_start_id,
-                                        int                coord_upper_bound)
+                                        int                coord_upper_bound,
+                                        bool               sync_host_count,
+                                        int                fem_block_offset)
 {
     using namespace muda;
     auto row_indices = global_triplets.block_row_indices(start);
@@ -491,6 +537,23 @@ void Converter::_convert_segmented_fast(GIPCTripletMatrix& global_triplets,
         const int bn = (length + tn - 1) / tn;
         _conv_warp_seg_reduce_k<<<bn, tn, 0, cudaStreamPerThread>>>(
             src_blocks, scratch, idx_sorted, uid, length);
+        if(!sync_host_count && global_triplets.d_unique_key_number)
+        {
+            const int copy_bn = std::min(bn, 512);
+            _conv_finalize_copy_and_cut_k<<<copy_bn, tn, 0, cudaStreamPerThread>>>(
+                src_blocks,
+                scratch,
+                row_indices,
+                uid,
+                length,
+                fem_block_offset,
+                global_triplets.d_unique_key_number,
+                global_triplets.d_fem_bcoo_start);
+            global_triplets.h_unique_key_number     = length;
+            global_triplets.m_raw_triplet_length    = length;
+            global_triplets.m_dev_bcoo_counts_valid = true;
+            return;
+        }
         global_triplets.h_unique_key_number = read_dev_int_pinned(uid + length - 1) + 1;
         nuniq                               = global_triplets.h_unique_key_number;
     }

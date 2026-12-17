@@ -115,12 +115,51 @@ class MASPreconditioner
                                 int              offset,
                                 int              triplet_num,
                                 int              cpNum);
+    void setPreconditioner_bcoo_dev(Eigen::Matrix3d* triplet_values,
+                                    int*             row_ids,
+                                    int*             col_ids,
+                                    const int*       d_start,
+                                    const int*       d_end,
+                                    int              offset,
+                                    int              max_triplets,
+                                    int              cpNum);
     void PrepareHessian_bcoo(Eigen::Matrix3d* triplet_values,
                              int*             row_ids,
                              int*             col_ids,
                              uint32_t*        indices,
                              int              offset,
                              int              triplet_number);
+
+    struct MasAsmGraphKey
+    {
+        const void* vals         = nullptr;
+        const void* rows         = nullptr;
+        const void* cols         = nullptr;
+        const void* d_start      = nullptr;
+        const void* d_end        = nullptr;
+        const void* inv_mat      = nullptr;
+        const void* precond_mat  = nullptr;
+        int         offset       = 0;
+        int         total_nodes  = 0;
+        int         total_map    = 0;
+        int         total_clust  = 0;
+        int         levelnum     = 0;
+        int         prep_grid    = 0;
+        bool operator==(const MasAsmGraphKey& o) const
+        {
+            return vals == o.vals && rows == o.rows && cols == o.cols
+                && d_start == o.d_start && d_end == o.d_end
+                && inv_mat == o.inv_mat && precond_mat == o.precond_mat
+                && offset == o.offset && total_nodes == o.total_nodes
+                && total_map == o.total_map && total_clust == o.total_clust
+                && levelnum == o.levelnum && prep_grid == o.prep_grid;
+        }
+    };
+    cudaStream_t    m_mas_asm_capture_stream = nullptr;
+    cudaGraphExec_t m_mas_asm_graph_exec     = nullptr;
+    MasAsmGraphKey  m_mas_asm_key{};
+    bool            m_mas_asm_key_valid      = false;
+    int             m_mas_prep_grid          = 0;
 
     void preconditioning(const double3* R,
                          double3*       Z,

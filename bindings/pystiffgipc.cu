@@ -136,6 +136,7 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def_readwrite("newton_tol",           &SimEngineConfig::newton_tol)
         .def_readwrite("newton_velocity_tol",  &SimEngineConfig::newton_velocity_tol)
         .def_readwrite("kappa_mean_mass",      &SimEngineConfig::kappa_mean_mass)
+        .def_readwrite("per_body_kappa",       &SimEngineConfig::per_body_kappa)
         .def_readwrite("pcg_tol",              &SimEngineConfig::pcg_tol)
         .def_readwrite("relative_dhat",        &SimEngineConfig::relative_dhat)
         .def_readwrite("joint_strength_ratio",             &SimEngineConfig::joint_strength_ratio)
@@ -882,6 +883,15 @@ PYBIND11_MODULE(pystiffgipc, m)
              "(body_offset = index into get_load_records()). Pairs combine "
              "sqrt(mu_a*mu_b); ground_mu < 0 keeps the global gd_friction_rate. "
              "Call AFTER loading the body, BEFORE finalize().")
+        .def("set_body_contact_stiffness", &SimEngine::set_body_contact_stiffness,
+             py::arg("body_offset"), py::arg("kappa_scale"), py::arg("ground_kappa_scale") = -1.0,
+             "[contact_tabular] Override one body's relative contact barrier stiffness "
+             "multiplier (> 0) and optional ground multiplier (< 0 = follow kappa_scale). "
+             "Call AFTER loading the body, BEFORE finalize().")
+        .def("set_pair_contact_stiffness", &SimEngine::set_pair_contact_stiffness,
+             py::arg("body_offset_a"), py::arg("body_offset_b"), py::arg("kappa_scale"),
+             "[contact_tabular] Explicitly override the contact barrier stiffness "
+             "multiplier (> 0) between two loaded bodies. Call BEFORE finalize().")
         .def("set_soft_body_density", &SimEngine::set_soft_body_density,
              py::arg("body_offset"), py::arg("density"),
              "[per-body density] Override one SOFT body's density (FEM tets or "

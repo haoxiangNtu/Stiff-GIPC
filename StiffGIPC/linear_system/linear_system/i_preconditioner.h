@@ -21,6 +21,8 @@ struct CoopPcgDesc
     const int*             rows             = nullptr;
     const int*             cols             = nullptr;
     int                    n_trip           = 0;
+    const int*             d_n_trip         = nullptr;
+    int                    n_trip_bound     = 0;
 
     // Optional ABD local preconditioner slice [abd_dof_offset, abd_dof_offset + abd_bodies*12)
     int                    abd_dof_offset   = 0;

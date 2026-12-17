@@ -243,8 +243,11 @@ class GIPCTripletMatrix
     // overwrite their scratch after convert — with the old aliased layout
     // (d_contact_start_block + 4) that clobbered the unique count and a stale
     // host mirror could pick the garbage up (towel-strict OOB, 2026-07-24).
-    int* d_unique_key_number = nullptr;
+    int* d_unique_key_number      = nullptr;
     int* d_assembly_scratch_count = nullptr;
+    int* d_fem_bcoo_start         = nullptr;
+    int  m_raw_triplet_length     = 0;
+    bool m_dev_bcoo_counts_valid  = false;
 
     // ②-D2H: one contiguous [5] block (abd_abd, abd_fem, fem_abd, fem_fem,
     // unique_key) so partitionContactHessian reads the 4 start-ids in a SINGLE
@@ -262,6 +265,9 @@ class GIPCTripletMatrix
         d_fem_fem_contact_start_id = d_contact_start_block + 3;
         CUDA_SAFE_CALL(cudaMalloc((void**)&d_unique_key_number, sizeof(int)));
         CUDA_SAFE_CALL(cudaMalloc((void**)&d_assembly_scratch_count, sizeof(int)));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_fem_bcoo_start, sizeof(int)));
+        m_raw_triplet_length    = 0;
+        m_dev_bcoo_counts_valid = false;
     }
 
     void free_var()
@@ -269,6 +275,9 @@ class GIPCTripletMatrix
         CUDA_SAFE_CALL(cudaFree(d_contact_start_block));
         CUDA_SAFE_CALL(cudaFree(d_unique_key_number));
         CUDA_SAFE_CALL(cudaFree(d_assembly_scratch_count));
+        if(d_fem_bcoo_start) { CUDA_SAFE_CALL(cudaFree(d_fem_bcoo_start)); d_fem_bcoo_start = nullptr; }
+        m_raw_triplet_length    = 0;
+        m_dev_bcoo_counts_valid = false;
     }
 
     int h_abd_abd_contact_start_id = -1;

@@ -157,9 +157,34 @@ void Spmv::set_dev_triplet_count(int n_trip)
     if(bucket > s_max_grid) bucket = s_max_grid;
     if(bucket > m_fixed_grid)
         m_fixed_grid = bucket;
-    *m_h_triplet_count = n_trip;
+    *m_h_triplet_count    = n_trip;
+    m_d_triplet_count_ext = nullptr;
     cudaMemcpyAsync(m_d_triplet_count, m_h_triplet_count, sizeof(int),
                     cudaMemcpyHostToDevice, cudaStreamPerThread);
+}
+
+void Spmv::set_dev_triplet_count_ptr(const int* d_cnt, int n_trip_bound)
+{
+    static int s_max_grid = 0;
+    if(s_max_grid <= 0)
+    {
+        int dev = 0, num_sms = 78;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+        s_max_grid = num_sms * 16;
+        if(s_max_grid < 256) s_max_grid = 256;
+        if(s_max_grid > 2048) s_max_grid = 2048;
+    }
+    const int need = (n_trip_bound + 255) / 256;
+    int bucket = (need <= 16) ? 16
+               : (need <= 64) ? 64
+               : (need <= 192) ? 192
+               : (need <= 512) ? 512
+               : (need <= 1024) ? 1024 : s_max_grid;
+    if(bucket > s_max_grid) bucket = s_max_grid;
+    if(bucket > m_fixed_grid)
+        m_fixed_grid = bucket;
+    m_d_triplet_count_ext = d_cnt;
 }
 
 void Spmv::warp_reduce_sym_spmv(Float                         a,
@@ -235,11 +260,12 @@ void Spmv::warp_reduce_sym_spmv(Float                         a,
     int     seg_ng  = m_seg_dot_ng;
     m_seg_dot_partials = nullptr;
 
+    const int* d_tc = m_d_triplet_count_ext ? m_d_triplet_count_ext : m_d_triplet_count;
     // [v0.9.3] Graph-invariant fixed-grid path when single-world fast non-det mode is active
-    if(m_use_dev_count && fast && !det && !s4_active && live_blocks == 0 && m_d_triplet_count)
+    if(m_use_dev_count && fast && !det && !s4_active && live_blocks == 0 && d_tc)
     {
         _spmv_sym_fast_devcount_k<<<m_fixed_grid, 256, 0, cudaStreamPerThread>>>(
-            a, triplet_values, row_ids, col_ids, m_d_triplet_count,
+            a, triplet_values, row_ids, col_ids, d_tc,
             x.data(), y.data(), seg_dot, seg_ng);
         return;
     }

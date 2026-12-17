@@ -1643,6 +1643,63 @@ __device__ __forceinline__ double _pair_mu(const int4 v, const double* vmu, doub
     return sqrt(vmu[a] * vmu[b]);
 }
 
+// [per-body / per-pair contact stiffness (contact_tabular)]
+// 48-byte constant-memory descriptor (fits in 1 x 64B symbol_cache ring slot).
+struct BodyKappaConstDesc
+{
+    const int*    point_body_id;
+    const double* body_scale;
+    const double* body_gd_scale;
+    const int*    body_role;
+    const double* pair_table;
+    int           n_bodies;
+    int           enabled;
+};
+
+__device__ __constant__ BodyKappaConstDesc g_body_kappa_desc = {nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0};
+
+__device__ __forceinline__ double _pair_kappa_scale(const int4 v)
+{
+    if(!g_body_kappa_desc.enabled)
+        return 1.0;
+    int va, vb;
+    if(v.x >= 0) { va = v.x; vb = v.z; }
+    else
+    {
+        va = -v.x - 1;
+        vb = (v.y >= 0) ? v.y : (-v.y - 1);
+    }
+    const int n  = g_body_kappa_desc.n_bodies;
+    const int ba = g_body_kappa_desc.point_body_id[va];
+    const int bb = g_body_kappa_desc.point_body_id[vb];
+    if(ba < 0 || bb < 0 || ba >= n || bb >= n)
+        return 1.0;
+    if(g_body_kappa_desc.pair_table)
+    {
+        const double ov = g_body_kappa_desc.pair_table[ba * n + bb];
+        if(ov > 0.0)
+            return ov;
+    }
+    const double sa = g_body_kappa_desc.body_scale[ba];
+    if(ba == bb)
+        return sa;
+    const double sb = g_body_kappa_desc.body_scale[bb];
+    // Series-compliance contact rule (matches libuipc contact_tabular split stiffness):
+    // when a compliant cloth/FEM body (s_b < 1) contacts any stiffer body (Fixed OR Free ABD),
+    // the effective barrier stiffness is governed by the softer body min(s_a, s_b).
+    return (sa < sb) ? sa : sb;
+}
+
+__device__ __forceinline__ double _gd_kappa_scale(int gidx)
+{
+    if(!g_body_kappa_desc.enabled)
+        return 1.0;
+    const int b = g_body_kappa_desc.point_body_id[gidx];
+    if(b < 0 || b >= g_body_kappa_desc.n_bodies)
+        return 1.0;
+    return g_body_kappa_desc.body_gd_scale[b];
+}
+
 __global__ void _calFrictionHessian_gd(const double3*   _vertexes,
                                        const double3*   _o_vertexes,
                                        const double3*   _normal,
@@ -2132,6 +2189,8 @@ __global__ void _calBarrierHessian(const double3*   _vertexes,
     int4   MMCVIDI   = _collisionPair[idx];
     if(kappa_grp && p2g)
     { int _gv = (MMCVIDI.x >= 0) ? MMCVIDI.x : (-MMCVIDI.x - 1); int _gg = p2g[_gv]; if(_gg >= 0) Kappa = kappa_grp[_gg]; }  /* [-1 guard] wildcard -> scalar */
+    else if(g_body_kappa_desc.enabled)
+    { Kappa *= _pair_kappa_scale(MMCVIDI); }
     double dHat_sqrt = sqrt(dHat);
 
     double gassThreshold = 1e-6;
@@ -3918,6 +3977,10 @@ __global__ void _calBarrierGradientAndHessian(const double3*   _vertexes,
         if(_gg >= 0)
             Kappa = kappa_grp[_gg];
     }
+    else if(g_body_kappa_desc.enabled)
+    {
+        Kappa *= _pair_kappa_scale(MMCVIDI);
+    }
     const double dHat_sqrt     = sqrt(dHat);
     const double gassThreshold = 1e-6;
 
@@ -4450,7 +4513,8 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
                                     int2*             _ec_out_pair  = nullptr,
                                     double3*          _ec_out_force = nullptr,
                                     const int*        _ec_pbid      = nullptr,
-                                    double            _ec_inv_dt2   = 0.0)
+                                    double            _ec_inv_dt2   = 0.0,
+                                    bool              apply_body_kappa = true)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= number)
@@ -4463,6 +4527,10 @@ __global__ void _calBarrierGradient(const double3*    _vertexes,
         int _gg = p2g[_gv];
         if(_gg >= 0)
             Kappa = kappa_grp[_gg];
+    }
+    else if(apply_body_kappa && g_body_kappa_desc.enabled)
+    {
+        Kappa *= _pair_kappa_scale(MMCVIDI);
     }
     const double dHat_sqrt = sqrt(dHat);
 
@@ -4653,11 +4721,14 @@ __global__ void _computeSoftConstraintGradientAndHessian(const double3* vertexes
                                                          const double3* stitch_rest_offset,
                                                          const int*     stitch_abd_body_id,
                                                          const __GEIGEN__::Vector12* abd_body_q,
-                                                         int number)
+                                                         int number,
+                                                         const int* d_global_offset = nullptr)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= number)
         return;
+    if(d_global_offset)
+        global_offset = *d_global_offset;
     uint32_t vInd = targetInd[idx];
     double   x = vertexes[vInd].x, y = vertexes[vInd].y, z = vertexes[vInd].z;
     double   a, b, c;
@@ -4949,7 +5020,9 @@ __global__ void _computeGroundGradientAndHessian(const double3* vertexes,
     double3      normal = *g_normal;
     unsigned int gidx   = _environment_collisionPair[idx];
     // [multi-env per-group κ] ground pair is a single vertex; nullptr → scalar (baseline).
-    double Kappa = (kappa_grp && p2g && p2g[gidx] >= 0) ? kappa_grp[p2g[gidx]] : Kappa_scalar /* [-1 guard] */;
+    double Kappa = (kappa_grp && p2g && p2g[gidx] >= 0)
+                 ? kappa_grp[p2g[gidx]]
+                 : (Kappa_scalar * _gd_kappa_scale((int)gidx)) /* [-1 guard] */;
     double dist  = __GEIGEN__::__v_vec_dot(normal, vertexes[gidx]) - *g_offset;
     double dist2 = dist * dist;
     // No d~0 clamp here: ground CCD preserves a numerical interior margin and
@@ -5005,7 +5078,8 @@ __global__ void _computeGroundGradient(const double3* vertexes,
                                        double    Kappa_scalar,
                                        int       number,
                                        const double* kappa_grp = nullptr,
-                                       const int*    p2g       = nullptr)
+                                       const int*    p2g       = nullptr,
+                                       bool          apply_body_kappa = true)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= number)
@@ -5013,7 +5087,9 @@ __global__ void _computeGroundGradient(const double3* vertexes,
     double3 normal = *g_normal;
     int     gidx   = _environment_collisionPair[idx];
     // [multi-env per-group κ] nullptr → scalar (baseline).
-    double  Kappa = (kappa_grp && p2g && p2g[gidx] >= 0) ? kappa_grp[p2g[gidx]] : Kappa_scalar /* [-1 guard] */;
+    double  Kappa = (kappa_grp && p2g && p2g[gidx] >= 0)
+                  ? kappa_grp[p2g[gidx]]
+                  : (apply_body_kappa ? (Kappa_scalar * _gd_kappa_scale(gidx)) : Kappa_scalar) /* [-1 guard] */;
     double  dist  = __GEIGEN__::__v_vec_dot(normal, vertexes[gidx]) - *g_offset;
     double  dist2 = dist * dist;
     // [d-floor fail-fast] clamp removed; buildCP() throws before d can collapse here.
@@ -5073,6 +5149,54 @@ __global__ void _checkGroundGapCrush_k(const double3*  vertexes,
     double dist = __GEIGEN__::__v_vec_dot(*g_normal, vertexes[env_cp[idx]]) - *g_offset;
     if(dist * dist < gap_thresh2)
         *flag = 1;
+}
+
+__global__ void _checkFemContactGapCrush_k(const double3*  vertexes,
+                                           const int4*     cp,
+                                           int             ncp,
+                                           const uint32_t* env_cp,
+                                           int             ngp,
+                                           const double*   g_offset,
+                                           const double3*  g_normal,
+                                           int             fem_offset,
+                                           double          gap_thresh2,
+                                           int*            flag)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if(*flag)
+        return;
+    if(idx < ncp)
+    {
+        const int4 m = cp[idx];
+        int va, vb;
+        if(m.x >= 0) { va = m.x; vb = m.z; }
+        else { va = -m.x - 1; vb = (m.y >= 0) ? m.y : (-m.y - 1); }
+        if(va >= fem_offset || vb >= fem_offset)
+        {
+            double dis = 1e30;
+            if(m.x >= 0)
+                _d_EE(vertexes[m.x], vertexes[m.y], vertexes[m.z], (m.w >= 0) ? vertexes[m.w] : vertexes[-m.w - 1], dis);
+            else if(m.z < 0)
+                _d_PP(vertexes[va], vertexes[vb], dis);
+            else if(m.w < 0)
+                _d_PE(vertexes[va], vertexes[vb], vertexes[m.z], dis);
+            else
+                _d_PT(vertexes[va], vertexes[m.y], vertexes[m.z], vertexes[m.w], dis);
+            if(dis < gap_thresh2)
+                *flag = 1;
+        }
+    }
+    const int g_thread = idx - ncp;
+    if(g_thread >= 0 && g_thread < ngp)
+    {
+        const int gidx = (int)env_cp[g_thread];
+        if(gidx >= fem_offset)
+        {
+            const double dist = __GEIGEN__::__v_vec_dot(*g_normal, vertexes[gidx]) - *g_offset;
+            if(dist * dist < gap_thresh2)
+                *flag = 1;
+        }
+    }
 }
 
 __global__ void _checkGroundCloseVal(const double3* vertexes,
@@ -5450,7 +5574,7 @@ __global__ void _computeGroundEnergy_Reduction(double*        squeue,
         double  dist   = __GEIGEN__::__v_vec_dot(normal, vertexes[gidx]) - *g_offset;
         double  dist2  = dist * dist;
         // [d-floor fail-fast] clamp removed; buildCP() throws before d can collapse here.
-        temp = -(dist2 - dHat) * (dist2 - dHat) * log(dist2 / dHat);
+        temp = -(dist2 - dHat) * (dist2 - dHat) * log(dist2 / dHat) * _gd_kappa_scale(gidx);
         _penv_energy_accum(penv, p2g, gidx, ng, temp);
     }
 
@@ -6246,7 +6370,8 @@ __global__ void _getBendingEnergy_Reduction(double*        squeue,
                                             int            edgesNum,
                                             double         bendStiff,
                                             const double*  theta_p,
-                                            double* penv = nullptr, const int* p2g = nullptr, int ng = 0)
+                                            double* penv = nullptr, const int* p2g = nullptr, int ng = 0,
+                                            const double3* hinge_rest_info = nullptr)
 {
     int idof = blockIdx.x * blockDim.x;
     int idx  = threadIdx.x + idof;
@@ -6256,11 +6381,17 @@ __global__ void _getBendingEnergy_Reduction(double*        squeue,
     double                   temp = 0.0;
     if(idx < numbers)
     {
-        uint2   adj     = edge_adj_vertex[idx];
-        double3 rest_x0 = rest_vertexex[edges[idx].x];
-        double3 rest_x1 = rest_vertexex[edges[idx].y];
-        double  length  = __GEIGEN__::__norm(__GEIGEN__::__minus(rest_x0, rest_x1));
-        temp = __cal_bending_energy(vertexes, rest_vertexex, edges[idx], adj, length, bendStiff, theta_p ? theta_p[idx] : 0.0);
+        uint2  adj    = edge_adj_vertex[idx];
+        double length = 0.0;
+        if(!hinge_rest_info)
+        {
+            double3 rest_x0 = rest_vertexex[edges[idx].x];
+            double3 rest_x1 = rest_vertexex[edges[idx].y];
+            length          = __GEIGEN__::__norm(__GEIGEN__::__minus(rest_x0, rest_x1));
+        }
+        temp = __cal_bending_energy(
+            vertexes, rest_vertexex, edges[idx], adj, length, bendStiff,
+            theta_p ? theta_p[idx] : 0.0, hinge_rest_info, idx);
         _penv_energy_accum(penv, p2g, edges[idx].x, ng, temp);
     }
     //double temp = 0;
@@ -6599,7 +6730,7 @@ __global__ void _getBarrierEnergy_Reduction_3D(double*        squeue,
     if(idx < numbers)
     {
         temp = __cal_Barrier_energy(
-            vertexes, rest_vertexes, _collisionPair[idx], _Kappa, _dHat);
+            vertexes, rest_vertexes, _collisionPair[idx], _Kappa * _pair_kappa_scale(_collisionPair[idx]), _dHat);
         int v0 = _collisionPair[idx].x;
         if(v0 < 0) v0 = -v0 - 1;
         _penv_energy_accum(penv, p2g, v0, ng, temp);
@@ -7341,7 +7472,7 @@ __global__ void _calFrictionLastH_gd(const double3* _vertexes,
 
     // [decouple] per-group κ so env0's friction normal-force is batch-invariant (global Kappa is a
     // reduction over ALL envs ⇒ batch-dependent; friction Hessian ∝ λ exposes it even at zero sliding).
-    double Kp = (kappa_grp && p2g && p2g[gidx] >= 0) ? kappa_grp[p2g[gidx]] : Kappa;  /* [-1 guard] */
+    double Kp = (kappa_grp && p2g && p2g[gidx] >= 0) ? kappa_grp[p2g[gidx]] : (Kappa * _gd_kappa_scale(gidx));  /* [-1 guard] */
     lambda_lastH_gd[idx]        = -Kp * 2.0 * sqrt(dist2) * g_b;
     _collisionPair_last_gd[idx] = gidx;
 }
@@ -7370,6 +7501,8 @@ __global__ void _calFrictionLastH_DistAndTan(const double3*    _vertexes,
     double Kappa_eff = Kappa;
     if(kappa_grp && p2g)
     { int gv = (MMCVIDI.x >= 0) ? MMCVIDI.x : (-MMCVIDI.x - 1); if(gv >= 0) { int _gg = p2g[gv]; if(_gg >= 0) Kappa_eff = kappa_grp[_gg]; } }  /* [-1 guard] */
+    else if(g_body_kappa_desc.enabled)
+    { Kappa_eff *= _pair_kappa_scale(MMCVIDI); }
     if(MMCVIDI.x >= 0)
     {
         if(MMCVIDI.w >= 0)
@@ -7619,6 +7752,11 @@ void GIPC::FREE_DEVICE_MEM()
     }
 
     if(m_fixed_energy_graph_exec) { CUDA_SAFE_CALL(cudaGraphExecDestroy(m_fixed_energy_graph_exec)); m_fixed_energy_graph_exec = nullptr; }
+    if(m_fem_hess_graph_exec)     { CUDA_SAFE_CALL(cudaGraphExecDestroy(m_fem_hess_graph_exec));     m_fem_hess_graph_exec     = nullptr; }
+    if(m_fem_hess_capture_stream) { CUDA_SAFE_CALL(cudaStreamDestroy(m_fem_hess_capture_stream));    m_fem_hess_capture_stream = nullptr; }
+    if(m_d_fem_asm_offsets)       { CUDA_SAFE_CALL(cudaFree(m_d_fem_asm_offsets));                   m_d_fem_asm_offsets       = nullptr; }
+    if(m_h_fem_asm_offsets)       { CUDA_SAFE_CALL(cudaFreeHost(m_h_fem_asm_offsets));               m_h_fem_asm_offsets       = nullptr; }
+    m_fem_hess_key_valid = false;
     if(m_fixed_energy_start_ev)   { CUDA_SAFE_CALL(cudaEventDestroy(m_fixed_energy_start_ev));       m_fixed_energy_start_ev   = nullptr; }
     if(m_fixed_energy_done_ev)    { CUDA_SAFE_CALL(cudaEventDestroy(m_fixed_energy_done_ev));        m_fixed_energy_done_ev    = nullptr; }
     if(m_fixed_energy_stream)     { CUDA_SAFE_CALL(cudaStreamDestroy(m_fixed_energy_stream));        m_fixed_energy_stream     = nullptr; }
@@ -7634,6 +7772,16 @@ void GIPC::FREE_DEVICE_MEM()
     m_ls_trial_key_valid = false;
     if(m_mailbox_evt) { CUDA_SAFE_CALL(cudaEventDestroy(m_mailbox_evt)); m_mailbox_evt = nullptr; }
     if(m_h_mailbox)   { CUDA_SAFE_CALL(cudaFreeHost(m_h_mailbox));       m_h_mailbox   = nullptr; }
+    if(d_body_kappa_scale)    { CUDA_SAFE_CALL(cudaFree(d_body_kappa_scale));         d_body_kappa_scale    = nullptr; d_body_gd_kappa_scale = nullptr; }
+    if(d_body_kappa_role)     { CUDA_SAFE_CALL(cudaFree(d_body_kappa_role));          d_body_kappa_role     = nullptr; }
+    if(d_pair_kappa_table)    { CUDA_SAFE_CALL(cudaFree(d_pair_kappa_table));         d_pair_kappa_table    = nullptr; }
+    if(m_h_pinned_body_kappa) { CUDA_SAFE_CALL(cudaFreeHost(m_h_pinned_body_kappa));  m_h_pinned_body_kappa = nullptr; }
+    if(m_h_fem_gap_crush_flag){ CUDA_SAFE_CALL(cudaFreeHost(m_h_fem_gap_crush_flag)); m_h_fem_gap_crush_flag = nullptr; }
+    m_perbody_kappa_enabled = false;
+    m_auto_perbody_kappa    = false;
+    m_perbody_count         = 0;
+    m_fem_kappa_gap_floor   = 0.0;
+    syncBodyKappaDesc();
     pcg_data.FREE_DEVICE_MEM();
 
     bvh_e.FREE_DEVICE_MEM();
@@ -8393,7 +8541,8 @@ void GIPC::GroundCollisionDetect()
 void GIPC::computeSoftConstraintGradientAndHessian(double3*     _gradient,
                                                    int          global_hessian_fem_offset,
                                                    int          triplet_offset_override,
-                                                   cudaStream_t stream)
+                                                   cudaStream_t stream,
+                                                   const int*   d_global_offset)
 {
     int numbers = softNum;
     if(numbers < 1)
@@ -8421,7 +8570,8 @@ void GIPC::computeSoftConstraintGradientAndHessian(double3*     _gradient,
         m_d_stitch_rest_offset,
         m_d_stitch_abd_body_id,
         reinterpret_cast<const __GEIGEN__::Vector12*>(m_d_abd_body_q),
-        softNum);
+        softNum,
+        d_global_offset);
 }
 
 void GIPC::getTotalForce(double3* _gradient0, double3* _gradient1)
@@ -8545,11 +8695,14 @@ double2 GIPC::minMaxGroundDist()
 
 void GIPC::computeGroundGradient(double3* _gradient,
                                  double   mKappa,
-                                 bool     use_group_kappa)
+                                 bool     use_group_kappa,
+                                 bool     apply_body_kappa)
 {
     int numbers = h_gpNum;
     if(numbers < 1)
         return;
+    if(apply_body_kappa)
+        syncBodyKappaDesc();
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;  //
     _computeGroundGradient<<<blockNum, threadNum>>>(_vertexes,
@@ -8566,7 +8719,8 @@ void GIPC::computeGroundGradient(double3* _gradient,
                                                         : nullptr,
                                                     use_group_kappa && m_pergroup_kappa
                                                         ? m_d_p2g
-                                                        : nullptr);
+                                                        : nullptr,
+                                                    apply_body_kappa);
 }
 
 void GIPC::computeSoftConstraintGradient(double3* _gradient)
@@ -11547,7 +11701,7 @@ __global__ void _exportGroundContactForces(const double3*   _vertexes,
     // [d-floor fail-fast] clamp removed; buildCP() throws before d can collapse here.
     double t      = dis - dHat;
     double g_b    = t * log(dis / dHat) * -2.0 - (t * t) / dis;
-    double lambda = -Kappa * 2.0 * sqrt(dis) * g_b;
+    double lambda = -(Kappa * _gd_kappa_scale(gidx)) * 2.0 * sqrt(dis) * g_b;
     double c      = lambda / (dt * dt);
     out_force[base + idx] = make_double3(c * nrm.x, c * nrm.y, c * nrm.z);
     out_pair[base + idx]  = make_int2(_point_body_id[gidx], -1);
@@ -11590,11 +11744,14 @@ int GIPC::exportContacts(int2* out_pair, double3* out_force)
 void GIPC::calBarrierGradient(double3* _gradient, double mKappa,
                               int2* ec_pair, double3* ec_force,
                               const int* ec_pbid, double ec_inv_dt2,
-                              bool use_group_kappa)
+                              bool use_group_kappa,
+                              bool apply_body_kappa)
 {
     int numbers = h_cpNum[0];
     if(numbers < 1)
         return;
+    if(apply_body_kappa)
+        syncBodyKappaDesc();
     const unsigned int threadNum = 256;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
 
@@ -11603,7 +11760,8 @@ void GIPC::calBarrierGradient(double3* _gradient, double mKappa,
         _vertexes, _rest_vertexes, _collisonPairs, _gradient, dHat, mKappa, numbers,
         use_group_kappa && m_pergroup_kappa ? m_kappa_group : nullptr,
         use_group_kappa && m_pergroup_kappa ? m_d_p2g : nullptr,
-        ec_pair, ec_force, ec_pbid, ec_inv_dt2);
+        ec_pair, ec_force, ec_pbid, ec_inv_dt2,
+        apply_body_kappa);
 }
 
 void GIPC::calFrictionGradient(double3* _gradient, device_TetraData& TetMesh)
@@ -11674,7 +11832,8 @@ void calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInverses,
                                     double                  IPC_dt,
                                     int global_hessian_fem_offset,
                                     const int*              tet_to_abd_body /* nullable, indexed in GLOBAL tet space */,
-                                    cudaStream_t            stream = 0)
+                                    cudaStream_t            stream          = 0,
+                                    const int*              d_global_offset = nullptr)
 {
     int numbers = tetrahedraNum_FEM;
     if(numbers < 1)
@@ -11699,7 +11858,8 @@ void calculate_fem_gradient_hessian(__GEIGEN__::Matrix3x3d* DmInverses,
         col_ids,
         IPC_dt,
         global_hessian_fem_offset,
-        tet_to_abd_body ? tet_to_abd_body + tetrahedraNum_ABD : nullptr);
+        tet_to_abd_body ? tet_to_abd_body + tetrahedraNum_ABD : nullptr,
+        d_global_offset);
 }
 
 void calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* triDmInverses,
@@ -11717,7 +11877,8 @@ void calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* triDmInvers
                                              int*             col_ids,
                                              double           IPC_dt,
                                              int global_hessian_fem_offset,
-                                             cudaStream_t     stream = 0)
+                                             cudaStream_t     stream          = 0,
+                                             const int*       d_global_offset = nullptr)
 {
     int numbers = triangleNum;
     if(numbers < 1)
@@ -11738,7 +11899,8 @@ void calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* triDmInvers
                                                                       row_ids,
                                                                       col_ids,
                                                                       strainRate,
-                                                                      global_hessian_fem_offset);
+                                                                      global_hessian_fem_offset,
+                                                                      d_global_offset);
 }
 
 
@@ -11798,12 +11960,15 @@ void calculate_bending_gradient_hessian(const double3*   vertexes,
                                         double           IPC_dt,
                                         int global_hessian_fem_offset,
                                         const double*    theta_p,
-                                        cudaStream_t     stream = 0)
+                                        cudaStream_t     stream          = 0,
+                                        const double3*   hinge_rest_info = nullptr,
+                                        const int*       d_global_offset = nullptr)
 {
     int numbers = edgeNum;
     if(numbers < 1)
         return;
-    const unsigned int threadNum = default_threads;
+    // 1 warp (32 threads) per block matches the 32x126-double static SMEM workspace (31.5 KB, 0 stack spill)
+    const unsigned int threadNum = 32;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
     _calculate_bending_gradient_hessian<<<blockNum, threadNum, 0, stream>>>(vertexes,
                                                                  rest_vertexes,
@@ -11818,7 +11983,9 @@ void calculate_bending_gradient_hessian(const double3*   vertexes,
                                                                  col_ids,
                                                                  IPC_dt,
                                                                  global_hessian_fem_offset,
-                                                                 theta_p);
+                                                                 theta_p,
+                                                                 hinge_rest_info,
+                                                                 d_global_offset);
 }
 
 
@@ -11837,7 +12004,8 @@ void calculate_quad_bending_gradient_hessian(const double3* vertexes,
                                              int*             col_ids,
                                              double           IPC_dt,
                                              int global_hessian_fem_offset,
-                                             cudaStream_t     stream = 0)
+                                             cudaStream_t     stream          = 0,
+                                             const int*       d_global_offset = nullptr)
 {
     int numbers = edgeNum;
     if(numbers < 1)
@@ -11857,7 +12025,8 @@ void calculate_quad_bending_gradient_hessian(const double3* vertexes,
                                                                       row_ids,
                                                                       col_ids,
                                                                       IPC_dt,
-                                                                      global_hessian_fem_offset);
+                                                                      global_hessian_fem_offset,
+                                                                      d_global_offset);
 }
 #endif
 
@@ -12545,6 +12714,171 @@ void GIPC::upperBoundKappa(double& kappa)
 }
 
 
+void GIPC::syncBodyKappaDesc()
+{
+    BodyKappaConstDesc desc{};
+    if(m_perbody_kappa_enabled && d_body_kappa_scale && _point_body_id && m_perbody_count > 0
+       && !m_pergroup_kappa)
+    {
+        desc.point_body_id = _point_body_id;
+        desc.body_scale    = d_body_kappa_scale;
+        desc.body_gd_scale = d_body_gd_kappa_scale;
+        desc.body_role     = d_body_kappa_role;
+        desc.pair_table    = d_pair_kappa_table;
+        desc.n_bodies      = m_perbody_count;
+        desc.enabled       = 1;
+    }
+    CUDA_SAFE_CALL(gipc_to_symbol_cached(g_body_kappa_desc, &desc, sizeof(BodyKappaConstDesc)));
+}
+
+void GIPC::setupPerBodyKappa(int                                n_bodies,
+                             const std::vector<double>&         body_mean_mass,
+                             const std::vector<int>&            body_role,
+                             const std::vector<double>&         user_body_kappa,
+                             const std::vector<double>&         user_body_gd_kappa,
+                             const std::vector<PairKappaEntry>& user_pair_kappa,
+                             bool                               has_user_override)
+{
+    if(d_body_kappa_scale)    { CUDA_SAFE_CALL(cudaFree(d_body_kappa_scale));        d_body_kappa_scale    = nullptr; d_body_gd_kappa_scale = nullptr; }
+    if(d_body_kappa_role)     { CUDA_SAFE_CALL(cudaFree(d_body_kappa_role));         d_body_kappa_role     = nullptr; }
+    if(d_pair_kappa_table)    { CUDA_SAFE_CALL(cudaFree(d_pair_kappa_table));        d_pair_kappa_table    = nullptr; }
+    if(m_h_pinned_body_kappa) { CUDA_SAFE_CALL(cudaFreeHost(m_h_pinned_body_kappa)); m_h_pinned_body_kappa = nullptr; }
+    m_perbody_kappa_enabled = false;
+    m_auto_perbody_kappa    = false;
+    m_perbody_count         = 0;
+    m_fem_kappa_gap_floor   = 0.0;
+
+    static const bool s_no_perbody = [] {
+        const char* e = getenv("STIFF_NO_PERBODY_KAPPA");
+        return e && e[0] && e[0] != '0';
+    }();
+    if(n_bodies <= 0 || m_liquid != nullptr || m_pergroup_kappa || !_point_body_id)
+    {
+        syncBodyKappaDesc();
+        return;
+    }
+
+    bool has_hetero_fem = false;
+    bool has_abd        = false;
+    for(int b = 0; b < n_bodies; ++b)
+    {
+        if(body_role[b] != 2)
+            has_abd = true;
+    }
+    if(m_perbody_kappa_cfg && !s_no_perbody && meanMass > 0.0 && has_abd)
+    {
+        for(int b = 0; b < n_bodies; ++b)
+        {
+            if(body_role[b] == 2 && body_mean_mass[b] > 0.0 && body_mean_mass[b] < 0.5 * meanMass)
+            {
+                has_hetero_fem = true;
+                break;
+            }
+        }
+    }
+
+    if(!has_user_override && !has_hetero_fem)
+    {
+        syncBodyKappaDesc();
+        return;
+    }
+
+    m_perbody_count         = n_bodies;
+    m_h_body_mean_mass      = body_mean_mass;
+    m_h_body_kappa_role     = body_role;
+    m_h_user_body_kappa     = user_body_kappa;
+    m_h_user_body_gd_kappa  = user_body_gd_kappa;
+    m_auto_perbody_kappa    = has_hetero_fem;
+    m_perbody_kappa_enabled = true;
+
+    CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_pinned_body_kappa,
+                                 (size_t)(2 * n_bodies) * sizeof(double),
+                                 cudaHostAllocDefault));
+    CUDA_SAFE_CALL(cudaMalloc((void**)&d_body_kappa_scale,
+                              (size_t)(2 * n_bodies) * sizeof(double)));
+    d_body_gd_kappa_scale = d_body_kappa_scale + n_bodies;
+
+    CUDA_SAFE_CALL(cudaMalloc((void**)&d_body_kappa_role, (size_t)n_bodies * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMemcpy(d_body_kappa_role, m_h_body_kappa_role.data(),
+                              (size_t)n_bodies * sizeof(int), cudaMemcpyHostToDevice));
+
+    if(!user_pair_kappa.empty())
+    {
+        std::vector<double> h_pt((size_t)n_bodies * (size_t)n_bodies, -1.0);
+        for(const auto& e : user_pair_kappa)
+        {
+            if(e.body_a >= 0 && e.body_a < n_bodies && e.body_b >= 0 && e.body_b < n_bodies && e.scale > 0.0)
+            {
+                h_pt[(size_t)e.body_a * n_bodies + e.body_b] = e.scale;
+                h_pt[(size_t)e.body_b * n_bodies + e.body_a] = e.scale;
+            }
+        }
+        CUDA_SAFE_CALL(cudaMalloc((void**)&d_pair_kappa_table,
+                                  (size_t)n_bodies * (size_t)n_bodies * sizeof(double)));
+        CUDA_SAFE_CALL(cudaMemcpy(d_pair_kappa_table, h_pt.data(),
+                                  (size_t)n_bodies * (size_t)n_bodies * sizeof(double),
+                                  cudaMemcpyHostToDevice));
+    }
+
+    for(int b = 0; b < n_bodies; ++b)
+    {
+        double auto_s = 1.0;
+        if(m_auto_perbody_kappa && m_h_body_kappa_role[b] == 2 && meanMass > 0.0)
+            auto_s = std::clamp(m_h_body_mean_mass[b] / meanMass, 0.01, 1.0);
+        const double us  = m_h_user_body_kappa[b];
+        const double ugd = m_h_user_body_gd_kappa[b];
+        m_h_pinned_body_kappa[b]            = auto_s * us;
+        m_h_pinned_body_kappa[n_bodies + b] = (ugd >= 0.0) ? (auto_s * ugd) : (auto_s * us);
+    }
+    CUDA_SAFE_CALL(cudaMemcpy(d_body_kappa_scale, m_h_pinned_body_kappa,
+                              (size_t)(2 * n_bodies) * sizeof(double), cudaMemcpyHostToDevice));
+    syncBodyKappaDesc();
+}
+
+void GIPC::updatePerBodyKappaScales(double fem_grad_kappa)
+{
+    if(!m_perbody_kappa_enabled || !d_body_kappa_scale || !m_h_pinned_body_kappa
+       || m_perbody_count <= 0 || Kappa <= 0.0 || m_pergroup_kappa)
+        return;
+    double sug_global = 0.0;
+    suggestKappa(sug_global);
+    double max_global = 1e300;
+    upperBoundKappa(max_global);
+
+    static const double s_auto_min = [] {
+        const char* e = getenv("STIFF_AUTO_FEM_KAPPA_MIN");
+        return (e && e[0]) ? std::clamp(atof(e), 1e-4, 1.0) : 0.02;
+    }();
+    for(int b = 0; b < m_perbody_count; ++b)
+    {
+        double auto_s = 1.0;
+        if(m_auto_perbody_kappa && m_h_body_kappa_role[b] == 2 && meanMass > 0.0)
+        {
+            const double mass_ratio = std::clamp(m_h_body_mean_mass[b] / meanMass, s_auto_min, 1.0);
+            if(mass_ratio < 0.5)
+            {
+                const double sug_b  = sug_global * mass_ratio;
+                const double max_b  = std::min(Kappa, max_global * mass_ratio);
+                const double lo_b   = std::min(sug_b, Kappa);
+                const double hi_b   = std::max(lo_b, max_b);
+                double       targ_b = std::max({fem_grad_kappa, sug_b, m_fem_kappa_gap_floor});
+                targ_b              = std::clamp(targ_b, lo_b, hi_b);
+                auto_s              = std::clamp(targ_b / Kappa, s_auto_min, 1.0);
+            }
+        }
+        const double us  = m_h_user_body_kappa[b];
+        const double ugd = m_h_user_body_gd_kappa[b];
+        m_h_pinned_body_kappa[b]                   = auto_s * us;
+        m_h_pinned_body_kappa[m_perbody_count + b] = (ugd >= 0.0) ? (auto_s * ugd) : (auto_s * us);
+    }
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d_body_kappa_scale,
+                                   m_h_pinned_body_kappa,
+                                   (size_t)(2 * m_perbody_count) * sizeof(double),
+                                   cudaMemcpyHostToDevice,
+                                   cudaStreamPerThread));
+    syncBodyKappaDesc();
+}
+
 void GIPC::initKappa(device_TetraData& TetMesh)
 {
     // [batch-size fix] IPC_Solver calls initKappa() BEFORE the first computeGradientAndHessian(),
@@ -12573,7 +12907,8 @@ void GIPC::initKappa(device_TetraData& TetMesh)
         CUDA_SAFE_CALL(cudaMemset(m_d_close_grp, 0, NG * sizeof(int)));
         printf("[pergroup-kappa] enabled (early, in initKappa) NG=%d\n", NG);
     }
-    bool perenv_kappa_filled = false;   // [decouple] set when per-env κ replaces the stub broadcast
+    bool   perenv_kappa_filled = false;   // [decouple] set when per-env κ replaces the stub broadcast
+    double fem_grad_kappa_last = 0.0;
     if(h_cpNum[0] > 0 || h_gpNum > 0)
     {
         static const bool s_det_grad_k =
@@ -12589,31 +12924,34 @@ void GIPC::initKappa(device_TetraData& TetMesh)
         if(tetrahedraNum > 0 || softNum > 0)
         {
             zeroBinnedGrad();
-            calculate_fem_gradient(TetMesh.DmInverses,
-                                   TetMesh.vertexes,
-                                   TetMesh.tetrahedras,
-                                   TetMesh.volum,
-                                   _GE,
-                                   tetrahedraNum,
-                                   TetMesh.lengthRate,
-                                   TetMesh.volumeRate,
-                                   IPC_dt);
+            if(tetrahedraNum > 0)
+            {
+                calculate_fem_gradient(TetMesh.DmInverses,
+                                       TetMesh.vertexes,
+                                       TetMesh.tetrahedras,
+                                       TetMesh.volum,
+                                       _GE,
+                                       tetrahedraNum,
+                                       TetMesh.lengthRate,
+                                       TetMesh.volumeRate,
+                                       IPC_dt);
+            }
             computeSoftConstraintGradient(_GE);
             combineBinnedGrad(_GE);
         }
         if(s_det_grad_k)
         {
             zeroBinnedGrad();
-            computeGroundGradient(_gc, 1.0, false);
-            calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false);
+            computeGroundGradient(_gc, 1.0, false, false);
+            calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false, false);
             combineBinnedGrad(_gc);
         }
         else
         {
             set_binned_on(0);
             set_det_reduce(0);
-            computeGroundGradient(_gc, 1.0, false);
-            calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false);
+            computeGroundGradient(_gc, 1.0, false, false);
+            calBarrierGradient(_gc, 1.0, nullptr, nullptr, nullptr, 0.0, false, false);
         }
 
         int fem_offset = abd_fem_count_info.fem_point_offset;
@@ -12645,6 +12983,8 @@ void GIPC::initKappa(device_TetraData& TetMesh)
                 gsum   = m_h_mailbox->scalars_d[0];
                 gsnorm = m_h_mailbox->scalars_d[1];
             }
+            if(gsnorm > 0.0 && -gsum > 0.0)
+                fem_grad_kappa_last = -gsum / gsnorm;
         }
 
         double abd_gsum   = 0.0;
@@ -12785,6 +13125,10 @@ void GIPC::initKappa(device_TetraData& TetMesh)
         if((int)h_kappa_group.size() < NG) h_kappa_group.resize(NG, Kappa);
         for(int g = 0; g < NG; g++) h_kappa_group[g] = Kappa;
         CUDA_SAFE_CALL(cudaMemcpy(m_kappa_group, h_kappa_group.data(), NG * sizeof(double), cudaMemcpyHostToDevice));
+    }
+    if(m_perbody_kappa_enabled && !m_pergroup_kappa)
+    {
+        updatePerBodyKappaScales(fem_grad_kappa_last);
     }
     //printf("Kappa ====== %f\n", Kappa);
     if(getenv("STIFF_SEED_DIAG"))
@@ -13480,6 +13824,12 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         int cur_fem_off = fem_triplet_start;
         if(fem_nonliq_triplets > 0)
         {
+            if(launchFemHessGraph(TetMesh, shape_grads, fem_triplet_start, fem_global_hessian_index_offset, m_aux_stream))
+            {
+                cur_fem_off += fem_nonliq_triplets;
+            }
+            else
+            {
             zeroBinnedGrad(m_aux_stream);
             calculate_fem_gradient_hessian(TetMesh.DmInverses,
                                            TetMesh.vertexes,
@@ -13535,7 +13885,8 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                                                    IPC_dt,
                                                    fem_global_hessian_index_offset,
                                                    TetMesh.bend_theta_p,
-                                                   m_aux_stream);
+                                                   m_aux_stream,
+                                                   TetMesh.d_hinge_rest_info);
             }
             cur_fem_off += tri_edge_num * 10;
             calculate_triangle_fem_gradient_hessian(TetMesh.triDmInverses,
@@ -13559,6 +13910,7 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                 shape_grads, fem_global_hessian_index_offset, cur_fem_off, m_aux_stream);
             combineBinnedGrad(shape_grads, m_aux_stream);
             cur_fem_off += softNum;
+            }
         }
         CUDA_SAFE_CALL(cudaEventRecord(m_aux_done_event, m_aux_stream));
 
@@ -13635,6 +13987,19 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
 
         gipc::Timer timer{"cal_fem_gradient_hessian"};
         fem_triplet_start = gipc_global_triplet.global_triplet_offset;
+        if(fem_nonliq_triplets > 0 && m_liquid == nullptr
+           && !getenv("STIFF_SHAPE_STAGE") && !getenv("STIFF_XENV") && !getenv("STIFF_KSUM")
+           && launchFemHessGraph(TetMesh, shape_grads, fem_triplet_start, fem_global_hessian_index_offset, cudaStreamPerThread))
+        {
+            gipc_global_triplet.global_triplet_offset += fem_nonliq_triplets;
+            fem_triplet_num = fem_nonliq_triplets;
+        }
+        else if(fem_nonliq_triplets == 0 && m_liquid == nullptr && !getenv("STIFF_SHAPE_STAGE") && !getenv("STIFF_XENV"))
+        {
+            fem_triplet_num = 0;
+        }
+        else
+        {
         zeroBinnedGrad();
         calculate_fem_gradient_hessian(TetMesh.DmInverses,
                                        TetMesh.vertexes,
@@ -13688,7 +14053,9 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                                                gipc_global_triplet.block_col_indices(),
                                                IPC_dt,
                                                fem_global_hessian_index_offset,
-                                               TetMesh.bend_theta_p);
+                                               TetMesh.bend_theta_p,
+                                               0,
+                                               TetMesh.d_hinge_rest_info);
         }
         gipc_global_triplet.global_triplet_offset += tri_edge_num * 10;
 
@@ -13752,6 +14119,7 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         gipc_global_triplet.global_triplet_offset += softNum;
         KSEG("seg_end_soft")
         fem_triplet_num = gipc_global_triplet.global_triplet_offset - fem_triplet_start;
+        }
     }
     {
 
@@ -14302,7 +14670,9 @@ double GIPC::Energy_Add_Reduction_Algorithm(int type, device_TetraData& TetMesh)
                     TetMesh.tri_edge_adj_vertex,
                     numbers,
                     bendStiff,
-                    TetMesh.bend_theta_p);
+                    TetMesh.bend_theta_p,
+                    nullptr, nullptr, 0,
+                    TetMesh.d_hinge_rest_info);
             }
             break;
     }
@@ -14458,7 +14828,7 @@ void GIPC::Energy_Add_Reduction_Algorithm_DeviceOut(int               type,
                 _getBendingEnergy_Reduction<<<blockNum, threadNum, sharedMsize, stream>>>(
                     queue, TetMesh.vertexes, TetMesh.rest_vertexes, TetMesh.tri_edges,
                     TetMesh.tri_edge_adj_vertex, numbers, bendStiff, TetMesh.bend_theta_p,
-                    pe, pe ? p2g : nullptr, ng);
+                    pe, pe ? p2g : nullptr, ng, TetMesh.d_hinge_rest_info);
             }
             break;
     }
@@ -14633,6 +15003,195 @@ bool GIPC::launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream
     return true;
 }
 
+bool GIPC::launchFemHessGraph(device_TetraData& TetMesh,
+                              double3*          shape_grads,
+                              int               fem_triplet_start,
+                              int               fem_global_hessian_index_offset,
+                              cudaStream_t      stream)
+{
+    static const bool s_no_fem_hess_graph = [] {
+        const char* e = getenv("STIFF_NO_FEM_HESS_GRAPH");
+        return (e && e[0] && e[0] != '0')
+            || getenv("STIFF_SPMV_DET") != nullptr
+            || getenv("STIFF_DIAG_BINNED_GRAD") != nullptr
+            || getenv("STIFF_KSUM") != nullptr;
+    }();
+    const int fem_nonliq_triplets =
+        abd_fem_count_info.fem_tet_num * 10 + tri_edge_num * 10 + triangleNum * 6 + softNum;
+    if(s_no_fem_hess_graph || m_liquid != nullptr || fem_nonliq_triplets <= 0)
+        return false;
+
+    if(!m_h_fem_asm_offsets)
+    {
+        CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_fem_asm_offsets, 4 * sizeof(int), cudaHostAllocDefault));
+        CUDA_SAFE_CALL(cudaMalloc((void**)&m_d_fem_asm_offsets, 4 * sizeof(int)));
+    }
+    int cur_off = fem_triplet_start;
+    m_h_fem_asm_offsets[0] = cur_off;
+    cur_off += abd_fem_count_info.fem_tet_num * 10;
+    m_h_fem_asm_offsets[1] = cur_off;
+    cur_off += tri_edge_num * 10;
+    m_h_fem_asm_offsets[2] = cur_off;
+    cur_off += triangleNum * 6;
+    m_h_fem_asm_offsets[3] = cur_off;
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        m_d_fem_asm_offsets, m_h_fem_asm_offsets, 4 * sizeof(int), cudaMemcpyHostToDevice, stream));
+
+    FemHessGraphKey key{};
+    std::memset(&key, 0, sizeof(key));
+    key.vertexes      = TetMesh.vertexes;
+    key.rest_vertexes = TetMesh.rest_vertexes;
+    key.shape_grads   = shape_grads;
+    key.trip_vals     = gipc_global_triplet.block_values();
+    key.trip_rows     = gipc_global_triplet.block_row_indices();
+    key.trip_cols     = gipc_global_triplet.block_col_indices();
+    key.dm_inv        = TetMesh.DmInverses;
+    key.tets          = TetMesh.tetrahedras;
+    key.tri_dm_inv    = TetMesh.triDmInverses;
+    key.tris          = TetMesh.triangles;
+    key.edges         = TetMesh.tri_edges;
+    key.quad_Q        = TetMesh.quad_bending_Q;
+    key.hinge_rest    = TetMesh.d_hinge_rest_info;
+    key.theta_p       = TetMesh.bend_theta_p;
+    key.target_v      = targetVert;
+    key.target_i      = targetInd;
+    key.stitch_pv     = m_d_stitch_paired_vertex;
+    key.abd_q         = m_d_abd_body_q;
+    key.grad_binned   = g_grad_binned;
+    key.counts[0]     = (int)vertexNum;
+    key.counts[1]     = (int)abd_fem_count_info.fem_tet_num;
+    key.counts[2]     = (int)abd_fem_count_info.abd_tet_num;
+    key.counts[3]     = (int)tri_edge_num;
+    key.counts[4]     = (int)triangleNum;
+    key.counts[5]     = (int)softNum;
+    key.counts[6]     = fem_global_hessian_index_offset;
+    key.counts[7]     = use_dihedral_bending ? 1 : 0;
+    key.params[0]     = IPC_dt;
+    key.params[1]     = bendStiff;
+    key.params[2]     = stretchStiff;
+    key.params[3]     = shearStiff;
+    key.params[4]     = strainRate;
+    key.params[5]     = softMotionRate;
+    key.params[6]     = animation_fullRate;
+    key.params[7]     = bend_phys_scale;
+
+    if(!m_fem_hess_capture_stream)
+        CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_fem_hess_capture_stream, cudaStreamNonBlocking));
+
+    if(!m_fem_hess_graph_exec || !m_fem_hess_key_valid || !(key == m_fem_hess_key))
+    {
+        if(m_fem_hess_graph_exec)
+        {
+            CUDA_SAFE_CALL(cudaGraphExecDestroy(m_fem_hess_graph_exec));
+            m_fem_hess_graph_exec = nullptr;
+        }
+        cudaGraph_t graph = nullptr;
+        cudaError_t err   = cudaStreamBeginCapture(m_fem_hess_capture_stream, cudaStreamCaptureModeThreadLocal);
+        if(err != cudaSuccess)
+            return false;
+
+        zeroBinnedGrad(m_fem_hess_capture_stream);
+        calculate_fem_gradient_hessian(TetMesh.DmInverses,
+                                       TetMesh.vertexes,
+                                       TetMesh.tetrahedras,
+                                       TetMesh.volum,
+                                       shape_grads,
+                                       abd_fem_count_info.fem_tet_num,
+                                       abd_fem_count_info.abd_tet_num,
+                                       TetMesh.lengthRate,
+                                       TetMesh.volumeRate,
+                                       0,
+                                       gipc_global_triplet.block_values(),
+                                       gipc_global_triplet.block_row_indices(),
+                                       gipc_global_triplet.block_col_indices(),
+                                       IPC_dt,
+                                       fem_global_hessian_index_offset,
+                                       TetMesh.d_tet_to_abd_body,
+                                       m_fem_hess_capture_stream,
+                                       m_d_fem_asm_offsets + 0);
+#ifdef USE_QUADRATIC_BENDING
+        if(!use_dihedral_bending && TetMesh.quad_bending_Q != nullptr)
+        {
+            calculate_quad_bending_gradient_hessian(TetMesh.vertexes,
+                                                    TetMesh.rest_vertexes,
+                                                    TetMesh.tri_edges,
+                                                    TetMesh.tri_edge_adj_vertex,
+                                                    TetMesh.quad_bending_Q,
+                                                    shape_grads,
+                                                    tri_edge_num,
+                                                    bendStiff,
+                                                    0,
+                                                    gipc_global_triplet.block_values(),
+                                                    gipc_global_triplet.block_row_indices(),
+                                                    gipc_global_triplet.block_col_indices(),
+                                                    IPC_dt,
+                                                    fem_global_hessian_index_offset,
+                                                    m_fem_hess_capture_stream,
+                                                    m_d_fem_asm_offsets + 1);
+        }
+        else
+#endif
+        {
+            calculate_bending_gradient_hessian(TetMesh.vertexes,
+                                               TetMesh.rest_vertexes,
+                                               TetMesh.tri_edges,
+                                               TetMesh.tri_edge_adj_vertex,
+                                               shape_grads,
+                                               tri_edge_num,
+                                               bendStiff,
+                                               0,
+                                               gipc_global_triplet.block_values(),
+                                               gipc_global_triplet.block_row_indices(),
+                                               gipc_global_triplet.block_col_indices(),
+                                               IPC_dt,
+                                               fem_global_hessian_index_offset,
+                                               TetMesh.bend_theta_p,
+                                               m_fem_hess_capture_stream,
+                                               TetMesh.d_hinge_rest_info,
+                                               m_d_fem_asm_offsets + 1);
+        }
+        calculate_triangle_fem_gradient_hessian(TetMesh.triDmInverses,
+                                                TetMesh.vertexes,
+                                                TetMesh.triangles,
+                                                TetMesh.area,
+                                                shape_grads,
+                                                triangleNum,
+                                                stretchStiff,
+                                                shearStiff,
+                                                strainRate,
+                                                0,
+                                                gipc_global_triplet.block_values(),
+                                                gipc_global_triplet.block_row_indices(),
+                                                gipc_global_triplet.block_col_indices(),
+                                                IPC_dt,
+                                                fem_global_hessian_index_offset,
+                                                m_fem_hess_capture_stream,
+                                                m_d_fem_asm_offsets + 2);
+        computeSoftConstraintGradientAndHessian(
+            shape_grads, fem_global_hessian_index_offset, 0, m_fem_hess_capture_stream, m_d_fem_asm_offsets + 3);
+        combineBinnedGrad(shape_grads, m_fem_hess_capture_stream);
+
+        err = cudaStreamEndCapture(m_fem_hess_capture_stream, &graph);
+        if(err != cudaSuccess || !graph)
+        {
+            if(graph) cudaGraphDestroy(graph);
+            return false;
+        }
+        err = cudaGraphInstantiate(&m_fem_hess_graph_exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if(err != cudaSuccess || !m_fem_hess_graph_exec)
+        {
+            m_fem_hess_graph_exec = nullptr;
+            return false;
+        }
+        m_fem_hess_key       = key;
+        m_fem_hess_key_valid = true;
+    }
+
+    CUDA_SAFE_CALL(cudaGraphLaunch(m_fem_hess_graph_exec, stream));
+    return true;
+}
+
 // [v0.9.5 outer-graph] Single-sync fused line-search trial kernels & CUDA Graph.
 // Eliminates per-trial kernel launches (~15), memsets (~5), stream events (~4),
 // and the mid-trial host sync between filterCPFromSuperset and energy evaluation.
@@ -14802,7 +15361,8 @@ __global__ void _getBarrierEnergy_dev(double*         out_slot,
     const int    stride = gridDim.x * blockDim.x;
     double       acc    = 0.0;
     for(int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride)
-        acc += __cal_Barrier_energy(vertexes, rest_vertexes, collisionPair[idx], kappa, dHat);
+        acc += __cal_Barrier_energy(
+            vertexes, rest_vertexes, collisionPair[idx], kappa * _pair_kappa_scale(collisionPair[idx]), dHat);
     _block_sum_atomic_add(acc, out_slot);
 }
 
@@ -14832,7 +15392,7 @@ __global__ void _computeGroundEnergy_dev(double*         out_slot,
         const int    gidx  = env_pair[idx];
         const double dist  = __GEIGEN__::__v_vec_dot(normal, vertexes[gidx]) - goff;
         const double dist2 = dist * dist;
-        acc += -(dist2 - dHat) * (dist2 - dHat) * log(dist2 / dHat);
+        acc += -(dist2 - dHat) * (dist2 - dHat) * log(dist2 / dHat) * _gd_kappa_scale(gidx);
     }
     _block_sum_atomic_add(acc, out_slot);
 }
@@ -15094,6 +15654,9 @@ bool GIPC::runFusedLsTrial(device_TetraData& TetMesh,
     key.lambda_last_gd     = lambda_lastH_scalar_gd;
     key.vert_mu            = d_vert_mu;
     key.vert_mu_gd         = d_vert_mu_gd;
+    key.body_kappa_scale   = m_perbody_kappa_enabled ? d_body_kappa_scale : nullptr;
+    key.pair_kappa_table   = m_perbody_kappa_enabled ? d_pair_kappa_table : nullptr;
+    syncBodyKappaDesc();
     key.point_body_id      = _point_body_id;
     key.ground_skip_body   = _ground_skip_body;
     key.surf_vert_num      = (int)surf_vertexNum;
@@ -19033,6 +19596,7 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
     }
 
     TetMesh.update_soft_constraint_target_position(total_Frames + 1, IPC_dt);
+    syncBodyKappaDesc();
     upperBoundKappa(Kappa);
     if(Kappa < 1e-16)
     {
@@ -19131,6 +19695,26 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
         }
     }
 
+    bool check_fem_gap_guard = false;
+    if(m_perbody_kappa_enabled && m_auto_perbody_kappa && !m_pergroup_kappa
+       && dHat > 0.0 && (h_cpNum[0] > 0 || h_gpNum > 0))
+    {
+        if(!m_h_fem_gap_crush_flag)
+            CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_fem_gap_crush_flag, sizeof(int), cudaHostAllocMapped));
+        int* d_fem_flag = nullptr;
+        CUDA_SAFE_CALL(cudaHostGetDevicePointer((void**)&d_fem_flag, m_h_fem_gap_crush_flag, 0));
+        CUDA_SAFE_CALL(cudaMemsetAsync(d_fem_flag, 0, sizeof(int)));
+        const double fem_gap_thresh2 = 0.02 * 0.02 * dHat;
+        const int    total_c         = (int)h_cpNum[0] + (int)h_gpNum;
+        const int    bnum            = (total_c + (int)default_threads - 1) / (int)default_threads;
+        _checkFemContactGapCrush_k<<<bnum, default_threads>>>(
+            TetMesh.vertexes, _collisonPairs, (int)h_cpNum[0],
+            _environment_collisionPair, (int)h_gpNum,
+            _groundOffset, _groundNormal,
+            abd_fem_count_info.fem_point_offset, fem_gap_thresh2, d_fem_flag);
+        check_fem_gap_guard = true;
+    }
+
     CUDA_SAFE_CALL(cudaEventRecord(m_frame_end_ev));
     // Engine.step remains synchronous, but only waits for this PTDS chain.
     CUDA_SAFE_CALL(cudaEventSynchronize(m_frame_end_ev));
@@ -19142,6 +19726,13 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
         if(next_floor > gap_kappa_max) next_floor = gap_kappa_max;
         m_kappa_gap_floor = next_floor;
         if(Kappa < m_kappa_gap_floor) Kappa = m_kappa_gap_floor;
+    }
+    if(check_fem_gap_guard && m_h_fem_gap_crush_flag && *m_h_fem_gap_crush_flag != 0)
+    {
+        double sug_global = 0.0;
+        suggestKappa(sug_global);
+        double cur_floor      = (m_fem_kappa_gap_floor > 0.0) ? m_fem_kappa_gap_floor : (0.05 * sug_global);
+        m_fem_kappa_gap_floor = std::min(Kappa, cur_floor * 4.0);
     }
     float tttime = 0.0f;
     CUDA_SAFE_CALL(cudaEventElapsedTime(&tttime, m_frame_start_ev, m_frame_end_ev));

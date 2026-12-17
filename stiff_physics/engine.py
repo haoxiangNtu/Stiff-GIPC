@@ -303,6 +303,7 @@ class Config:
         # every contact. Pin it to keep kappa fixed across mesh changes (the
         # engine prints the computed and the mass-bearing means at log level 1).
         kappa_mean_mass: float = 0.0,
+        per_body_kappa: bool = True,
         # 1e-6 (was 1e-4, inherited from upstream, never tuned): with absolute-dhat
         # kappa (correct contact stiffness) loose PCG directions explode Newton
         # counts (measured 1407 vs 507 total Newton over 30f at 1e-4 vs 1e-6 on the
@@ -393,6 +394,8 @@ class Config:
             self._cfg.newton_velocity_tol = newton_velocity_tol
         if hasattr(self._cfg, "kappa_mean_mass"):
             self._cfg.kappa_mean_mass = kappa_mean_mass
+        if hasattr(self._cfg, "per_body_kappa"):
+            self._cfg.per_body_kappa = bool(per_body_kappa)
         self._cfg.pcg_tol = pcg_tol
         self._cfg.relative_dhat = relative_dhat
         # absolute_dhat>0 makes dHat = absolute_dhat^2 (fixed), independent of the
@@ -1557,6 +1560,24 @@ class Engine:
         """
         self._engine.set_body_friction(int(body_offset), float(mu),
                                        -1.0 if ground_mu is None else float(ground_mu))
+
+    def set_body_contact_stiffness(self, body_offset: int, kappa_scale: float,
+                                   ground_kappa_scale: float | None = None) -> None:
+        """Override one body's relative contact barrier stiffness multiplier (> 0).
+
+        ``body_offset`` indexes :meth:`get_load_records`. Call after loading
+        the body and before :meth:`finalize`.
+        """
+        self._engine.set_body_contact_stiffness(
+            int(body_offset), float(kappa_scale),
+            -1.0 if ground_kappa_scale is None else float(ground_kappa_scale))
+
+    def set_pair_contact_stiffness(self, body_offset_a: int, body_offset_b: int,
+                                   kappa_scale: float) -> None:
+        """Explicitly override the contact barrier stiffness multiplier (> 0)
+        between two loaded bodies (`contact_tabular` pair entry). Call before :meth:`finalize`."""
+        self._engine.set_pair_contact_stiffness(
+            int(body_offset_a), int(body_offset_b), float(kappa_scale))
 
     def set_soft_body_density(self, body_offset: int, density: float) -> None:
         """Override one SOFT body's density (FEM tets or cloth shell).

@@ -79,6 +79,8 @@ struct SimEngine::Impl
     // = keep the global gd_friction_rate. Expanded to per-vertex device tables
     // at finalize; empty map = feature off (kernels take the scalar path).
     std::unordered_map<int, std::pair<double, double>> pending_body_mu;
+    std::unordered_map<int, std::pair<double, double>> pending_body_kappa;
+    std::vector<GIPC::PairKappaEntry>                  pending_pair_kappa;
 
     // Per-FEM-body vertex ranges (populated during load)
     struct FEMBodyRange { int vertex_start; int vertex_count; };
@@ -581,6 +583,28 @@ void SimEngine::set_body_friction(int body_offset, double mu, double ground_mu)
     m_impl->pending_body_mu[body_offset] = {mu, ground_mu};
 }
 
+void SimEngine::set_body_contact_stiffness(int body_offset, double kappa_scale, double ground_kappa_scale)
+{
+    if(body_offset < 0 || body_offset >= (int)m_impl->load_records.size())
+        throw std::runtime_error("set_body_contact_stiffness: invalid body_offset "
+                                 + std::to_string(body_offset));
+    if(!(kappa_scale > 0.0) || !std::isfinite(kappa_scale))
+        throw std::runtime_error("set_body_contact_stiffness: kappa_scale must be finite and > 0");
+    if(ground_kappa_scale >= 0.0 && (!(ground_kappa_scale > 0.0) || !std::isfinite(ground_kappa_scale)))
+        throw std::runtime_error("set_body_contact_stiffness: ground_kappa_scale must be > 0 (or < 0 for default)");
+    m_impl->pending_body_kappa[body_offset] = {kappa_scale, ground_kappa_scale};
+}
+
+void SimEngine::set_pair_contact_stiffness(int body_offset_a, int body_offset_b, double kappa_scale)
+{
+    const int n_rec = (int)m_impl->load_records.size();
+    if(body_offset_a < 0 || body_offset_a >= n_rec || body_offset_b < 0 || body_offset_b >= n_rec)
+        throw std::runtime_error("set_pair_contact_stiffness: invalid body_offset");
+    if(!(kappa_scale > 0.0) || !std::isfinite(kappa_scale))
+        throw std::runtime_error("set_pair_contact_stiffness: kappa_scale must be finite and > 0");
+    m_impl->pending_pair_kappa.push_back(GIPC::PairKappaEntry{body_offset_a, body_offset_b, kappa_scale});
+}
+
 void SimEngine::set_soft_body_density(int body_offset, double density)
 {
     auto& tm = m_impl->tetMesh;
@@ -1004,6 +1028,7 @@ void SimEngine::Impl::apply_config_to_ipc()
     ipc.absolute_dhat       = cfg.absolute_dhat;
     ipc.absolute_epsv       = cfg.absolute_epsv;
     ipc.m_fric_anchor_cfg   = cfg.friction_anchor;
+    ipc.m_perbody_kappa_cfg = cfg.per_body_kappa;
     ipc.YoungModulus        = cfg.young_modulus;
     ipc.pcg_data.P_type     = cfg.preconditioner_type;
     ipc.assets_dir_cfg      = resolved_assets_dir;
@@ -1796,26 +1821,41 @@ void SimEngine::Impl::do_init_bvh_and_solver()
                               ipc.vertexNum * sizeof(double3),
                               cudaMemcpyDeviceToDevice));
 
-#ifdef USE_QUADRATIC_BENDING
     if(!tetMesh.tri_edges.empty())
     {
-        std::vector<Eigen::Matrix4d> Q_host(tetMesh.tri_edges.size());
         std::vector<double3> rest_verts_host(ipc.vertexNum);
         CUDA_SAFE_CALL(cudaMemcpy(rest_verts_host.data(),
                                   d_tetMesh.rest_vertexes,
                                   ipc.vertexNum * sizeof(double3),
                                   cudaMemcpyDeviceToHost));
-        PrepareQuadBendingQ(rest_verts_host.data(),
-                            tetMesh.tri_edges.data(),
-                            tetMesh.tri_edges_adj_points.data(),
-                            tetMesh.tri_edges.size(),
-                            Q_host.data());
-        CUDA_SAFE_CALL(cudaMemcpy(d_tetMesh.quad_bending_Q,
-                                  Q_host.data(),
-                                  tetMesh.tri_edges.size() * sizeof(Eigen::Matrix4d),
-                                  cudaMemcpyHostToDevice));
-    }
+#ifdef USE_QUADRATIC_BENDING
+        {
+            std::vector<Eigen::Matrix4d> Q_host(tetMesh.tri_edges.size());
+            PrepareQuadBendingQ(rest_verts_host.data(),
+                                tetMesh.tri_edges.data(),
+                                tetMesh.tri_edges_adj_points.data(),
+                                tetMesh.tri_edges.size(),
+                                Q_host.data());
+            CUDA_SAFE_CALL(cudaMemcpy(d_tetMesh.quad_bending_Q,
+                                      Q_host.data(),
+                                      tetMesh.tri_edges.size() * sizeof(Eigen::Matrix4d),
+                                      cudaMemcpyHostToDevice));
+        }
 #endif
+        if(d_tetMesh.d_hinge_rest_info)
+        {
+            std::vector<double3> rest_info_host(tetMesh.tri_edges.size());
+            PrepareDihedralRestInfo(rest_verts_host.data(),
+                                    tetMesh.tri_edges.data(),
+                                    tetMesh.tri_edges_adj_points.data(),
+                                    tetMesh.tri_edges.size(),
+                                    rest_info_host.data());
+            CUDA_SAFE_CALL(cudaMemcpy(d_tetMesh.d_hinge_rest_info,
+                                      rest_info_host.data(),
+                                      tetMesh.tri_edges.size() * sizeof(double3),
+                                      cudaMemcpyHostToDevice));
+        }
+    }
 
     ipc.buildBVH();
     ipc.setup_surface_mesh_bodies(tetMesh);
@@ -1896,6 +1936,87 @@ void SimEngine::Impl::do_init_bvh_and_solver()
     }
     ipc.init(tetMesh.meanMass, tetMesh.meanVolum, tetMesh.minConer, tetMesh.maxConer,
              cfg.linear_system_buff_scale);
+
+    // [per-body / per-pair contact stiffness] Build per-collision-body mean vertex mass,
+    // role (0=Fixed/Motor ABD, 1=Free ABD, 2=FEM/cloth), and optional user contact_tabular overrides.
+    if(d_tetMesh.collision_body_num > 0)
+    {
+        const int N = d_tetMesh.collision_body_num;
+        std::vector<double> body_mass_sum(N, 0.0);
+        std::vector<int>    body_mass_cnt(N, 0);
+        for(int v = 0; v < tetMesh.vertexNum && v < (int)tetMesh.point_id_to_body_id.size(); ++v)
+        {
+            const int b = tetMesh.point_id_to_body_id[v];
+            if(b < 0 || b >= N) continue;
+            const double mv = (v < (int)tetMesh.masses.size()) ? tetMesh.masses[v] : 0.0;
+            if(mv > 0.0)
+            {
+                body_mass_sum[b] += mv;
+                body_mass_cnt[b] += 1;
+            }
+        }
+        std::vector<int> body_has_shell(N, 0);
+        for(const auto& tri : tetMesh.triangles)
+        {
+            if((int)tri.x >= 0 && (int)tri.x < (int)tetMesh.point_id_to_body_id.size())
+            {
+                const int b = tetMesh.point_id_to_body_id[tri.x];
+                if(b >= 0 && b < N)
+                    body_has_shell[b] = 1;
+            }
+        }
+        std::vector<double> body_mean_mass(N, tetMesh.meanMass);
+        std::vector<int>    body_role(N, 1);
+        for(int b = 0; b < N; ++b)
+        {
+            if(body_mass_cnt[b] > 0)
+                body_mean_mass[b] = body_mass_sum[b] / (double)body_mass_cnt[b];
+            const bool is_fem = (b < (int)tetMesh.body_id_to_is_fem.size()) && (tetMesh.body_id_to_is_fem[b] != 0);
+            if(is_fem)
+            {
+                // Automatic mass-adaptive kappa targets 2D codimensional cloth/shell bodies (role=2);
+                // 3D volumetric tet FEM soft grippers keep full normal grasp stiffness (role=1) unless overridden.
+                body_role[b] = body_has_shell[b] ? 2 : 1;
+            }
+            else
+            {
+                const BodyBoundaryType btype = (b < (int)tetMesh.body_id_to_is_fixed.size())
+                                             ? tetMesh.body_id_to_is_fixed[b]
+                                             : BodyBoundaryType::Free;
+                body_role[b] = (btype != BodyBoundaryType::Free) ? 0 : 1;
+            }
+        }
+
+        auto rec_to_col_body = [&](int rec_idx) -> int {
+            if(rec_idx < 0 || rec_idx >= (int)load_records.size()) return -1;
+            const auto& r = load_records[rec_idx];
+            if(r.vertex_count <= 0 || r.vertex_offset < 0 || r.vertex_offset >= (int)tetMesh.point_id_to_body_id.size())
+                return -1;
+            return tetMesh.point_id_to_body_id[r.vertex_offset];
+        };
+
+        std::vector<double> user_bk(N, 1.0);
+        std::vector<double> user_gdk(N, -1.0);
+        for(const auto& kv : pending_body_kappa)
+        {
+            const int cb = rec_to_col_body(kv.first);
+            if(cb >= 0 && cb < N)
+            {
+                user_bk[cb]  = kv.second.first;
+                user_gdk[cb] = kv.second.second;
+            }
+        }
+        std::vector<GIPC::PairKappaEntry> user_pk;
+        for(const auto& e : pending_pair_kappa)
+        {
+            const int ca = rec_to_col_body(e.body_a);
+            const int cb = rec_to_col_body(e.body_b);
+            if(ca >= 0 && ca < N && cb >= 0 && cb < N)
+                user_pk.push_back(GIPC::PairKappaEntry{ca, cb, e.scale});
+        }
+        const bool has_user_ov = !pending_body_kappa.empty() || !user_pk.empty();
+        ipc.setupPerBodyKappa(N, body_mean_mass, body_role, user_bk, user_gdk, user_pk, has_user_ov);
+    }
 
     // [BVHSkip#3-WIRE] Wire _active_idx now that ipc.init() has captured the
     // full-scene bbox into bboxDiagSize2/dHat. Subsequent buildBVH() in step()
