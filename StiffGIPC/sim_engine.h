@@ -24,6 +24,8 @@ struct SimEngineConfig
     double gd_friction_rate    = 0.4;
     double cloth_thickness     = 1e-3;
     double cloth_young_modulus = 1e6;
+    double cloth_poisson_rate  = -1.0;    // <0 follows poisson_rate; >=0 overrides 2D cloth membrane/bending Poisson ratio
+    bool   use_neohookean_shell = false;  // runtime 2D shell membrane model: false = Baraff-Witkin (default), true = 1:1 libuipc 2D plane-stress NeoHookeanShell
     double bend_young_modulus    = 1e5;
     double bend_yield_angle      = 0.0;     // shell plasticity: hinge yield angle (rad), 0 = elastic (auto-enables dihedral bending)
     double bend_plastic_rate     = 1.0;     // 0..1, share of the over-yield hinge angle that becomes permanent each step
@@ -44,6 +46,9 @@ struct SimEngineConfig
     // vertex mass / vertex count, which falls with the number of massless ABD surface
     // vertices (refining a rigid collision mesh alone softens contact). >0 pins the scale.
     double kappa_mean_mass = 0.0;
+    // [kappa alignment] Optional explicit floor or constant override for contact barrier stiffness Kappa.
+    double min_kappa       = 0.0;
+    double fixed_kappa     = 0.0;
     // [per-body / per-pair contact stiffness] Automatic heterogeneous body/domain
     // barrier-stiffness conditioning + explicit contact_tabular overrides.
     bool   per_body_kappa      = true;
@@ -110,6 +115,11 @@ struct SimEngineConfig
     bool   skip_all_collision = false;
 
     double velocity_damping = 0.0;  // per-step velocity scaling: v *= (1 - damping)
+
+    // [magnetics] Variational multi-dipole permanent magnet parameters
+    double magnetic_regularization = 1e-5;  // core softening eps (m)
+    double magnetic_cutoff_on      = 0.0;   // C^2 quintic far-field cutoff onset (m); <=0 disables
+    double magnetic_cutoff_off     = 0.0;   // C^2 quintic far-field cutoff zero radius (m)
 
     Eigen::Vector3d gravity = Eigen::Vector3d(0.0, -9.8, 0.0);
 
@@ -349,6 +359,32 @@ class SimEngine
     /// Explicitly override the contact barrier stiffness multiplier (> 0) between
     /// two loaded bodies (`body_offset_a`, `body_offset_b` in get_load_records()).
     void set_pair_contact_stiffness(int body_offset_a, int body_offset_b, double kappa_scale);
+
+    // ---- Variational Multi-Dipole Permanent Magnets ----
+    /// Attach a permanent-magnet sub-dipole to an ABD body (`body_id` = ABD body index).
+    /// `world_pos` (m) and `world_moment` (A*m^2) are specified in world coordinates at
+    /// initial load pose; call BEFORE finalize().
+    void add_magnetic_dipole(int                    body_id,
+                             const Eigen::Vector3d& world_pos,
+                             const Eigen::Vector3d& world_moment);
+
+    /// Bulk-attach `count` permanent-magnet sub-dipoles to an ABD body (world coordinates).
+    void add_magnetic_dipoles_batch(int           body_id,
+                                    const double* world_positions,
+                                    const double* world_moments,
+                                    int           count);
+
+    /// Runtime magnetic strength scale multiplier (default 1.0, 0.0 disables).
+    /// Safe to call between steps without invalidating CUDA Graphs.
+    void   set_magnetic_scale(double scale);
+    double get_magnetic_scale() const;
+
+    /// Exact physical magnetic wrench on `body_id` (force in N, torque in N*m about body COM).
+    /// Returns total physical magnetic potential energy U (Joules, without dt^2).
+    double get_magnetic_wrench(int body_id, double out_force[3], double out_torque[3]) const;
+    double get_magnetic_energy() const;
+    int    get_magnetic_dipole_count() const;
+    int    get_magnetic_pair_count() const;
 
     /// [contact-force distribution] Per-vertex physical contact FORCES (N,3)
     /// in NEWTONS: -gradient/dt^2 (body-body barrier; ground barrier added

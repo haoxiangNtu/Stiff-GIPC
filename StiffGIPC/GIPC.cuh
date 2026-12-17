@@ -310,6 +310,8 @@ class GIPC
     uint32_t h_close_gpNum = 0;
 
     double   Kappa         = 0.0;
+    double   min_kappa_cfg   = 0.0;     // explicit lower bound on adaptive Kappa (>0 active)
+    double   fixed_kappa_cfg = 0.0;     // explicit constant Kappa override (>0 active)
     double   m_kappa_gap_floor = 0.0;   // [v0.9.4] end-of-frame gap-guard floor
     int*     m_h_gap_crush_flag = nullptr; // mapped pinned int (zero-sync readback)
     double   dHat          = 0.0;
@@ -383,11 +385,11 @@ class GIPC
     // Persistent device slots for 9 FEM/contact terms plus 6 ABD terms. The
     // line-search path combines these on device; diagnostic computeEnergy()
     // performs one batched D2H instead of one transfer per term.
-    static constexpr int kEnergySlotCount = 16;  // [liquid] slot 15 = voxel water energy (x dt^2)
+    static constexpr int kEnergySlotCount = 17;  // [liquid] slot 15 = voxel water (x dt^2); [magnetics] slot 16 = ABD dipole energy (x dt^2)
     // [liquid] owned by SimEngine::Impl; null when the scene has no liquid.
     gipc_liquid::LiquidSystem* m_liquid = nullptr;
     double pcg_max_iter_ratio = 0.3;  // PCG iteration cap = ratio * dof (PCGSolverConfig default 0.3)
-    double m_liq_dbg_e0_slots[16] = {};  // [liquid debug]
+    double m_liq_dbg_e0_slots[17] = {};  // [liquid debug]
     unsigned m_liq_dbg_e0_cp[6] = {};
     double3* m_liq_dbg_saved = nullptr;
     bool     m_liq_dbg_have_saved = false;
@@ -517,6 +519,10 @@ class GIPC
     double gd_frictionRate         = 0.0;
     double clothThickness          = 0.0;
     double clothYoungModulus       = 0.0;
+    double clothPoissonRate        = -1.0;    // <0 follows PoissonRate; >=0 overrides 2D cloth Poisson ratio
+    bool   use_neohookean_shell    = false;   // runtime 2D membrane switch: false = Baraff-Witkin, true = 1:1 libuipc NeoHookeanShell2D
+    double clothMu                 = 0.0;     // 2D plane-stress Lame mu = E / (2*(1+nu))
+    double clothLambda             = 0.0;     // 2D plane-stress Lame lambda = E*nu / ((1+nu)*(1-nu))
     double bendYoungModulus        = 0.0;
     double bendYieldAngle          = 0.0;     // plastic hinge yield (rad); 0 = elastic
     double bendPlasticRate         = 1.0;     // fraction of the excess hinge angle converted to permanent set per step
@@ -602,8 +608,11 @@ class GIPC
         const void* abd_vol   = nullptr;
         const void* abd_bt    = nullptr;
         const void* abd_mot   = nullptr;
-        int         counts[12] = {};
-        double      params[14] = {};
+        const void* abd_mag_d = nullptr;
+        const void* abd_mag_p = nullptr;
+        const void* abd_mag_s = nullptr;
+        int         counts[13] = {};
+        double      params[18] = {};
         bool operator==(const FixedEnergyGraphKey& o) const
         {
             return std::memcmp(this, &o, sizeof(FixedEnergyGraphKey)) == 0;
@@ -640,8 +649,8 @@ class GIPC
         const void* stitch_pv       = nullptr;
         const void* abd_q           = nullptr;
         const void* grad_binned     = nullptr;
-        int         counts[8]       = {};
-        double      params[8]       = {};
+        int         counts[10]      = {};
+        double      params[10]      = {};
         bool operator==(const FemHessGraphKey& o) const
         {
             return std::memcmp(this, &o, sizeof(FemHessGraphKey)) == 0;
@@ -653,6 +662,7 @@ class GIPC
     bool            m_fem_hess_key_valid      = false;
     int*            m_h_fem_asm_offsets       = nullptr;  // mapped [4]: tet, bend, tri, soft
     int*            m_d_fem_asm_offsets       = nullptr;
+    int             m_last_fem_triplet_start  = -1;
     bool launchFemHessGraph(device_TetraData& TetMesh,
                             double3*          shape_grads,
                             int               fem_triplet_start,

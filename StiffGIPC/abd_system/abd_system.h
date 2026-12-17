@@ -2,6 +2,7 @@
 #include <abd_system/abd_sim_data.h>
 #include <abd_system/abd_joint_constraint.h>
 #include <abd_system/abd_driving_joint.h>
+#include <magnetics/magnetic_dipole_system.cuh>
 #include <joint_constraint_host_info.h>
 #include <joint_angle_control.h>
 #include <muda/buffer/device_var.h>
@@ -152,6 +153,26 @@ class ABDSystem
     muda::DeviceBuffer<Matrix12x12>              m_prismatic_driving_cross_hessian;
     muda::DeviceVar<Float>                       m_prismatic_driving_energy;
     muda::DeviceBuffer<Float>                    m_prismatic_driving_energy_per;
+
+    // ---- Variational Multi-Dipole Permanent Magnet Data ----
+    int                                          m_num_mag_dipoles    = 0;
+    int                                          m_num_mag_pairs      = 0;
+    int                                          m_num_mag_body_pairs = 0;
+    double                                       m_mag_scale          = 1.0;
+    double                                       m_mag_eps            = 1e-5;
+    double                                       m_mag_r_on           = 0.0;
+    double                                       m_mag_r_off          = 0.0;
+    muda::DeviceBuffer<MagneticSubDipoleGPU>     m_mag_dipoles;
+    muda::DeviceBuffer<MagneticDipolePairGPU>    m_mag_pairs;
+    muda::DeviceBuffer<MagneticBodyPairGPU>      m_mag_body_pairs;
+    muda::DeviceBuffer<Matrix12x12>              m_mag_cross_hessian;
+    muda::DeviceBuffer<Float>                    m_mag_energy_per_pair;
+    muda::DeviceVar<Float>                       m_mag_energy;
+    muda::DeviceVar<Float>                       m_d_mag_scale;
+    muda::DeviceBuffer<double>                   m_mag_crossbin;
+    std::vector<MagneticSubDipoleGPU>            m_host_mag_dipoles;
+    std::vector<MagneticDipolePairGPU>           m_host_mag_pairs;
+    std::vector<MagneticBodyPairGPU>             m_host_mag_body_pairs;
 
     // ---- Surface Mesh Bodies (for native surface integral path) ----
     std::vector<ABDSurfaceMeshBody> m_surface_mesh_bodies;
@@ -427,6 +448,10 @@ class ABDSystem
                                            bool copy_to_host = true,
                                            cudaStream_t stream = cudaStreamPerThread,
                                            Float* direct_out = nullptr);
+    Float cal_abd_magnetic_energy(ABDSimData& sim_data,
+                                  bool copy_to_host = true,
+                                  cudaStream_t stream = cudaStreamPerThread,
+                                  Float* direct_out = nullptr);
 
     // Pre-size per-element energy scratch buffers outside CUDA Graph capture.
     void ensure_energy_buffers(ABDSimData& sim_data);
@@ -487,5 +512,21 @@ class ABDSystem
     void _cal_abd_prismatic_driving_gradient_and_hessian(ABDSimData& sim_data);
 
     void _cal_abd_stitch_gradient_and_hessian(ABDSimData& sim_data);
+
+    // Variational multi-dipole permanent magnet API
+    void init_magnetic_dipoles(ABDSimData&                               sim_data,
+                               const std::vector<MagneticSubDipoleHost>& host_dipoles,
+                               double                                    eps           = 1e-5,
+                               double                                    r_on          = 0.0,
+                               double                                    r_off         = 0.0,
+                               double                                    initial_scale = 1.0);
+    void set_magnetic_scale(double scale);
+    void _cal_abd_magnetic_gradient_and_hessian(ABDSimData& sim_data);
+    /// Compute exact physical magnetic wrench (N, N*m about body COM p_A) on `body_id`
+    /// and return total physical magnetic potential energy U (Joules, without dt^2).
+    double compute_magnetic_wrench(ABDSimData& sim_data,
+                                   int         body_id,
+                                   double      out_force[3],
+                                   double      out_torque[3]) const;
 };
 }  // namespace gipc

@@ -200,6 +200,14 @@ class BatchedEngine:
         return self._native.num_total_drives()
 
     @property
+    def num_magnetic_dipoles(self) -> int:
+        return int(self._native.num_magnetic_dipoles())
+
+    @property
+    def num_magnetic_pairs(self) -> int:
+        return int(self._native.num_magnetic_pairs())
+
+    @property
     def vram_allocated_bytes(self) -> int:
         return int(self._native.vram_allocated_bytes())
 
@@ -259,6 +267,23 @@ class BatchedEngine:
     def set_prismatic_joint_axes(self, prismatic_joint_idx: int, world_axes: np.ndarray) -> None:
         axes = np.asarray(world_axes, dtype=np.float64)
         self._native.set_prismatic_joint_axes(int(prismatic_joint_idx), axes)
+
+    def set_env_magnet_scales(self, scales) -> None:
+        """Set per-environment permanent-magnet strength multipliers [num_envs].
+
+        Accepts a scalar, 1D NumPy array, or CUDA PyTorch tensor (zero-copy GPU write)
+        for RL Domain Randomization (e.g. NdFeB B_r manufacturing tolerances).
+        """
+        if _is_torch_cuda_tensor(scales):
+            t, is_f32 = _prep_cuda_float_tensor(scales.reshape(-1), self.cuda_device, (self.num_envs,))
+            self._native.set_env_magnet_scales_cuda(int(t.data_ptr()), is_f32)
+            return
+        arr = np.broadcast_to(np.asarray(scales, dtype=np.float64), (self.num_envs,)).copy()
+        self._native.set_env_magnet_scales(arr)
+
+    def get_magnetic_wrenches(self, body_id: int):
+        """Return ``(forces_Bx3 (N), torques_Bx3 (N*m about body COM), energy_B (J))``."""
+        return self._native.get_magnetic_wrenches(int(body_id))
 
     def set_drive_targets(self, targets) -> None:
         if _is_torch_cuda_tensor(targets):

@@ -82,6 +82,10 @@ struct SimEngine::Impl
     std::unordered_map<int, std::pair<double, double>> pending_body_kappa;
     std::vector<GIPC::PairKappaEntry>                  pending_pair_kappa;
 
+    // [magnetics] Staged permanent-magnet sub-dipoles before finalize()
+    std::vector<MagneticSubDipoleHost> pending_magnetic_dipoles;
+    double                             pending_magnetic_scale = 1.0;
+
     // Per-FEM-body vertex ranges (populated during load)
     struct FEMBodyRange { int vertex_start; int vertex_count; };
     std::vector<FEMBodyRange> fem_body_ranges;
@@ -1003,6 +1007,13 @@ void SimEngine::Impl::apply_config_to_ipc()
     ipc.gd_frictionRate     = cfg.gd_friction_rate;
     ipc.clothThickness      = cfg.cloth_thickness;
     ipc.clothYoungModulus   = cfg.cloth_young_modulus;
+    ipc.clothPoissonRate    = cfg.cloth_poisson_rate;
+    {
+        bool nhs = cfg.use_neohookean_shell;
+        if(const char* en = getenv("STIFF_NEOHOOKEAN_SHELL"))
+            nhs = (atoi(en) != 0);
+        ipc.use_neohookean_shell = nhs;
+    }
     ipc.bendYoungModulus    = cfg.bend_young_modulus;
     ipc.bendYieldAngle      = cfg.bend_yield_angle;
     ipc.bendPlasticRate     = cfg.bend_plastic_rate;
@@ -1029,6 +1040,18 @@ void SimEngine::Impl::apply_config_to_ipc()
     ipc.absolute_epsv       = cfg.absolute_epsv;
     ipc.m_fric_anchor_cfg   = cfg.friction_anchor;
     ipc.m_perbody_kappa_cfg = cfg.per_body_kappa;
+    ipc.min_kappa_cfg       = cfg.min_kappa;
+    ipc.fixed_kappa_cfg     = cfg.fixed_kappa;
+    if(const char* emk = getenv("STIFF_MIN_KAPPA"))
+    {
+        const double v = atof(emk);
+        if(v > 0.0) ipc.min_kappa_cfg = v;
+    }
+    if(const char* efk = getenv("STIFF_FIXED_KAPPA"))
+    {
+        const double v = atof(efk);
+        if(v > 0.0) ipc.fixed_kappa_cfg = v;
+    }
     ipc.YoungModulus        = cfg.young_modulus;
     ipc.pcg_data.P_type     = cfg.preconditioner_type;
     ipc.assets_dir_cfg      = resolved_assets_dir;
@@ -1053,9 +1076,15 @@ void SimEngine::Impl::do_initFEM()
                          / ((1 + ipc.PoissonRate) * (1 - 2 * ipc.PoissonRate));
     ipc.lengthRate   = 4 * ipc.lengthRateLame / 3;
     ipc.volumeRate   = ipc.volumeRateLame + 5 * ipc.lengthRateLame / 6;
-    ipc.stretchStiff = ipc.clothYoungModulus / (2 * (1 + ipc.PoissonRate));
+    const double nu_cloth = (ipc.clothPoissonRate >= 0.0) ? ipc.clothPoissonRate : ipc.PoissonRate;
+    ipc.stretchStiff = ipc.clothYoungModulus / (2 * (1 + nu_cloth));
+    {
+        const double nu_nh = std::clamp(nu_cloth, -0.99, 0.99);
+        ipc.clothMu        = ipc.clothYoungModulus / (2.0 * (1.0 + nu_nh));
+        ipc.clothLambda    = ipc.clothYoungModulus * nu_nh / ((1.0 + nu_nh) * (1.0 - nu_nh));
+    }
     ipc.bendStiff    = ipc.bendYoungModulus * pow(ipc.clothThickness, 3)
-                       / (24 * (1 - ipc.PoissonRate * ipc.PoissonRate));
+                       / (24 * (1 - nu_cloth * nu_cloth));
     {
         double v = ipc.bend_phys_scale;
         if(const char* bp = getenv("GIPC_BEND_PHYS"))
@@ -2121,6 +2150,17 @@ void SimEngine::Impl::do_init_bvh_and_solver()
     // Joint constraints
     if(!tetMesh.joint_constraints.empty() || !tetMesh.prismatic_constraints.empty())
         ipc.init_joint_constraints_from_mesh(tetMesh);
+
+    // Variational multi-dipole permanent magnets
+    if(!pending_magnetic_dipoles.empty() && ipc.m_abd_system && ipc.m_abd_sim_data)
+    {
+        ipc.m_abd_system->init_magnetic_dipoles(*ipc.m_abd_sim_data,
+                                                pending_magnetic_dipoles,
+                                                cfg.magnetic_regularization,
+                                                cfg.magnetic_cutoff_on,
+                                                cfg.magnetic_cutoff_off,
+                                                pending_magnetic_scale);
+    }
 
     // [env-det] enable env-major Morton on the merged BVH so co-located identical envs build
     // env-blocked (mirror) trees ⇒ env-symmetric broad-phase enumeration (the last bit-identity layer).
@@ -5338,6 +5378,103 @@ void SimEngine::load_checkpoint(const std::string& path)
     m_impl->ipc.load_checkpoint(m_impl->d_tetMesh, path.c_str());
 }
 
+void SimEngine::add_magnetic_dipole(int                    body_id,
+                                    const Eigen::Vector3d& world_pos,
+                                    const Eigen::Vector3d& world_moment)
+{
+    if(m_impl->finalized)
+        throw std::runtime_error("add_magnetic_dipole: must be called before finalize()");
+    MagneticSubDipoleHost hd{};
+    hd.body_id         = body_id;
+    hd.world_pos[0]    = world_pos.x();
+    hd.world_pos[1]    = world_pos.y();
+    hd.world_pos[2]    = world_pos.z();
+    hd.world_moment[0] = world_moment.x();
+    hd.world_moment[1] = world_moment.y();
+    hd.world_moment[2] = world_moment.z();
+    m_impl->pending_magnetic_dipoles.push_back(hd);
+}
+
+void SimEngine::add_magnetic_dipoles_batch(int           body_id,
+                                           const double* world_positions,
+                                           const double* world_moments,
+                                           int           count)
+{
+    if(m_impl->finalized)
+        throw std::runtime_error("add_magnetic_dipoles_batch: must be called before finalize()");
+    if(count <= 0)
+        return;
+    if(!world_positions || !world_moments)
+        throw std::invalid_argument("add_magnetic_dipoles_batch: null pointer");
+    m_impl->pending_magnetic_dipoles.reserve(m_impl->pending_magnetic_dipoles.size()
+                                             + static_cast<size_t>(count));
+    for(int i = 0; i < count; ++i)
+    {
+        MagneticSubDipoleHost hd{};
+        hd.body_id         = body_id;
+        hd.world_pos[0]    = world_positions[3 * i + 0];
+        hd.world_pos[1]    = world_positions[3 * i + 1];
+        hd.world_pos[2]    = world_positions[3 * i + 2];
+        hd.world_moment[0] = world_moments[3 * i + 0];
+        hd.world_moment[1] = world_moments[3 * i + 1];
+        hd.world_moment[2] = world_moments[3 * i + 2];
+        m_impl->pending_magnetic_dipoles.push_back(hd);
+    }
+}
+
+void SimEngine::set_magnetic_scale(double scale)
+{
+    if(!std::isfinite(scale))
+        throw std::invalid_argument("set_magnetic_scale: scale must be finite");
+    m_impl->pending_magnetic_scale = scale;
+    if(m_impl->finalized && m_impl->ipc.m_abd_system)
+        m_impl->ipc.m_abd_system->set_magnetic_scale(scale);
+}
+
+double SimEngine::get_magnetic_scale() const
+{
+    if(m_impl->finalized && m_impl->ipc.m_abd_system)
+        return m_impl->ipc.m_abd_system->m_mag_scale;
+    return m_impl->pending_magnetic_scale;
+}
+
+double SimEngine::get_magnetic_wrench(int body_id, double out_force[3], double out_torque[3]) const
+{
+    if(!out_force || !out_torque)
+        throw std::invalid_argument("get_magnetic_wrench: null output pointer");
+    out_force[0] = out_force[1] = out_force[2] = 0.0;
+    out_torque[0] = out_torque[1] = out_torque[2] = 0.0;
+    if(!m_impl->finalized || !m_impl->ipc.m_abd_system || !m_impl->ipc.m_abd_sim_data)
+        return 0.0;
+    return m_impl->ipc.m_abd_system->compute_magnetic_wrench(
+        *m_impl->ipc.m_abd_sim_data, body_id, out_force, out_torque);
+}
+
+double SimEngine::get_magnetic_energy() const
+{
+    if(!m_impl->finalized || !m_impl->ipc.m_abd_system || !m_impl->ipc.m_abd_sim_data)
+        return 0.0;
+    if(m_impl->ipc.m_abd_system->m_num_mag_pairs == 0)
+        return 0.0;
+    double f[3], t[3];
+    return m_impl->ipc.m_abd_system->compute_magnetic_wrench(
+        *m_impl->ipc.m_abd_sim_data, 0, f, t);
+}
+
+int SimEngine::get_magnetic_dipole_count() const
+{
+    if(m_impl->finalized && m_impl->ipc.m_abd_system)
+        return m_impl->ipc.m_abd_system->m_num_mag_dipoles;
+    return static_cast<int>(m_impl->pending_magnetic_dipoles.size());
+}
+
+int SimEngine::get_magnetic_pair_count() const
+{
+    if(m_impl->finalized && m_impl->ipc.m_abd_system)
+        return m_impl->ipc.m_abd_system->m_num_mag_pairs;
+    return 0;
+}
+
 void extract_scene_template_from_sim_engine(const SimEngine& eng,
                                             BatchedSceneTemplateHost& out)
 {
@@ -5379,10 +5516,13 @@ void extract_scene_template_from_sim_engine(const SimEngine& eng,
     out.friction_rate    = ipc.frictionRate;
     out.gd_friction_rate = ipc.gd_frictionRate;
 
-    out.cloth_stretch_stiff = ipc.stretchStiff;
-    out.cloth_shear_stiff   = ipc.shearStiff;
-    out.bend_stiff          = ipc.bendStiff;
-    out.strain_rate         = ipc.strainRate;
+    out.cloth_stretch_stiff  = ipc.stretchStiff;
+    out.cloth_shear_stiff    = ipc.shearStiff;
+    out.cloth_mu             = ipc.clothMu;
+    out.cloth_lambda         = ipc.clothLambda;
+    out.use_neohookean_shell = ipc.use_neohookean_shell;
+    out.bend_stiff           = ipc.bendStiff;
+    out.strain_rate          = ipc.strainRate;
 
     if(ipc.m_abd_system)
     {
@@ -5414,6 +5554,18 @@ void extract_scene_template_from_sim_engine(const SimEngine& eng,
                                 ? (1e11 / (4.0e-16 * eff_bb * H_b))
                                 : (1e11 * out.mean_mass / (4.0e-16 * eff_bb * H_b));
         out.max_kappa     = 100.0 * out.suggest_kappa;
+        if(ipc.fixed_kappa_cfg > 0.0)
+        {
+            out.suggest_kappa = ipc.fixed_kappa_cfg;
+            out.max_kappa     = ipc.fixed_kappa_cfg;
+        }
+        else if(ipc.min_kappa_cfg > 0.0)
+        {
+            if(out.suggest_kappa < ipc.min_kappa_cfg)
+                out.suggest_kappa = ipc.min_kappa_cfg;
+            if(out.max_kappa < out.suggest_kappa)
+                out.max_kappa = out.suggest_kappa;
+        }
     }
 
     out.newton_tol           = ipc.Newton_solver_threshold;
@@ -5637,6 +5789,16 @@ void extract_scene_template_from_sim_engine(const SimEngine& eng,
                 out.pris_ctrl_sr[i]          = tm.prismatic_drive_controls[i].strength_ratio;
                 out.pris_init_ctrl_target[i] = tm.prismatic_drive_controls[i].target_distance;
             }
+        }
+        if(abd_sys.m_num_mag_pairs > 0)
+        {
+            out.mag_scale      = abd_sys.m_mag_scale;
+            out.mag_eps        = abd_sys.m_mag_eps;
+            out.mag_r_on       = abd_sys.m_mag_r_on;
+            out.mag_r_off      = abd_sys.m_mag_r_off;
+            out.mag_dipoles    = abd_sys.m_host_mag_dipoles;
+            out.mag_pairs      = abd_sys.m_host_mag_pairs;
+            out.mag_body_pairs = abd_sys.m_host_mag_body_pairs;
         }
     }
 

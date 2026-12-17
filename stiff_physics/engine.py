@@ -303,6 +303,8 @@ class Config:
         # every contact. Pin it to keep kappa fixed across mesh changes (the
         # engine prints the computed and the mass-bearing means at log level 1).
         kappa_mean_mass: float = 0.0,
+        min_kappa: float = 0.0,
+        fixed_kappa: float = 0.0,
         per_body_kappa: bool = True,
         # 1e-6 (was 1e-4, inherited from upstream, never tuned): with absolute-dhat
         # kappa (correct contact stiffness) loose PCG directions explode Newton
@@ -374,6 +376,17 @@ class Config:
         use_dihedral_bending: bool = False,
         bending_model: str | None = None,
         bend_phys_scale: float = 0.0,
+        # Runtime 2D cloth/shell membrane constitutive model:
+        #   False / membrane_model="baraff_witkin" (default) — orthotropic Baraff-Witkin stretch + shear
+        #   True  / membrane_model="neohookean"              — isotropic 2D plane-stress NeoHookeanShell
+        #                                                      (1:1 mathematical identity with libuipc)
+        use_neohookean_shell: bool = False,
+        membrane_model: str | None = None,
+        cloth_poisson_rate: float = -1.0,
+        # Variational multi-dipole permanent magnet parameters
+        magnetic_regularization: float = 1e-5,
+        magnetic_cutoff_on: float = 0.0,
+        magnetic_cutoff_off: float = 0.0,
         **kwargs,
     ):
         # Multi-env execution tier: "merged" (baseline) / "isolated" (per-env decoupled,
@@ -394,6 +407,10 @@ class Config:
             self._cfg.newton_velocity_tol = newton_velocity_tol
         if hasattr(self._cfg, "kappa_mean_mass"):
             self._cfg.kappa_mean_mass = kappa_mean_mass
+        if hasattr(self._cfg, "min_kappa"):
+            self._cfg.min_kappa = float(min_kappa)
+        if hasattr(self._cfg, "fixed_kappa"):
+            self._cfg.fixed_kappa = float(fixed_kappa)
         if hasattr(self._cfg, "per_body_kappa"):
             self._cfg.per_body_kappa = bool(per_body_kappa)
         self._cfg.pcg_tol = pcg_tol
@@ -458,6 +475,27 @@ class Config:
         if hasattr(self._cfg, "bend_phys_scale"):
             self._cfg.bend_phys_scale = float(bend_phys_scale)
 
+        if membrane_model is not None:
+            mm = str(membrane_model).strip().lower()
+            if mm in ("neohookean", "neohookean_shell", "neo_hookean", "neo_hookean_shell", "nhs"):
+                use_neohookean_shell = True
+            elif mm in ("baraff_witkin", "baraff-witkin", "bw", "default"):
+                use_neohookean_shell = False
+            else:
+                raise ValueError(
+                    f"unknown membrane_model {membrane_model!r}; use 'baraff_witkin' or 'neohookean'"
+                )
+        if hasattr(self._cfg, "use_neohookean_shell"):
+            self._cfg.use_neohookean_shell = bool(use_neohookean_shell)
+        if hasattr(self._cfg, "cloth_poisson_rate"):
+            self._cfg.cloth_poisson_rate = float(cloth_poisson_rate)
+        if hasattr(self._cfg, "magnetic_regularization"):
+            self._cfg.magnetic_regularization = float(magnetic_regularization)
+        if hasattr(self._cfg, "magnetic_cutoff_on"):
+            self._cfg.magnetic_cutoff_on = float(magnetic_cutoff_on)
+        if hasattr(self._cfg, "magnetic_cutoff_off"):
+            self._cfg.magnetic_cutoff_off = float(magnetic_cutoff_off)
+
         for k, v in kwargs.items():
             if hasattr(self._cfg, k):
                 setattr(self._cfg, k, v)
@@ -518,6 +556,7 @@ class Engine:
         self._engine.set_config(self._config.native)
         self._engine.init_cuda()
         self._finalized = False
+        self._abd_load_transforms: dict[int, np.ndarray] = {}
 
     @property
     def native(self) -> _C.SimEngine:
@@ -598,6 +637,10 @@ class Engine:
                 resolved = candidate
 
         self._engine.load_mesh(resolved, dimensions, bt, transform, young_modulus, bb)
+        if bt == 0:
+            recs = self._engine.get_all_load_records()
+            if recs and recs[-1].body_type == 0:
+                self._abd_load_transforms[int(recs[-1].body_offset)] = np.asarray(transform, dtype=np.float64).copy()
         if density is not None:
             # The body just loaded is the last load record.
             self._engine.set_soft_body_density(
@@ -624,6 +667,10 @@ class Engine:
         self._engine.load_mesh_from_data(verts, fcs, verts_per_face,
                                          dimensions, bt, transform,
                                          young_modulus, bb)
+        if bt == 0:
+            recs = self._engine.get_all_load_records()
+            if recs and recs[-1].body_type == 0:
+                self._abd_load_transforms[int(recs[-1].body_offset)] = np.asarray(transform, dtype=np.float64).copy()
 
     # ------------------------------------------------------------------
     # Liquid (MPM Lite water solved monolithically with IPC)
@@ -1225,6 +1272,7 @@ class Engine:
         """
         self._engine.reset()
         self._finalized = False
+        self._abd_load_transforms.clear()
 
     # ---- State queries ----
 
@@ -1731,3 +1779,219 @@ class Engine:
 
     def get_all_joint_infos(self):
         return self._engine.get_all_joint_infos()
+
+    # ------------------------------------------------------------------
+    # Variational Multi-Dipole Permanent Magnets (Lean-4 verified)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _rigid_rotation_from_transform(T: np.ndarray) -> np.ndarray:
+        """Extract pure SO(3) rotation from a 4x4 load transform (removes uniform scale)."""
+        M = np.asarray(T[:3, :3], dtype=np.float64)
+        U, _, Vt = np.linalg.svd(M)
+        R = U @ Vt
+        if np.linalg.det(R) < 0.0:
+            U[:, -1] *= -1.0
+            R = U @ Vt
+        return R
+
+    def add_magnetic_dipoles(
+        self,
+        body_id: int,
+        positions,
+        moments,
+        frame: str = "body",
+    ) -> None:
+        """Attach permanent-magnet sub-dipoles to an ABD body before :meth:`finalize`.
+
+        Args:
+            body_id: ABD body index (0-based).
+            positions: Array of shape (K, 3) or (3,) in meters.
+            moments: Array of shape (K, 3) or (3,) in A*m^2.
+            frame: ``"body"`` (default) transforms positions/moments by the ABD body's
+                load-time 4x4 transform (falling back to identity if loaded via URDF);
+                ``"world"`` interprets positions/moments directly in world coordinates.
+        """
+        pos = np.ascontiguousarray(positions, dtype=np.float64).reshape(-1, 3)
+        mom = np.ascontiguousarray(moments, dtype=np.float64).reshape(-1, 3)
+        if pos.shape != mom.shape:
+            raise ValueError(f"positions shape {pos.shape} != moments shape {mom.shape}")
+        if frame == "body":
+            T = self._abd_load_transforms.get(int(body_id))
+            if T is not None:
+                R_rot = self._rigid_rotation_from_transform(T)
+                pos = (pos @ T[:3, :3].T) + T[:3, 3]
+                mom = mom @ R_rot.T
+        elif frame != "world":
+            raise ValueError(f"frame must be 'body' or 'world', got {frame!r}")
+        self._engine.add_magnetic_dipoles_batch(
+            int(body_id),
+            np.ascontiguousarray(pos, dtype=np.float64),
+            np.ascontiguousarray(mom, dtype=np.float64),
+        )
+
+    def add_permanent_magnet_box(
+        self,
+        body_id: int,
+        center,
+        half_extents,
+        remanence_vec,
+        order: int = 2,
+        orientation=None,
+        frame: str = "body",
+    ) -> np.ndarray:
+        """Attach a uniformly magnetized cuboid permanent magnet (e.g. NdFeB N52)
+        using Lean-4 verified Gauss-Legendre volume quadrature.
+
+        For ``order=2`` (default, 8 sub-dipoles at ``(+-hx/sqrt(3), +-hy/sqrt(3), +-hz/sqrt(3))``),
+        total dipole moment, centroid, and all 3x3 quadrupole / second geometric moments
+        match the exact solid magnet analytically.
+
+        Args:
+            body_id: ABD body index.
+            center: Magnet center (3,) in meters (in ``frame``).
+            half_extents: Half side lengths ``(hx, hy, hz)`` in meters.
+            remanence_vec: Remanence vector ``B_r`` (3,) in Tesla (e.g. ``(0, 0, 1.45)`` for N52).
+            order: Quadrature order per axis (1 -> 1 dipole, 2 -> 8 dipoles [recommended], >=3 -> order^3).
+            orientation: Optional 3x3 rotation matrix orienting the cuboid in ``frame``.
+            frame: ``"body"`` (default) or ``"world"``.
+
+        Returns:
+            ``(K, 3)`` array of sub-dipole positions in ``frame``.
+        """
+        mu0 = 4.0 * np.pi * 1e-7
+        c = np.asarray(center, dtype=np.float64).reshape(3)
+        h = np.asarray(half_extents, dtype=np.float64).reshape(3)
+        Br = np.asarray(remanence_vec, dtype=np.float64).reshape(3)
+        if np.any(h <= 0.0):
+            raise ValueError(f"half_extents must be strictly positive, got {h}")
+        if order < 1:
+            raise ValueError(f"order must be >= 1, got {order}")
+        vol = 8.0 * float(h[0] * h[1] * h[2])
+        m_total = (vol / mu0) * Br
+
+        if order == 1:
+            nodes = np.zeros((1, 3), dtype=np.float64)
+            weights = np.ones((1,), dtype=np.float64)
+        elif order == 2:
+            s = 1.0 / np.sqrt(3.0)
+            nodes = np.array(
+                [[sx * h[0] * s, sy * h[1] * s, sz * h[2] * s]
+                 for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)],
+                dtype=np.float64,
+            )
+            weights = np.full((8,), 1.0 / 8.0, dtype=np.float64)
+        else:
+            xi, wi = np.polynomial.legendre.leggauss(int(order))
+            wi = 0.5 * wi
+            gx, gy, gz = np.meshgrid(xi * h[0], xi * h[1], xi * h[2], indexing="ij")
+            wx, wy, wz = np.meshgrid(wi, wi, wi, indexing="ij")
+            nodes = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1)
+            weights = (wx * wy * wz).ravel()
+
+        if orientation is not None:
+            R_loc = np.asarray(orientation, dtype=np.float64).reshape(3, 3)
+            nodes = nodes @ R_loc.T
+        positions = c[None, :] + nodes
+        moments = weights[:, None] * m_total[None, :]
+        self.add_magnetic_dipoles(body_id, positions, moments, frame=frame)
+        return positions
+
+    def add_permanent_magnet_cylinder(
+        self,
+        body_id: int,
+        center,
+        radius: float,
+        half_height: float,
+        axis,
+        remanence_vec,
+        order: int = 2,
+        frame: str = "body",
+    ) -> np.ndarray:
+        """Attach a uniformly magnetized cylindrical permanent magnet using Lean-4
+        verified ring-Gauss volume quadrature.
+
+        For ``order=2`` (default, 8 sub-dipoles on two axial planes ``+-hz/sqrt(3)``
+        at ring radius ``a/sqrt(2)`` and 4 quadrature azimuths), total moment, centroid,
+        and all 3x3 cylinder second moments ``(a^2/4, a^2/4, hz^2/3)`` are exact.
+        """
+        mu0 = 4.0 * np.pi * 1e-7
+        c = np.asarray(center, dtype=np.float64).reshape(3)
+        a = float(radius)
+        hz = float(half_height)
+        ax = np.asarray(axis, dtype=np.float64).reshape(3)
+        Br = np.asarray(remanence_vec, dtype=np.float64).reshape(3)
+        if a <= 0.0 or hz <= 0.0:
+            raise ValueError(f"radius and half_height must be > 0, got {a}, {hz}")
+        ax_norm = float(np.linalg.norm(ax))
+        if ax_norm < 1e-12:
+            raise ValueError("cylinder axis must be non-zero")
+        e3 = ax / ax_norm
+        ref = np.array([1.0, 0.0, 0.0]) if abs(e3[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        e1 = np.cross(e3, ref)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(e3, e1)
+
+        vol = np.pi * a * a * (2.0 * hz)
+        m_total = (vol / mu0) * Br
+
+        if order == 1:
+            nodes = np.zeros((1, 3), dtype=np.float64)
+            weights = np.ones((1,), dtype=np.float64)
+        elif order == 2:
+            rr = a / np.sqrt(2.0)
+            zz = hz / np.sqrt(3.0)
+            pts = []
+            for sz in (-1.0, 1.0):
+                for ang in (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi):
+                    pts.append(rr * (np.cos(ang) * e1 + np.sin(ang) * e2) + (sz * zz) * e3)
+            nodes = np.asarray(pts, dtype=np.float64)
+            weights = np.full((8,), 1.0 / 8.0, dtype=np.float64)
+        else:
+            nz = int(order)
+            nr = max(2, (int(order) + 1) // 2)
+            nt = 2 * int(order)
+            zi, wz = np.polynomial.legendre.leggauss(nz)
+            wz = 0.5 * wz
+            ui, wu = np.polynomial.legendre.leggauss(nr)
+            wu = 0.5 * wu
+            ri = a * np.sqrt(0.5 * (ui + 1.0))  # exact area-measure quadrature in r^2
+            thetas = np.linspace(0.0, 2.0 * np.pi, nt, endpoint=False)
+            pts = []
+            wts = []
+            for iz in range(nz):
+                for ir in range(nr):
+                    for it in range(nt):
+                        ang = thetas[it]
+                        pts.append(ri[ir] * (np.cos(ang) * e1 + np.sin(ang) * e2) + (zi[iz] * hz) * e3)
+                        wts.append(wz[iz] * wu[ir] / nt)
+            nodes = np.asarray(pts, dtype=np.float64)
+            weights = np.asarray(wts, dtype=np.float64)
+
+        positions = c[None, :] + nodes
+        moments = weights[:, None] * m_total[None, :]
+        self.add_magnetic_dipoles(body_id, positions, moments, frame=frame)
+        return positions
+
+    def set_magnetic_scale(self, scale: float) -> None:
+        """Scale all permanent-magnet dipole interactions at runtime (0.0 disables)."""
+        self._engine.set_magnetic_scale(float(scale))
+
+    def get_magnetic_scale(self) -> float:
+        return float(self._engine.get_magnetic_scale())
+
+    def get_magnetic_wrench(self, body_id: int):
+        """Return ``(force_N (3,), torque_Nm (3,) about body COM, total_energy_J)``."""
+        return self._engine.get_magnetic_wrench(int(body_id))
+
+    def get_magnetic_energy(self) -> float:
+        """Return current total physical magnetic potential energy U in Joules (without dt^2)."""
+        return float(self._engine.get_magnetic_energy())
+
+    @property
+    def num_magnetic_dipoles(self) -> int:
+        return int(self._engine.get_magnetic_dipole_count())
+
+    @property
+    def num_magnetic_pairs(self) -> int:
+        return int(self._engine.get_magnetic_pair_count())

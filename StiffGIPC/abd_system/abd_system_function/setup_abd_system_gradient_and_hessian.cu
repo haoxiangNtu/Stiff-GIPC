@@ -510,6 +510,7 @@ void ABDSystem::setup_abd_system_gradient_hessian(ABDSimData& sim_data,
     _cal_abd_revolute_driving_gradient_and_hessian(sim_data);
     _cal_abd_prismatic_gradient_and_hessian(sim_data);
     _cal_abd_prismatic_driving_gradient_and_hessian(sim_data);
+    _cal_abd_magnetic_gradient_and_hessian(sim_data);
     _cal_abd_stitch_gradient_and_hessian(sim_data);
     _cal_abd_system_barrier_gradient(sim_data, vertex_barrier_gradient);
     _abd_binned_close(sim_data);
@@ -524,6 +525,7 @@ void ABDSystem::setup_abd_non_contact_gradient(ABDSimData& sim_data)
     _cal_abd_revolute_driving_gradient_and_hessian(sim_data);
     _cal_abd_prismatic_gradient_and_hessian(sim_data);
     _cal_abd_prismatic_driving_gradient_and_hessian(sim_data);
+    _cal_abd_magnetic_gradient_and_hessian(sim_data);
     _cal_abd_stitch_gradient_and_hessian(sim_data);
     _abd_binned_close(sim_data);  // [4.3] combine binned coupling gradient/Hessian into ABD buffers
 }
@@ -548,6 +550,7 @@ void ABDSystem::setup_abd_system_gradient_hessian(ABDSimData& sim_data,
     _cal_abd_revolute_driving_gradient_and_hessian(sim_data);
     _cal_abd_prismatic_gradient_and_hessian(sim_data);
     _cal_abd_prismatic_driving_gradient_and_hessian(sim_data);
+    _cal_abd_magnetic_gradient_and_hessian(sim_data);
     _cal_abd_stitch_gradient_and_hessian(sim_data);
     _cal_abd_system_barrier_gradient(sim_data, vertex_barrier_gradient);
     _abd_binned_close(sim_data);  // [4.3] combine binned coupling gradient/Hessian into ABD buffers
@@ -580,6 +583,7 @@ int ABDSystem::preconvert_abd_contacts_and_reserve(ABDSimData& sim_data,
         + (global_triplets.abd_abd_contact_num * 16 + abd_body_count * 10
            + m_num_joints * 16 + m_num_revolute_driving * 16
            + m_num_prismatic * 16 + m_num_prismatic_driving * 16
+           + m_num_mag_body_pairs * 16
            + m_stitch_count * 4);
     const size_t need = 2ull * static_cast<size_t>(new_triplet_offset)
                       + static_cast<size_t>(std::max(0, fem_reserved_triplets)) + 65536ull;
@@ -1160,6 +1164,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
        && fem_reserved_triplets == 0
        && m_num_joints == 0 && m_num_revolute_driving == 0
        && m_num_prismatic == 0 && m_num_prismatic_driving == 0
+       && m_num_mag_body_pairs == 0
        && m_stitch_count == 0)
     {
         const int nb    = static_cast<int>(abd_body_count);
@@ -1253,12 +1258,14 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
     int revolute_driving_triplet_blocks = m_num_revolute_driving * 16;
     int prismatic_triplet_blocks = m_num_prismatic * 16;
     int prismatic_driving_triplet_blocks = m_num_prismatic_driving * 16;
+    int mag_triplet_blocks = m_num_mag_body_pairs * 16;
     int stitch_triplet_blocks = m_stitch_count * 4;
     int new_triplet_offset =
         global_triplets.fem_fem_contact_num + global_triplets.abd_fem_contact_num * 4
         + (global_triplets.abd_abd_contact_num * 16 + abd_body_count * 10
            + joint_triplet_blocks + revolute_driving_triplet_blocks
            + prismatic_triplet_blocks + prismatic_driving_triplet_blocks
+           + mag_triplet_blocks
            + stitch_triplet_blocks);
     const int scratch_offset = new_triplet_offset + std::max(0, fem_reserved_triplets);
 
@@ -1399,6 +1406,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         16 * global_triplets.abd_abd_contact_num + abd_body_count * 10
         + joint_triplet_blocks + revolute_driving_triplet_blocks
         + prismatic_triplet_blocks + prismatic_driving_triplet_blocks
+        + mag_triplet_blocks
         + stitch_triplet_blocks;
 
     // Write joint cross-body Hessian triplets
@@ -1527,6 +1535,36 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
                    });
     }
 
+    // Write permanent-magnet movable-movable cross-body Hessian triplets
+    if(m_num_mag_body_pairs > 0)
+    {
+        int mag_output_start = scratch_offset + h_abd_abd_contact_start_id
+                               + write_offset + 10 * body_hessian_size;
+        if(bcooNum > 0)
+            mag_output_start += 16 * bcooNum;
+        mag_output_start += joint_triplet_blocks;
+        mag_output_start += revolute_driving_triplet_blocks;
+        mag_output_start += prismatic_triplet_blocks;
+        mag_output_start += prismatic_driving_triplet_blocks;
+
+        ParallelFor(abd_small_block())
+            .kernel_name("write_mag_cross_hessian")
+            .apply(m_num_mag_body_pairs,
+                   [body_pairs    = m_mag_body_pairs.cviewer().name("mag_body_pairs"),
+                    cross_hessian = m_mag_cross_hessian.cviewer().name("mag_cross_hessian"),
+                    triplet_out   = global_triplets.block_values(),
+                    row_out       = global_triplets.block_row_indices(),
+                    col_out       = global_triplets.block_col_indices(),
+                    mag_output_start] __device__(int j) mutable
+                   {
+                       const auto& bp = body_pairs(j);
+                       const auto  H_ab = cross_hessian(j);
+                       const int   offset = mag_output_start + j * 16;
+                       write_cross_body_triplet_cv2(
+                           triplet_out, row_out, col_out, bp.body_a, bp.body_b, H_ab, offset);
+                   });
+    }
+
     // Write bilateral stitch spring ABD-FEM cross-Hessian triplets
     if(m_stitch_count > 0 && m_d_stitch_paired_vertex)
     {
@@ -1540,6 +1578,7 @@ void ABDSystem::_setup_abd_system_hessian(ABDSimData& sim_data,
         stitch_output_start += revolute_driving_triplet_blocks;
         stitch_output_start += prismatic_triplet_blocks;
         stitch_output_start += prismatic_driving_triplet_blocks;
+        stitch_output_start += mag_triplet_blocks;
 
         ParallelFor(abd_small_block())
             .kernel_name("write_stitch_cross_hessian")
@@ -3371,7 +3410,8 @@ void ABDSystem::_cal_abd_system_preconditioner(ABDSimData&  sim_data,
     }();
     static const bool s_spmv_det = (std::getenv("STIFF_SPMV_DET") != nullptr);
     const bool has_abd_joints =
-        (m_num_joints + m_num_revolute_driving + m_num_prismatic + m_num_prismatic_driving) > 0;
+        (m_num_joints + m_num_revolute_driving + m_num_prismatic
+         + m_num_prismatic_driving + m_num_mag_body_pairs) > 0;
     const auto& cinfo       = sim_data.abd_fem_count_info();
     const bool  is_pure_abd = (cinfo.fem_body_num == 0 && cinfo.fem_tet_num == 0 && cinfo.fem_tri_num == 0);
     const bool  want_coupled =

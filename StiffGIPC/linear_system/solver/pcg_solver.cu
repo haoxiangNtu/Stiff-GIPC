@@ -1792,13 +1792,9 @@ SizeT PCGSolver::solve(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Fl
 {
     Timer timer{"pcg"};
 
-    if(x.size() > 0)
-        CUDA_SAFE_CALL(cudaMemsetAsync(
-            x.data(), 0, x.size() * sizeof(Float), cudaStreamPerThread));
     z.resize(b.size());
     p.resize(b.size());
     r.resize(b.size());
-    //temp.resize(b.size());
     Ap.resize(b.size());
 
     if(!d_scalars_alloced)
@@ -1814,11 +1810,6 @@ SizeT PCGSolver::solve(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Fl
         d_scalars_alloced = true;
     }
 
-    // [multi-env P3] segmented block-diagonal PCG when enabled + env map present. Each env is a
-    // mathematically independent solve (per-env α/β/convergence) → cross-env bit-identical for
-    // identical envs. ng is the ACTIVE group count, not the fixed slot capacity. ng=1 still uses
-    // segmented kernels so changing batch count never silently changes the numerical algorithm.
-    // Falls back to scalar PCG only when segmentation is disabled or no groups were declared.
     const int* d2g = nullptr;
     int        ng  = 0;
     if(getenv("STIFF_SEGMENTED_PCG") && system_ptr())
@@ -1827,17 +1818,28 @@ SizeT PCGSolver::solve(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Fl
         ng  = system_ptr()->m_s4_ng;
     }
     if(d2g && ng > 0)
+    {
+        if(x.size() > 0)
+            CUDA_SAFE_CALL(cudaMemsetAsync(
+                x.data(), 0, x.size() * sizeof(Float), cudaStreamPerThread));
         return seg_pcg(x, b, m_config.max_iter_ratio * b.size(), d2g, ng);
+    }
 
     // [live-prefix PCG] iterate on the leading m_live_n DOFs when the system declared
-    // the rest exactly inert (see GlobalLinearSystem::live_prefix_for_solve). x was
-    // zeroed over its whole length above, so the dead tail returns exactly 0, as the
-    // full-length solve leaves it. The iteration cap stays max_iter_ratio * b.size().
+    // the rest exactly inert (see GlobalLinearSystem::live_prefix_for_solve). When
+    // n < n_full we pre-zero x over its whole length so the dead tail returns 0;
+    // when n == n_full (standard path), defer zeroing x into pcg() so persistent
+    // kernels (_pcg_small_abd_persistent_k / _pcg_coop_persistent_k), which already
+    // initialize x[i] = 0 and r[i] = b[i] in Phase 0, skip the redundant driver
+    // cudaMemsetAsync(x) and cudaMemcpyAsync(r, b) launches every Newton step.
     const SizeT n_full = b.size();
     const SizeT n      = (m_live_n > 0 && m_live_n < n_full) ? m_live_n : n_full;
     SizeT       n_dot  = n;
     if(n < n_full)
     {
+        if(x.size() > 0)
+            CUDA_SAFE_CALL(cudaMemsetAsync(
+                x.data(), 0, x.size() * sizeof(Float), cudaStreamPerThread));
         // the cub scratch requirement grows with n: size it for the full length once,
         // so every prefix length fits (the lazy query would size it for the first n)
         cub_dot_reserve((int)n_full);
@@ -1926,15 +1928,12 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
     auto      rv    = r.view().subview(0, n);
     auto      pv    = p.view().subview(0, n);
     auto      Apv   = Ap.view().subview(0, n);
-
-    CUDA_SAFE_CALL(cudaMemcpyAsync(
-        rv.data(), b.data(), (size_t)n * sizeof(Float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    const bool spmv_det = (getenv("STIFF_SPMV_DET") != nullptr);
 
     // [v0.9.3] Single-Block Shared-Memory Persistent PCG fast path for pure-ABD (n <= 768)
     {
         static const bool s_no_small_abd =
             (getenv("STIFF_NO_SMALL_ABD_PCG") != nullptr)
-            || (getenv("STIFF_SPMV_DET") != nullptr)
             || (getenv("STIFF_KSUM") != nullptr);
         const Eigen::Matrix3d* sm_vals    = nullptr;
         const int*             sm_rows    = nullptr;
@@ -1943,7 +1942,7 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
         const int*             sm_d_ntrip = nullptr;
         const Matrix12x12*     sm_invd    = nullptr;
         const double*          sm_cinv    = nullptr;
-        if(!s_no_small_abd && m_live_n == 0 && system_ptr()
+        if(!s_no_small_abd && !spmv_det && m_live_n == 0 && system_ptr()
            && system_ptr()->try_get_small_abd_pcg(
                (SizeT)b.size(), sm_vals, sm_rows, sm_cols, sm_ntrip, sm_d_ntrip, sm_invd, sm_cinv))
         {
@@ -1990,7 +1989,6 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
         static const bool s_coop_blocked =
             (s_coop_env <= 0)
             || (getenv("STIFF_NO_COOP_PCG") != nullptr)
-            || (getenv("STIFF_SPMV_DET") != nullptr)
             || (getenv("STIFF_KSUM") != nullptr)
             || (getenv("STIFF_NO_FUSED_PCG") != nullptr);
         struct CoopKernelTable
@@ -2023,7 +2021,7 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
         };
         static const CoopKernelTable s_coop_tbl;
         CoopPcgDesc cdesc;
-        if(!s_coop_blocked && s_coop_tbl.ok && m_live_n == 0 && system_ptr()
+        if(!s_coop_blocked && !spmv_det && s_coop_tbl.ok && m_live_n == 0 && system_ptr()
            && system_ptr()->try_get_coop_pcg((SizeT)b.size(), cdesc))
         {
             const bool hm = (cdesc.mas_total_nodes > 0);
@@ -2116,6 +2114,13 @@ SizeT PCGSolver::pcg(muda::DenseVectorView<Float> x, muda::CDenseVectorView<Floa
             }
         }
     }
+
+    // Fallback non-persistent PCG path: zero x (if not already zeroed by live-prefix branch) and copy r = b.
+    if(!(m_live_n > 0 && (SizeT)n < r.size()))
+        CUDA_SAFE_CALL(cudaMemsetAsync(
+            x.data(), 0, (size_t)n * sizeof(Float), cudaStreamPerThread));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
+        rv.data(), b.data(), (size_t)n * sizeof(Float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
 
     static const bool s_no_fused_pcg = getenv("STIFF_NO_FUSED_PCG") != nullptr;
     const bool fast_pcg = !s_no_fused_pcg

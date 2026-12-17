@@ -54,6 +54,8 @@ void ABDSystem::ensure_energy_buffers(ABDSimData& sim_data)
         m_prismatic_energy_per.resize(m_num_prismatic);
     if(m_num_prismatic_driving > 0 && (int)m_prismatic_driving_energy_per.size() != m_num_prismatic_driving)
         m_prismatic_driving_energy_per.resize(m_num_prismatic_driving);
+    if(m_num_mag_pairs > 0 && (int)m_mag_energy_per_pair.size() != m_num_mag_pairs)
+        m_mag_energy_per_pair.resize(m_num_mag_pairs);
 }
 
 Float ABDSystem::cal_abd_kinetic_energy(ABDSimData& sim_data, bool copy_to_host,
@@ -291,6 +293,12 @@ void ABDSystem::cal_abd_energy_DeviceOut(ABDSimData& sim_data, Float* out_six, b
         cal_abd_prismatic_driving_energy(sim_data, false, stream, out_six + 5);
     else if(!prezeroed)
         CUDA_SAFE_CALL(cudaMemsetAsync(out_six + 5, 0, sizeof(Float), stream));
+    // Note: out_six + 6 is GIPC slot 15 (liquid voxel water energy); do not touch it.
+    // out_six + 7 is GIPC slot 16 (ABD variational permanent magnet dipole energy x dt^2).
+    if(m_num_mag_pairs > 0)
+        cal_abd_magnetic_energy(sim_data, false, stream, out_six + 7);
+    else if(!prezeroed)
+        CUDA_SAFE_CALL(cudaMemsetAsync(out_six + 7, 0, sizeof(Float), stream));
 }
 
 // [multi-env S3] per-env ABD energy: segment-sum each per-element energy array by
@@ -310,6 +318,7 @@ double ABDSystem::cal_abd_energy_perenv(ABDSimData& sim_data,
     total += cal_abd_revolute_driving_energy(sim_data, copy_total_to_host);
     total += cal_abd_prismatic_energy(sim_data, copy_total_to_host);
     total += cal_abd_prismatic_driving_energy(sim_data, copy_total_to_host);
+    total += cal_abd_magnetic_energy(sim_data, copy_total_to_host);
 
     auto abd_count = sim_data.abd_fem_count_info().abd_body_num;
     if(!env_out || !body_to_group) return total;
@@ -363,6 +372,11 @@ double ABDSystem::cal_abd_energy_perenv(ABDSimData& sim_data,
             [E = m_prismatic_driving_energy_per.cviewer().name("PD"),
              d = m_prismatic_driving_data.cviewer().name("pdd"), body_to_group, ng, ebin] __device__(int i) mutable
             { int g = body_to_group[d(i).parent_body_id]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });
+    if(m_num_mag_pairs > 0)
+        ParallelFor(abd_small_block()).apply(m_num_mag_pairs,
+            [E = m_mag_energy_per_pair.cviewer().name("MAG"),
+             d = m_mag_pairs.cviewer().name("mp"), body_to_group, ng, ebin] __device__(int i) mutable
+            { int g = body_to_group[d(i).body_a]; if(g >= 0 && g < ng) binned_deposit(ebin + (size_t)g * BINNED_K, E(i)); });
     // combine bins -> env_out (fixed order, exact)
     ParallelFor(256).apply(ng,
         [ebin, env_out] __device__(int g) mutable

@@ -77,6 +77,8 @@ class BatchedSimEngine
     int num_revolute_drives() const;
     int num_prismatic_drives() const;
     int num_total_drives() const;
+    int num_magnetic_dipoles() const;
+    int num_magnetic_pairs() const;
 
     // Runtime solver toggles (for ablation / switching CUDA Graph or FP32 PCG without rebuilding scene):
     void set_use_cuda_graph(bool enabled);
@@ -112,6 +114,19 @@ class BatchedSimEngine
     // world_axes_Bx3 has shape [num_envs, 3] row-major.
     void set_prismatic_joint_axes(int prismatic_joint_idx,
                                   const double* world_axes_Bx3);
+
+    // ---- Variational Multi-Dipole Permanent Magnets (Domain Randomization & Wrench Readout) ----
+    // Set per-world magnetic strength scale multipliers [num_envs] (host pointer).
+    void set_env_magnet_scales(const double* scales_B);
+    // Zero-copy GPU-direct per-world magnetic strength scales (float32 or float64 CUDA ptr [num_envs]).
+    void set_env_magnet_scales_cuda(uintptr_t d_scales_B, bool is_fp32);
+    // Exact physical magnetic wrench on `body_id` for all worlds:
+    // out_forces_Bx3: [num_envs, 3] (N), out_torques_Bx3: [num_envs, 3] (N*m about body COM),
+    // out_energy_B (optional, may be nullptr): [num_envs] physical magnetic potential energy U (J).
+    void get_magnetic_wrenches(int     body_id,
+                               double* out_forces_Bx3,
+                               double* out_torques_Bx3,
+                               double* out_energy_B = nullptr) const;
 
     // Set single-step drive targets for all worlds (host pointer):
     // targets_BxD has shape [num_envs, num_revolute_drives + num_prismatic_drives].

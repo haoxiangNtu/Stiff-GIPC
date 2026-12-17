@@ -11,6 +11,7 @@
 #include "abd_system/abd_jacobi_matrix.h"
 #include "abd_system/abd_joint_constraint.h"
 #include "abd_system/abd_driving_joint.h"
+#include "magnetics/magnetic_dipole_system.cuh"
 
 namespace gipc
 {
@@ -28,10 +29,13 @@ struct BatchedSceneTemplateHost
     double          friction_rate    = 0.4;
     double          gd_friction_rate = 0.4;
 
-    double          cloth_stretch_stiff = 0.0;
-    double          cloth_shear_stiff   = 0.0;
-    double          bend_stiff          = 0.0;
-    double          strain_rate         = 100.0;
+    double          cloth_stretch_stiff  = 0.0;
+    double          cloth_shear_stiff    = 0.0;
+    double          cloth_mu             = 0.0;
+    double          cloth_lambda         = 0.0;
+    bool            use_neohookean_shell = false;
+    double          bend_stiff           = 0.0;
+    double          strain_rate          = 100.0;
 
     double          abd_kappa                       = 1e8;
     double          joint_strength_ratio            = 100.0;
@@ -128,6 +132,15 @@ struct BatchedSceneTemplateHost
     std::vector<PrismaticDrivingGPUData>        pris_drives;
     std::vector<double>                         pris_ctrl_sr;
     std::vector<double>                         pris_init_ctrl_target;
+
+    // Variational multi-dipole permanent magnets
+    double                                      mag_scale = 1.0;
+    double                                      mag_eps   = 1e-5;
+    double                                      mag_r_on  = 0.0;
+    double                                      mag_r_off = 0.0;
+    std::vector<MagneticSubDipoleGPU>           mag_dipoles;
+    std::vector<MagneticDipolePairGPU>          mag_pairs;
+    std::vector<MagneticBodyPairGPU>            mag_body_pairs;
 
     // Surface mesh & shared LBVH topology
     std::vector<uint32_t> surf_verts;

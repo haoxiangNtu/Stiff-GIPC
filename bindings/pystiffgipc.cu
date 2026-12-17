@@ -125,6 +125,8 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def_readwrite("gd_friction_rate",     &SimEngineConfig::gd_friction_rate)
         .def_readwrite("cloth_thickness",      &SimEngineConfig::cloth_thickness)
         .def_readwrite("cloth_young_modulus",  &SimEngineConfig::cloth_young_modulus)
+        .def_readwrite("cloth_poisson_rate",   &SimEngineConfig::cloth_poisson_rate)
+        .def_readwrite("use_neohookean_shell", &SimEngineConfig::use_neohookean_shell)
         .def_readwrite("bend_young_modulus",   &SimEngineConfig::bend_young_modulus)
         .def_readwrite("bend_yield_angle",     &SimEngineConfig::bend_yield_angle)
         .def_readwrite("bend_plastic_rate",    &SimEngineConfig::bend_plastic_rate)
@@ -136,6 +138,8 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def_readwrite("newton_tol",           &SimEngineConfig::newton_tol)
         .def_readwrite("newton_velocity_tol",  &SimEngineConfig::newton_velocity_tol)
         .def_readwrite("kappa_mean_mass",      &SimEngineConfig::kappa_mean_mass)
+        .def_readwrite("min_kappa",            &SimEngineConfig::min_kappa)
+        .def_readwrite("fixed_kappa",          &SimEngineConfig::fixed_kappa)
         .def_readwrite("per_body_kappa",       &SimEngineConfig::per_body_kappa)
         .def_readwrite("pcg_tol",              &SimEngineConfig::pcg_tol)
         .def_readwrite("relative_dhat",        &SimEngineConfig::relative_dhat)
@@ -164,6 +168,9 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def_readwrite("energy_rel_tol",                   &SimEngineConfig::energy_rel_tol)
         .def_readwrite("skip_all_collision",               &SimEngineConfig::skip_all_collision)
         .def_readwrite("velocity_damping",                 &SimEngineConfig::velocity_damping)
+        .def_readwrite("magnetic_regularization",          &SimEngineConfig::magnetic_regularization)
+        .def_readwrite("magnetic_cutoff_on",               &SimEngineConfig::magnetic_cutoff_on)
+        .def_readwrite("magnetic_cutoff_off",              &SimEngineConfig::magnetic_cutoff_off)
         .def_readwrite("gravity",                          &SimEngineConfig::gravity)
         .def_readwrite("ground_normal",                    &SimEngineConfig::ground_normal)
         .def_readwrite("ground_offset",                    &SimEngineConfig::ground_offset)
@@ -1186,7 +1193,46 @@ PYBIND11_MODULE(pystiffgipc, m)
             for(int i = 0; i < e.get_num_prismatic_joints(); i++)
                 joints.push_back(e.get_prismatic_joint_info(i));
             return joints;
-        });
+        })
+
+        // Variational multi-dipole permanent magnets
+        .def("add_magnetic_dipole", &SimEngine::add_magnetic_dipole,
+             py::arg("body_id"), py::arg("world_pos"), py::arg("world_moment"),
+             "Attach one permanent-magnet sub-dipole (world coords) to ABD body_id. Call BEFORE finalize().")
+        .def("add_magnetic_dipoles_batch",
+             [](SimEngine& self,
+                int body_id,
+                py::array_t<double, py::array::c_style | py::array::forcecast> positions,
+                py::array_t<double, py::array::c_style | py::array::forcecast> moments) {
+                 auto pb = positions.request();
+                 auto mb = moments.request();
+                 if(pb.ndim != 2 || pb.shape[1] != 3 || mb.ndim != 2 || mb.shape[1] != 3 || pb.shape[0] != mb.shape[0])
+                     throw py::value_error("add_magnetic_dipoles_batch: positions and moments must both have shape (K, 3)");
+                 self.add_magnetic_dipoles_batch(body_id,
+                                                 static_cast<const double*>(pb.ptr),
+                                                 static_cast<const double*>(mb.ptr),
+                                                 static_cast<int>(pb.shape[0]));
+             },
+             py::arg("body_id"), py::arg("world_positions"), py::arg("world_moments"),
+             "Bulk-attach K permanent-magnet sub-dipoles (world coords) to ABD body_id. Call BEFORE finalize().")
+        .def("set_magnetic_scale", &SimEngine::set_magnetic_scale, py::arg("scale"),
+             "Runtime global scale multiplier for permanent magnet interactions (default 1.0, 0.0 disables).")
+        .def("get_magnetic_scale", &SimEngine::get_magnetic_scale)
+        .def("get_magnetic_wrench", [](const SimEngine& self, int body_id) {
+            double f[3] = {0.0, 0.0, 0.0};
+            double t[3] = {0.0, 0.0, 0.0};
+            double U = self.get_magnetic_wrench(body_id, f, t);
+            auto fa = py::array_t<double>(3);
+            auto ta = py::array_t<double>(3);
+            std::memcpy(fa.mutable_data(), f, 3 * sizeof(double));
+            std::memcpy(ta.mutable_data(), t, 3 * sizeof(double));
+            return py::make_tuple(fa, ta, U);
+        }, py::arg("body_id"),
+           "Return (force_N (3,), torque_Nm (3,) about body COM, total_energy_J) for ABD body_id.")
+        .def("get_magnetic_energy", &SimEngine::get_magnetic_energy,
+             "Return total physical magnetic potential energy U (Joules, without dt^2).")
+        .def("get_magnetic_dipole_count", &SimEngine::get_magnetic_dipole_count)
+        .def("get_magnetic_pair_count", &SimEngine::get_magnetic_pair_count);
 
     // ---- BatchedConfig ----
     py::class_<BatchedConfig>(m, "BatchedConfig")
@@ -1251,6 +1297,8 @@ PYBIND11_MODULE(pystiffgipc, m)
         .def("num_revolute_drives", &BatchedSimEngine::num_revolute_drives)
         .def("num_prismatic_drives", &BatchedSimEngine::num_prismatic_drives)
         .def("num_total_drives", &BatchedSimEngine::num_total_drives)
+        .def("num_magnetic_dipoles", &BatchedSimEngine::num_magnetic_dipoles)
+        .def("num_magnetic_pairs", &BatchedSimEngine::num_magnetic_pairs)
         .def("set_use_cuda_graph", &BatchedSimEngine::set_use_cuda_graph)
         .def("use_cuda_graph", &BatchedSimEngine::use_cuda_graph)
         .def("set_use_fp32_pcg", &BatchedSimEngine::set_use_fp32_pcg)
@@ -1434,5 +1482,23 @@ PYBIND11_MODULE(pystiffgipc, m)
             return py::array_t<double>({static_cast<int>(v.size())}, v.data());
         })
         .def("vram_allocated_bytes", &BatchedSimEngine::vram_allocated_bytes)
+        .def("set_env_magnet_scales", [](BatchedSimEngine& self,
+                                         py::array_t<double, py::array::c_style | py::array::forcecast> scales) {
+            auto buf = scales.request();
+            if(buf.ndim != 1 || buf.shape[0] != self.num_envs())
+                throw py::value_error("set_env_magnet_scales: expected 1D array of length num_envs");
+            self.set_env_magnet_scales(static_cast<const double*>(buf.ptr));
+        }, py::arg("scales"))
+        .def("set_env_magnet_scales_cuda", &BatchedSimEngine::set_env_magnet_scales_cuda,
+             py::arg("d_scales_ptr"), py::arg("is_fp32") = true)
+        .def("get_magnetic_wrenches", [](const BatchedSimEngine& self, int body_id) {
+            const int B = self.num_envs();
+            auto forces  = py::array_t<double>({B, 3});
+            auto torques = py::array_t<double>({B, 3});
+            auto energy  = py::array_t<double>({B});
+            if(B > 0)
+                self.get_magnetic_wrenches(body_id, forces.mutable_data(), torques.mutable_data(), energy.mutable_data());
+            return py::make_tuple(forces, torques, energy);
+        }, py::arg("body_id"))
         .def("last_stats", &BatchedSimEngine::last_stats, py::return_value_policy::reference_internal);
 }

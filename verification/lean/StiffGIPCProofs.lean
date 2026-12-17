@@ -8,6 +8,8 @@ import StiffGIPCProofs.CollisionAndLineSearch
 import StiffGIPCProofs.ClothJointsAndMPM
 import StiffGIPCProofs.V095AccelerationsAndAudit
 import StiffGIPCProofs.V097NarrowGapOptimizations
+import StiffGIPCProofs.V098NeoHookeanAndMagnetics
+import StiffGIPCProofs.V098MagneticDipoleSystem
 
 /-!
 # Stiff-GIPC Complete Formal Verification Master Suite (Lean 4 + Mathlib)
@@ -195,3 +197,38 @@ physics formulations) and audits axioms of headline theorems to prove zero
 #print axioms StiffGIPC.V097NarrowGapOptimizations.sorted_rows_lower_bound_suffix_exact
 #print axioms StiffGIPC.V097NarrowGapOptimizations.exclusive_scan_last_uid_plus_one_bounds
 #print axioms StiffGIPC.V097NarrowGapOptimizations.fem_graph_mapped_offsets_partition_exact
+
+-- 12. Native 2D NeoHookeanShell, Outer-Newton Zero-Bubble Fusion & Variational ABD Magnetics
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.lame2D_pos_and_equiv
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.nhs2d_rest_zero_energy_and_stress
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.nhs2d_energy_nonneg
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.nhs2d_cauchy_green_rotation_invariant
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.nhs2d_hasDerivAt_sigma1
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.nhs2d_svdfree_stress_matches_principal
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.nhs2d_rest_hessian_spectrum
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.nhs2d_structured_9x9_psd_and_translation_null
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.membrane_graph_key_injective
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.kappa_alignment_corridor_and_fixed_override
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.block_partition_max_exact
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.block_partition_min_exact
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.host_ccd_finalize_no_pairs_exact
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.host_ccd_finalize_within_2cfl_independent_of_refined
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.abd_subdipole_kinematics_strictly_linear
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.ipc_wall_recess_shields_dipole_singularity
+#print axioms StiffGIPC.V098NeoHookeanAndMagnetics.abd_magnetic_pair_spd_pullback_psd
+
+-- 13. Complete Permanent-Magnet Multi-Dipole Quadrature, 9x9 Calculus, Momentum & ABD/B-IPC Proofs
+#print axioms StiffGIPC.V098MagneticDipoleSystem.box8_quadrature_exact_moments
+#print axioms StiffGIPC.V098MagneticDipoleSystem.cyl8_quadrature_exact_moments
+#print axioms StiffGIPC.V098MagneticDipoleSystem.dipole_H9_symmetric
+#print axioms StiffGIPC.V098MagneticDipoleSystem.dipole_potential_swap_symmetric
+#print axioms StiffGIPC.V098MagneticDipoleSystem.dipole_pair_linear_and_angular_momentum_conserved
+#print axioms StiffGIPC.V098MagneticDipoleSystem.coaxial_airpods_attraction_vs_wrong_well_repulsion
+#print axioms StiffGIPC.V098MagneticDipoleSystem.dipole_potential_hasDerivAt_first
+#print axioms StiffGIPC.V098MagneticDipoleSystem.dipole_grad_hasDerivAt_second
+#print axioms StiffGIPC.V098MagneticDipoleSystem.abd_dipole_energy_hasDerivAt_q24
+#print axioms StiffGIPC.V098MagneticDipoleSystem.abd_rigid_virtual_work_wrench_exact
+#print axioms StiffGIPC.V098MagneticDipoleSystem.spd_clamped_H9_pullback_and_fixed_well_diagonal
+#print axioms StiffGIPC.V098MagneticDipoleSystem.newton_spd_modified_direction_strict_descent
+#print axioms StiffGIPC.V098MagneticDipoleSystem.quintic_cutoff_c2_boundary_conditions
+#print axioms StiffGIPC.V098MagneticDipoleSystem.bipc_batched_magnetic_scale_env_invariance

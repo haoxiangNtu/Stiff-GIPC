@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <queue>
 #include <set>
@@ -28,6 +29,7 @@
 #include "abd_system/abd_energy.h"
 #include "abd_system/abd_jacobi_matrix.h"
 #include "abd_system/abd_joint_constraint.h"
+#include "magnetics/magnetic_dipole_system.cuh"
 
 // External device helpers already compiled in stiffgipc_core (-rdc=true):
 extern __device__ int _dType_PT(const double3& v0,
@@ -522,6 +524,15 @@ struct PrismaticAxisOverride
 };
 
 // Read-only single-copy GPU SceneTemplate (POD view passed by value to kernels)
+struct MagBodyPairGroup
+{
+    int  pair_begin;
+    int  pair_end;
+    int  body_a;
+    int  body_b;
+    int4 bsr_slots;  // (aa, ab, ba, bb)
+};
+
 struct DeviceSceneTemplate
 {
     double  dt;
@@ -535,6 +546,9 @@ struct DeviceSceneTemplate
     double  gd_friction_rate;
     double  cloth_stretch_stiff;
     double  cloth_shear_stiff;
+    double  cloth_mu;
+    double  cloth_lambda;
+    int     use_neohookean_shell;
     double  bend_stiff;
     double  strain_rate;
 
@@ -685,6 +699,19 @@ struct DeviceSceneTemplate
     const int4*                    pris_d_bsr_slots;
     const int*                     pris_d_color_order;
 
+    // Variational multi-dipole permanent magnets
+    double                         mag_scale;
+    double                         mag_eps;
+    double                         mag_r_on;
+    double                         mag_r_off;
+    int                            num_mag_dipoles;
+    int                            num_mag_pairs;
+    int                            num_mag_groups;
+    const MagneticSubDipoleGPU*    mag_dipoles;
+    const MagneticDipolePairGPU*   mag_pairs;
+    const MagBodyPairGroup*        mag_groups;
+    const int*                     mag_group_color_order;
+
     // Physical SI implicit PD + rotor armature drive parameters [num_rev_drives + num_pris_drives]
     int           use_physical_pd;
     const double* drive_kp;
@@ -755,6 +782,9 @@ struct DeviceWorldState
 
     // Optional per-world prismatic axis override [num_pris_joints * B_stride] (nullptr if unset)
     PrismaticAxisOverride* pris_axes_override;
+
+    // Per-world permanent magnet strength scale multiplier [B_stride] (RL domain randomization)
+    double* env_magnet_scale;
 
     // Control targets: single-step [num_total_drives * B_stride] and window [window_cap * num_total_drives * B_stride]
     double* ctrl_current;
@@ -1105,6 +1135,8 @@ __global__ void k_reset_all_worlds(DeviceSceneTemplate T, DeviceWorldState W)
     }
 
     W.kappa[e]              = 0.0;
+    if(W.env_magnet_scale)
+        W.env_magnet_scale[e] = T.mag_scale;
     W.E0[e]                 = 0.0;
     W.E1[e]                 = 0.0;
     W.e0_valid[e]           = 0;
@@ -2673,6 +2705,58 @@ __global__ void k_assemble_cloth_tris_color(DeviceSceneTemplate T,
         const double3 p2 = ld_vec3(W.x_all, gv[2], e, Bs);
 
         const __GEIGEN__::Matrix2x2d dmInv = T.tri_dm_inv[tid];
+        const double                 scale = T.dt * T.dt * T.tri_area[tid];
+
+        if(T.use_neohookean_shell)
+        {
+            const double d0 = dmInv.m[0][0], d2 = dmInv.m[0][1];
+            const double d1 = dmInv.m[1][0], d3 = dmInv.m[1][1];
+            const double b[3][2] = {
+                {-(d0 + d1), -(d2 + d3)},
+                { d0,          d2      },
+                { d1,          d3      }
+            };
+            const double e1x = p1.x - p0.x, e1y = p1.y - p0.y, e1z = p1.z - p0.z;
+            const double e2x = p2.x - p0.x, e2y = p2.y - p0.y, e2z = p2.z - p0.z;
+            const double fu[3] = { e1x * d0 + e2x * d1, e1y * d0 + e2y * d1, e1z * d0 + e2z * d1 };
+            const double fv[3] = { e1x * d2 + e2x * d3, e1y * d2 + e2y * d3, e1z * d2 + e2z * d3 };
+
+            double pu[3], pv[3];
+            double Huu[3][3], Hvv[3][3], Huv[3][3];
+            __eval_NeoHookeanShell2D_grad_hess(
+                fu, fv, T.cloth_mu, T.cloth_lambda, scale, !grad_only_to_cgr, pu, pv, Huu, Hvv, Huv);
+
+            for(int a = 0; a < 3; ++a)
+            {
+                if(T.boundary_type[gv[a]] != 0) continue;
+                const int    lv  = static_cast<int>(gv[a]) - T.fem_vert_offset;
+                const double ba0 = b[a][0], ba1 = b[a][1];
+                g_dst[bidx(abd_off + lv * 3 + 0, e, Bs)] += scale * (ba0 * pu[0] + ba1 * pv[0]);
+                g_dst[bidx(abd_off + lv * 3 + 1, e, Bs)] += scale * (ba0 * pu[1] + ba1 * pv[1]);
+                g_dst[bidx(abd_off + lv * 3 + 2, e, Bs)] += scale * (ba0 * pu[2] + ba1 * pv[2]);
+            }
+            if(grad_only_to_cgr) continue;
+
+            for(int ii = 0; ii < 3; ++ii)
+            {
+                if(T.boundary_type[gv[ii]] != 0) continue;
+                for(int jj = 0; jj < 3; ++jj)
+                {
+                    if(T.boundary_type[gv[jj]] != 0) continue;
+                    const int    slot = T.tri_bsr_slots[tid * 9 + ii * 3 + jj];
+                    const double cuu  = b[ii][0] * b[jj][0];
+                    const double cuv  = b[ii][0] * b[jj][1];
+                    const double cvu  = b[ii][1] * b[jj][0];
+                    const double cvv  = b[ii][1] * b[jj][1];
+                    for(int r = 0; r < 3; ++r)
+                        for(int c = 0; c < 3; ++c)
+                            W.fem_bsr_val[bidx(static_cast<size_t>(slot) * 9 + r * 3 + c, e, Bs)] +=
+                                cuu * Huu[r][c] + cuv * Huv[r][c] + cvu * Huv[c][r] + cvv * Hvv[r][c];
+                }
+            }
+            continue;
+        }
+
         const __GEIGEN__::Matrix6x9d PFPX  = __computePFDsPX3D_6x9_double(dmInv);
 
         __GEIGEN__::Matrix3x2d Ds;
@@ -2685,7 +2769,6 @@ __global__ void k_assemble_cloth_tris_color(DeviceSceneTemplate T,
             F, T.cloth_stretch_stiff, T.cloth_shear_stiff, T.strain_rate);
         const __GEIGEN__::Vector6    pepf  = __GEIGEN__::__Mat3x2_to_vec6_double(PEPF);
         const __GEIGEN__::Matrix9x6d PFPXT = __GEIGEN__::__Transpose6x9(PFPX);
-        const double                 scale = T.dt * T.dt * T.tri_area[tid];
         const __GEIGEN__::Vector9    f =
             __GEIGEN__::__s_vec9_multiply(__GEIGEN__::__M9x6_v6_multiply(PFPXT, pepf), scale);
 
@@ -3064,6 +3147,432 @@ __global__ void k_assemble_abd_couplings_color(DeviceSceneTemplate T,
             add_abd_block12(W.abd_bsr_val, slots.z, e, Bs, Hpc, true);
         }
     }
+}
+
+// Parallel 64-thread-per-(env, body_pair_group) zero-atomic 0-ULP deterministic magnetic assembly.
+// Grid: (n_envs, color_groups), Block: (64, 1). Each thread evaluates a strided slice of sub-dipole
+// pairs using normalized FP32 6x6/9x9 SPD projection (exact FP64 gradient) and reduces deterministically
+// in exact thread index order 0..63 via 6 KB shared memory.
+__global__ void k_assemble_abd_magnetics_group(DeviceSceneTemplate T,
+                                               DeviceWorldState    W,
+                                               const int*          envs,
+                                               int                 n_envs,
+                                               int                 c_begin,
+                                               bool                grad_only_to_cgr)
+{
+    const int ai = blockIdx.x;
+    if(ai >= n_envs) return;
+    const int e   = envs[ai];
+    const int tid = threadIdx.x;  // 0..63
+    const int Bs  = W.B_stride;
+
+    const double mscale = W.env_magnet_scale ? W.env_magnet_scale[e] : T.mag_scale;
+    if(mscale == 0.0)
+        return;
+
+    const int              gid = T.mag_group_color_order[c_begin + blockIdx.y];
+    const MagBodyPairGroup grp = T.mag_groups[gid];
+    const bool a_fixed = (T.abd_is_fixed[grp.body_a] != 0);
+    const bool b_fixed = (T.abd_is_fixed[grp.body_b] != 0);
+    if(a_fixed && b_fixed)
+        return;
+
+    __shared__ double s_qA[12];
+    __shared__ double s_qB[12];
+    __shared__ double s_red[64][12];
+
+    if(tid < 12)
+        s_qA[tid] = W.abd_q[bidx(grp.body_a * 12 + tid, e, Bs)];
+    else if(tid < 24)
+        s_qB[tid - 12] = W.abd_q[bidx(grp.body_b * 12 + (tid - 12), e, Bs)];
+    __syncthreads();
+
+    double*      g_dst         = grad_only_to_cgr ? W.cg_r : W.rhs_grad;
+    const double dt2_scale     = T.dt * T.dt * mscale;
+    const double abs_dt2_scale = fabs(dt2_scale);
+
+    // Precomputed (row, col) lookup for the 78 upper-triangle entries of a symmetric 12x12 matrix
+    // (computed cleanly on the fly in the reduction sweep).
+    if(a_fixed != b_fixed)
+    {
+        const int    act_body = a_fixed ? grp.body_b : grp.body_a;
+        const int    act_slot = a_fixed ? grp.bsr_slots.w : grp.bsr_slots.x;
+        const double r_sign   = a_fixed ? -1.0 : 1.0;
+
+        double g_loc[12];
+#pragma unroll
+        for(int d = 0; d < 12; ++d) g_loc[d] = 0.0;
+
+        if(grad_only_to_cgr)
+        {
+            for(int pid = grp.pair_begin + tid; pid < grp.pair_end; pid += 64)
+            {
+                const MagneticDipolePairGPU pair = T.mag_pairs[pid];
+                const MagneticSubDipoleGPU  da   = T.mag_dipoles[pair.idx_a];
+                const MagneticSubDipoleGPU  db   = T.mag_dipoles[pair.idx_b];
+                double3 xa, ma, xb, mb;
+                eval_abd_subdipole_pos_mom(s_qA, da.xbar, da.mbar, xa, ma);
+                eval_abd_subdipole_pos_mom(s_qB, db.xbar, db.mbar, xb, mb);
+                const double3 r = make_double3(xa.x - xb.x, xa.y - xb.y, xa.z - xb.z);
+                double g9[9];
+                eval_dipole_pair_grad9(r, ma, mb, T.mag_eps, T.mag_r_on, T.mag_r_off, g9);
+                const double3 xbar = a_fixed ? db.xbar : da.xbar;
+                const double3 mbar = a_fixed ? db.mbar : da.mbar;
+                const double  xv[3] = {xbar.x, xbar.y, xbar.z};
+                const double  mv[3] = {mbar.x, mbar.y, mbar.z};
+                const double* gm    = a_fixed ? (g9 + 6) : (g9 + 3);
+#pragma unroll
+                for(int a = 0; a < 3; ++a)
+                {
+                    g_loc[a] += dt2_scale * (r_sign * g9[a]);
+#pragma unroll
+                    for(int k = 0; k < 3; ++k)
+                        g_loc[3 + 3 * a + k] += dt2_scale * (r_sign * g9[a] * xv[k] + gm[a] * mv[k]);
+                }
+            }
+#pragma unroll
+            for(int d = 0; d < 12; ++d) s_red[tid][d] = g_loc[d];
+            __syncthreads();
+            if(tid < 12)
+            {
+                double sum = 0.0;
+                for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+                g_dst[bidx(act_body * 12 + tid, e, Bs)] += sum;
+            }
+            return;
+        }
+
+        double Hu_loc[78];
+        for(int i = 0; i < 78; ++i) Hu_loc[i] = 0.0;
+
+        for(int pid = grp.pair_begin + tid; pid < grp.pair_end; pid += 64)
+        {
+            const MagneticDipolePairGPU pair = T.mag_pairs[pid];
+            const MagneticSubDipoleGPU  da   = T.mag_dipoles[pair.idx_a];
+            const MagneticSubDipoleGPU  db   = T.mag_dipoles[pair.idx_b];
+            double3 xa, ma, xb, mb;
+            eval_abd_subdipole_pos_mom(s_qA, da.xbar, da.mbar, xa, ma);
+            eval_abd_subdipole_pos_mom(s_qB, db.xbar, db.mbar, xb, mb);
+            const double3 r = make_double3(xa.x - xb.x, xa.y - xb.y, xa.z - xb.z);
+
+            double g9[9];
+            double H6[6][6];
+            eval_dipole_pair_grad_hess6_spd(
+                r, ma, mb, T.mag_eps, T.mag_r_on, T.mag_r_off, a_fixed, dt2_scale < 0.0, g9, H6);
+            accum_dipole_single_body_6_to_upper12(
+                dt2_scale, r_sign,
+                a_fixed ? db.xbar : da.xbar,
+                a_fixed ? db.mbar : da.mbar,
+                g9, a_fixed ? (g9 + 6) : (g9 + 3), H6, g_loc, Hu_loc);
+        }
+
+        // Deterministic reduction of g_loc[0..11]
+#pragma unroll
+        for(int d = 0; d < 12; ++d) s_red[tid][d] = g_loc[d];
+        __syncthreads();
+        if(tid < 12)
+        {
+            double sum = 0.0;
+            for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+            g_dst[bidx(act_body * 12 + tid, e, Bs)] += sum;
+        }
+        __syncthreads();
+
+        // Deterministic reduction of symmetric upper 78 entries of H (7 chunks of 12)
+        if(act_slot >= 0)
+        {
+            const size_t base = static_cast<size_t>(act_slot) * 144;
+            for(int chunk = 0; chunk < 7; ++chunk)
+            {
+                const int off = chunk * 12;
+#pragma unroll
+                for(int d = 0; d < 12; ++d)
+                    s_red[tid][d] = (off + d < 78) ? Hu_loc[off + d] : 0.0;
+                __syncthreads();
+                if(tid < 12 && off + tid < 78)
+                {
+                    const int idx = off + tid;
+                    double sum = 0.0;
+                    for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+                    // Map linear upper-triangle idx in [0..77] -> (rr, cc) with 0 <= rr <= cc < 12
+                    int rr = 0, rem = idx;
+                    while(rem >= 12 - rr) { rem -= (12 - rr); ++rr; }
+                    const int cc = rr + rem;
+                    W.abd_bsr_val[bidx(base + rr * 12 + cc, e, Bs)] += sum;
+                    if(cc != rr)
+                        W.abd_bsr_val[bidx(base + cc * 12 + rr, e, Bs)] += sum;
+                }
+                __syncthreads();
+            }
+        }
+        return;
+    }
+
+    // Both body_a and body_b are movable: full 9x9 SPD clamp + diagonal & cross blocks
+    double gA_loc[12], gB_loc[12];
+#pragma unroll
+    for(int d = 0; d < 12; ++d) { gA_loc[d] = 0.0; gB_loc[d] = 0.0; }
+
+    if(grad_only_to_cgr)
+    {
+        for(int pid = grp.pair_begin + tid; pid < grp.pair_end; pid += 64)
+        {
+            const MagneticDipolePairGPU pair = T.mag_pairs[pid];
+            const MagneticSubDipoleGPU  da   = T.mag_dipoles[pair.idx_a];
+            const MagneticSubDipoleGPU  db   = T.mag_dipoles[pair.idx_b];
+            double3 xa, ma, xb, mb;
+            eval_abd_subdipole_pos_mom(s_qA, da.xbar, da.mbar, xa, ma);
+            eval_abd_subdipole_pos_mom(s_qB, db.xbar, db.mbar, xb, mb);
+            const double3 r = make_double3(xa.x - xb.x, xa.y - xb.y, xa.z - xb.z);
+            double g9[9];
+            eval_dipole_pair_grad9(r, ma, mb, T.mag_eps, T.mag_r_on, T.mag_r_off, g9);
+            const double xa_v[3] = {da.xbar.x, da.xbar.y, da.xbar.z};
+            const double ma_v[3] = {da.mbar.x, da.mbar.y, da.mbar.z};
+            const double xb_v[3] = {db.xbar.x, db.xbar.y, db.xbar.z};
+            const double mb_v[3] = {db.mbar.x, db.mbar.y, db.mbar.z};
+#pragma unroll
+            for(int a = 0; a < 3; ++a)
+            {
+                gA_loc[a] += dt2_scale * g9[a];
+                gB_loc[a] += -dt2_scale * g9[a];
+#pragma unroll
+                for(int k = 0; k < 3; ++k)
+                {
+                    gA_loc[3 + 3 * a + k] += dt2_scale * (g9[a] * xa_v[k] + g9[3 + a] * ma_v[k]);
+                    gB_loc[3 + 3 * a + k] += dt2_scale * (-g9[a] * xb_v[k] + g9[6 + a] * mb_v[k]);
+                }
+            }
+        }
+#pragma unroll
+        for(int d = 0; d < 12; ++d) s_red[tid][d] = gA_loc[d];
+        __syncthreads();
+        if(tid < 12)
+        {
+            double sum = 0.0;
+            for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+            g_dst[bidx(grp.body_a * 12 + tid, e, Bs)] += sum;
+        }
+        __syncthreads();
+#pragma unroll
+        for(int d = 0; d < 12; ++d) s_red[tid][d] = gB_loc[d];
+        __syncthreads();
+        if(tid < 12)
+        {
+            double sum = 0.0;
+            for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+            g_dst[bidx(grp.body_b * 12 + tid, e, Bs)] += sum;
+        }
+        return;
+    }
+
+    double HAA_loc[12][12], HBB_loc[12][12], HAB_loc[12][12];
+    for(int rr = 0; rr < 12; ++rr)
+        for(int cc = 0; cc < 12; ++cc)
+        {
+            HAA_loc[rr][cc] = 0.0;
+            HBB_loc[rr][cc] = 0.0;
+            HAB_loc[rr][cc] = 0.0;
+        }
+
+    for(int pid = grp.pair_begin + tid; pid < grp.pair_end; pid += 64)
+    {
+        const MagneticDipolePairGPU pair = T.mag_pairs[pid];
+        const MagneticSubDipoleGPU  da   = T.mag_dipoles[pair.idx_a];
+        const MagneticSubDipoleGPU  db   = T.mag_dipoles[pair.idx_b];
+        double3 xa, ma, xb, mb;
+        eval_abd_subdipole_pos_mom(s_qA, da.xbar, da.mbar, xa, ma);
+        eval_abd_subdipole_pos_mom(s_qB, db.xbar, db.mbar, xb, mb);
+        const double3 r = make_double3(xa.x - xb.x, xa.y - xb.y, xa.z - xb.z);
+
+        double g9[9];
+        double H9[9][9];
+        eval_dipole_pair_grad_hess9(r, ma, mb, T.mag_eps, T.mag_r_on, T.mag_r_off, false, g9, H9);
+        if(dt2_scale < 0.0)
+        {
+            for(int i = 0; i < 9; ++i)
+                for(int j = 0; j < 9; ++j)
+                    H9[i][j] = -H9[i][j];
+        }
+        project_sym9x9_spd(H9);
+
+        double gA[12], gB[12];
+        double HAA[12][12], HBB[12][12], HAB[12][12];
+        pullback_dipole_to_abd_12(abs_dt2_scale, da.xbar, da.mbar, db.xbar, db.mbar,
+                                  g9, H9, false, false, gA, gB, HAA, HBB, HAB);
+        if(dt2_scale < 0.0)
+        {
+            for(int d = 0; d < 12; ++d) { gA[d] = -gA[d]; gB[d] = -gB[d]; }
+        }
+        for(int d = 0; d < 12; ++d) { gA_loc[d] += gA[d]; gB_loc[d] += gB[d]; }
+        for(int rr = 0; rr < 12; ++rr)
+            for(int cc = 0; cc < 12; ++cc)
+            {
+                HAA_loc[rr][cc] += HAA[rr][cc];
+                HBB_loc[rr][cc] += HBB[rr][cc];
+                HAB_loc[rr][cc] += HAB[rr][cc];
+            }
+    }
+
+    // Reduce gA, gB
+#pragma unroll
+    for(int d = 0; d < 12; ++d) s_red[tid][d] = gA_loc[d];
+    __syncthreads();
+    if(tid < 12)
+    {
+        double sum = 0.0;
+        for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+        g_dst[bidx(grp.body_a * 12 + tid, e, Bs)] += sum;
+    }
+    __syncthreads();
+#pragma unroll
+    for(int d = 0; d < 12; ++d) s_red[tid][d] = gB_loc[d];
+    __syncthreads();
+    if(tid < 12)
+    {
+        double sum = 0.0;
+        for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+        g_dst[bidx(grp.body_b * 12 + tid, e, Bs)] += sum;
+    }
+    __syncthreads();
+
+    // Reduce HAA, HBB, HAB row-by-row (12 rows each)
+    if(grp.bsr_slots.x >= 0)
+    {
+        const size_t base = static_cast<size_t>(grp.bsr_slots.x) * 144;
+        for(int rr = 0; rr < 12; ++rr)
+        {
+#pragma unroll
+            for(int cc = 0; cc < 12; ++cc) s_red[tid][cc] = HAA_loc[rr][cc];
+            __syncthreads();
+            if(tid < 12)
+            {
+                double sum = 0.0;
+                for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+                W.abd_bsr_val[bidx(base + rr * 12 + tid, e, Bs)] += sum;
+            }
+            __syncthreads();
+        }
+    }
+    if(grp.bsr_slots.w >= 0)
+    {
+        const size_t base = static_cast<size_t>(grp.bsr_slots.w) * 144;
+        for(int rr = 0; rr < 12; ++rr)
+        {
+#pragma unroll
+            for(int cc = 0; cc < 12; ++cc) s_red[tid][cc] = HBB_loc[rr][cc];
+            __syncthreads();
+            if(tid < 12)
+            {
+                double sum = 0.0;
+                for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+                W.abd_bsr_val[bidx(base + rr * 12 + tid, e, Bs)] += sum;
+            }
+            __syncthreads();
+        }
+    }
+    if(grp.bsr_slots.y >= 0 || grp.bsr_slots.z >= 0)
+    {
+        for(int rr = 0; rr < 12; ++rr)
+        {
+#pragma unroll
+            for(int cc = 0; cc < 12; ++cc) s_red[tid][cc] = HAB_loc[rr][cc];
+            __syncthreads();
+            if(tid < 12)
+            {
+                double sum = 0.0;
+                for(int t = 0; t < 64; ++t) sum += s_red[t][tid];
+                if(grp.bsr_slots.y >= 0)
+                    W.abd_bsr_val[bidx(static_cast<size_t>(grp.bsr_slots.y) * 144 + rr * 12 + tid, e, Bs)] += sum;
+                if(grp.bsr_slots.z >= 0)
+                    W.abd_bsr_val[bidx(static_cast<size_t>(grp.bsr_slots.z) * 144 + tid * 12 + rr, e, Bs)] += sum;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <typename SrcT>
+__global__ void k_set_env_magnet_scales(int           B,
+                                        const SrcT*   src,
+                                        double*       dst_scales,
+                                        int*          e0_valid)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if(e >= B) return;
+    dst_scales[e] = static_cast<double>(src[e]);
+    if(e0_valid) e0_valid[e] = 0;
+}
+
+__global__ void k_eval_magnetic_wrenches(DeviceSceneTemplate T,
+                                         DeviceWorldState    W,
+                                         int                 body_id,
+                                         double*             out_Bx7)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if(e >= W.B) return;
+    const int Bs = W.B_stride;
+
+    double fx = 0.0, fy = 0.0, fz = 0.0;
+    double tx = 0.0, ty = 0.0, tz = 0.0;
+    double tot_U = 0.0;
+
+    const double mscale = W.env_magnet_scale ? W.env_magnet_scale[e] : T.mag_scale;
+    if(mscale != 0.0 && T.num_mag_pairs > 0)
+    {
+        for(int pid = 0; pid < T.num_mag_pairs; ++pid)
+        {
+            const MagneticDipolePairGPU pair = T.mag_pairs[pid];
+            const MagneticSubDipoleGPU  da   = T.mag_dipoles[pair.idx_a];
+            const MagneticSubDipoleGPU  db   = T.mag_dipoles[pair.idx_b];
+
+            double qA[12], qB[12];
+#pragma unroll
+            for(int d = 0; d < 12; ++d)
+            {
+                qA[d] = W.abd_q[bidx(pair.body_a * 12 + d, e, Bs)];
+                qB[d] = W.abd_q[bidx(pair.body_b * 12 + d, e, Bs)];
+            }
+            double3 xa, ma, xb, mb;
+            eval_abd_subdipole_pos_mom(qA, da.xbar, da.mbar, xa, ma);
+            eval_abd_subdipole_pos_mom(qB, db.xbar, db.mbar, xb, mb);
+
+            const double3 r = make_double3(xa.x - xb.x, xa.y - xb.y, xa.z - xb.z);
+            tot_U += mscale * eval_dipole_pair_energy(r, ma, mb, T.mag_eps, T.mag_r_on, T.mag_r_off);
+
+            if(pair.body_a != body_id && pair.body_b != body_id)
+                continue;
+
+            double g9[9];
+            eval_dipole_pair_grad9(r, ma, mb, T.mag_eps, T.mag_r_on, T.mag_r_off, g9);
+            if(pair.body_a == body_id)
+            {
+                const double3 pA  = make_double3(qA[0], qA[1], qA[2]);
+                const double3 f   = make_double3(-mscale * g9[0], -mscale * g9[1], -mscale * g9[2]);
+                const double3 B   = make_double3(-mscale * g9[3], -mscale * g9[4], -mscale * g9[5]);
+                const double3 arm = make_double3(xa.x - pA.x, xa.y - pA.y, xa.z - pA.z);
+                const double3 t1  = mag_cross3(arm, f);
+                const double3 t2  = mag_cross3(ma, B);
+                fx += f.x; fy += f.y; fz += f.z;
+                tx += t1.x + t2.x; ty += t1.y + t2.y; tz += t1.z + t2.z;
+            }
+            else if(pair.body_b == body_id)
+            {
+                const double3 pB  = make_double3(qB[0], qB[1], qB[2]);
+                const double3 f   = make_double3(mscale * g9[0], mscale * g9[1], mscale * g9[2]);
+                const double3 B   = make_double3(-mscale * g9[6], -mscale * g9[7], -mscale * g9[8]);
+                const double3 arm = make_double3(xb.x - pB.x, xb.y - pB.y, xb.z - pB.z);
+                const double3 t1  = mag_cross3(arm, f);
+                const double3 t2  = mag_cross3(mb, B);
+                fx += f.x; fy += f.y; fz += f.z;
+                tx += t1.x + t2.x; ty += t1.y + t2.y; tz += t1.z + t2.z;
+            }
+        }
+    }
+
+    double* dst = out_Bx7 + static_cast<size_t>(e) * 7;
+    dst[0] = fx; dst[1] = fy; dst[2] = fz;
+    dst[3] = tx; dst[4] = ty; dst[5] = tz;
+    dst[6] = tot_U;
 }
 
 // Compute per-contact barrier gradient & LowRankSlot (1 slot per DCD pair)
@@ -6291,6 +6800,34 @@ __global__ void k_eval_total_energy_chunks(DeviceSceneTemplate T,
             const Vector12                qc  = ld_q12(W.abd_q, drv.child_body_id, e, Bs);
             esum += prismatic_driving_energy(drv, qp, qc) + prismatic_limit_energy(drv, qp, qc);
         }
+        // 4b. ABD variational permanent-magnet dipole energy (x dt^2 * env_magnet_scale[e])
+        if(T.num_mag_pairs > 0)
+        {
+            const double mscale = W.env_magnet_scale ? W.env_magnet_scale[e] : T.mag_scale;
+            if(mscale != 0.0)
+            {
+                double emag = 0.0;
+                for(int pid = lane; pid < T.num_mag_pairs; pid += 256)
+                {
+                    const MagneticDipolePairGPU pair = T.mag_pairs[pid];
+                    const MagneticSubDipoleGPU  da   = T.mag_dipoles[pair.idx_a];
+                    const MagneticSubDipoleGPU  db   = T.mag_dipoles[pair.idx_b];
+                    double qA[12], qB[12];
+#pragma unroll
+                    for(int d = 0; d < 12; ++d)
+                    {
+                        qA[d] = W.abd_q[bidx(pair.body_a * 12 + d, e, Bs)];
+                        qB[d] = W.abd_q[bidx(pair.body_b * 12 + d, e, Bs)];
+                    }
+                    double3 xa, ma, xb, mb;
+                    eval_abd_subdipole_pos_mom(qA, da.xbar, da.mbar, xa, ma);
+                    eval_abd_subdipole_pos_mom(qB, db.xbar, db.mbar, xb, mb);
+                    const double3 r = make_double3(xa.x - xb.x, xa.y - xb.y, xa.z - xb.z);
+                    emag += eval_dipole_pair_energy(r, ma, mb, T.mag_eps, T.mag_r_on, T.mag_r_off);
+                }
+                esum += dt2 * mscale * emag;
+            }
+        }
 
         // 5. Volumetric SNK1 FEM tets (scaled by dt^2)
         double e_elas = 0.0;
@@ -6317,20 +6854,32 @@ __global__ void k_eval_total_energy_chunks(DeviceSceneTemplate T,
             e_elas += 0.5 * (lr * (I2 - 3.0) + vr * Jminus1 * Jminus1) * T.fem_vol[tid];
         }
 
-        // 6. Cloth Baraff-Witkin shell triangles & bending hinges (scaled by dt^2)
+        // 6. Cloth shell triangles (Baraff-Witkin or NeoHookeanShell2D) & bending hinges (scaled by dt^2)
         for(int tid = lane; tid < T.num_tris; tid += 256)
         {
             const uint3   tri     = T.tris[tid];
             const double3 vloc[3] = {ld_vec3(W.x_all, tri.x, e, Bs),
                                      ld_vec3(W.x_all, tri.y, e, Bs),
                                      ld_vec3(W.x_all, tri.z, e, Bs)};
-            e_elas += __cal_BaraffWitkinStretch_energy(vloc,
-                                                       make_uint3(0, 1, 2),
-                                                       T.tri_dm_inv[tid],
-                                                       T.tri_area[tid],
-                                                       T.cloth_stretch_stiff,
-                                                       T.cloth_shear_stiff,
-                                                       T.strain_rate);
+            if(T.use_neohookean_shell)
+            {
+                e_elas += __cal_NeoHookeanShell2D_energy(vloc,
+                                                         make_uint3(0, 1, 2),
+                                                         T.tri_dm_inv[tid],
+                                                         T.tri_area[tid],
+                                                         T.cloth_mu,
+                                                         T.cloth_lambda);
+            }
+            else
+            {
+                e_elas += __cal_BaraffWitkinStretch_energy(vloc,
+                                                           make_uint3(0, 1, 2),
+                                                           T.tri_dm_inv[tid],
+                                                           T.tri_area[tid],
+                                                           T.cloth_stretch_stiff,
+                                                           T.cloth_shear_stiff,
+                                                           T.strain_rate);
+            }
         }
         if(T.bend_stiff > 0.0 && (T.quad_bending_Q || T.use_dihedral_bending))
         {
@@ -7444,6 +7993,8 @@ __global__ void k_reset_selected_worlds(DeviceSceneTemplate T,
             W.pris_stiffness[bidx(i, e, Bs)]   = drv.stiffness;
         }
         W.kappa[e]              = 0.0;
+    if(W.env_magnet_scale)
+        W.env_magnet_scale[e] = T.mag_scale;
         W.E0[e]                 = 0.0;
         W.E1[e]                 = 0.0;
         W.e0_valid[e]           = 0;
@@ -9436,6 +9987,12 @@ struct BatchedSimEngine::Impl
     DeviceBuf<int>                      t_pris_d_color_order;
     std::vector<int>                    pris_d_color_offsets;
 
+    DeviceBuf<MagneticSubDipoleGPU>             t_mag_dipoles;
+    DeviceBuf<MagneticDipolePairGPU>            t_mag_pairs;
+    DeviceBuf<batched_detail::MagBodyPairGroup> t_mag_groups;
+    DeviceBuf<int>                              t_mag_group_color_order;
+    std::vector<int>                            mag_group_color_offsets;
+
     DeviceBuf<uint32_t>                 t_surf_verts;
     DeviceBuf<uint3>                    t_surf_faces;
     DeviceBuf<uint2>                    t_surf_edges;
@@ -9476,6 +10033,7 @@ struct BatchedSimEngine::Impl
     DeviceBuf<double>                               w_pris_target_step_start;
     DeviceBuf<double>                               w_pris_stiff_step_start;
     DeviceBuf<batched_detail::PrismaticAxisOverride> w_pris_axes_override;
+    DeviceBuf<double>                               w_env_magnet_scale;
 
     DeviceBuf<double>                               w_ctrl_current;
     DeviceBuf<double>                               w_ctrl_window;
@@ -9696,6 +10254,9 @@ struct BatchedSimEngine::Impl
         d_tmpl.gd_friction_rate                = h.gd_friction_rate;
         d_tmpl.cloth_stretch_stiff             = h.cloth_stretch_stiff;
         d_tmpl.cloth_shear_stiff               = h.cloth_shear_stiff;
+        d_tmpl.cloth_mu                        = h.cloth_mu;
+        d_tmpl.cloth_lambda                    = h.cloth_lambda;
+        d_tmpl.use_neohookean_shell            = h.use_neohookean_shell ? 1 : 0;
         d_tmpl.bend_stiff                      = h.bend_stiff;
         d_tmpl.strain_rate                     = h.strain_rate;
         d_tmpl.abd_kappa                       = h.abd_kappa;
@@ -10384,6 +10945,7 @@ struct BatchedSimEngine::Impl
         for(const auto& d : h.rev_drives)  add_abd_edge(d.parent_body_id, d.child_body_id);
         for(const auto& j : h.pris_joints) add_abd_edge(j.parent_body_id, j.child_body_id);
         for(const auto& d : h.pris_drives) add_abd_edge(d.parent_body_id, d.child_body_id);
+        for(const auto& mp : h.mag_body_pairs) add_abd_edge(mp.body_a, mp.body_b);
 
         std::vector<int> abd_row_ptr(nb + 1, 0);
         std::vector<int> abd_col_idx;
@@ -10612,6 +11174,53 @@ struct BatchedSimEngine::Impl
         d_tmpl.pris_ctrl_sr       = t_pris_ctrl_sr.ptr;
         d_tmpl.pris_d_bsr_slots   = t_pris_d_bsr_slots.ptr;
         d_tmpl.pris_d_color_order = t_pris_d_color_order.ptr;
+
+        const int nm_d = static_cast<int>(h.mag_dipoles.size());
+        const int nm_p = static_cast<int>(h.mag_pairs.size());
+        std::map<std::pair<int, int>, std::vector<MagneticDipolePairGPU>> mag_by_bodypair;
+        for(const auto& mp : h.mag_pairs)
+            mag_by_bodypair[std::make_pair(mp.body_a, mp.body_b)].push_back(mp);
+
+        std::vector<MagneticDipolePairGPU>            sorted_mag_pairs;
+        std::vector<batched_detail::MagBodyPairGroup> mag_groups;
+        std::vector<std::vector<int>>                 mag_grp_nodes;
+        sorted_mag_pairs.reserve(nm_p);
+        for(const auto& kv : mag_by_bodypair)
+        {
+            const int ba = kv.first.first;
+            const int bb = kv.first.second;
+            const int beg = static_cast<int>(sorted_mag_pairs.size());
+            for(const auto& mp : kv.second)
+                sorted_mag_pairs.push_back(mp);
+            const int end = static_cast<int>(sorted_mag_pairs.size());
+            const int s_aa = find_bsr_slot(abd_row_ptr, abd_col_idx, ba, ba);
+            const int s_bb = find_bsr_slot(abd_row_ptr, abd_col_idx, bb, bb);
+            const bool movable_pair = (h.abd_is_fixed[ba] == 0 && h.abd_is_fixed[bb] == 0);
+            const int s_ab = movable_pair ? find_bsr_slot(abd_row_ptr, abd_col_idx, ba, bb) : -1;
+            const int s_ba = movable_pair ? find_bsr_slot(abd_row_ptr, abd_col_idx, bb, ba) : -1;
+            mag_groups.push_back(batched_detail::MagBodyPairGroup{
+                beg, end, ba, bb, make_int4(s_aa, s_ab, s_ba, s_bb)});
+            mag_grp_nodes.push_back({ba, bb});
+        }
+        const int nm_g = static_cast<int>(mag_groups.size());
+        std::vector<int> mag_grp_order;
+        build_greedy_coloring(nm_g, nb, mag_grp_nodes, mag_grp_order, mag_group_color_offsets);
+
+        t_mag_dipoles.upload(h.mag_dipoles, vram_bytes);
+        t_mag_pairs.upload(sorted_mag_pairs, vram_bytes);
+        t_mag_groups.upload(mag_groups, vram_bytes);
+        t_mag_group_color_order.upload(mag_grp_order, vram_bytes);
+        d_tmpl.mag_scale             = h.mag_scale;
+        d_tmpl.mag_eps               = h.mag_eps;
+        d_tmpl.mag_r_on              = h.mag_r_on;
+        d_tmpl.mag_r_off             = h.mag_r_off;
+        d_tmpl.num_mag_dipoles       = nm_d;
+        d_tmpl.num_mag_pairs         = nm_p;
+        d_tmpl.num_mag_groups        = nm_g;
+        d_tmpl.mag_dipoles           = t_mag_dipoles.ptr;
+        d_tmpl.mag_pairs             = t_mag_pairs.ptr;
+        d_tmpl.mag_groups            = t_mag_groups.ptr;
+        d_tmpl.mag_group_color_order = t_mag_group_color_order.ptr;
 
         // ---- Upload Surface Mesh & Shared Stackless LBVH Topology ----
         t_surf_verts.upload(h.surf_verts, vram_bytes);
@@ -11307,6 +11916,8 @@ struct BatchedSimEngine::Impl
 
         d_ws.kappa            = w_kappa.ptr;
         d_ws.kappa_step_start = w_kappa_step_start.ptr;
+        w_env_magnet_scale.alloc(Bs, vram_bytes);
+        d_ws.env_magnet_scale = w_env_magnet_scale.ptr;
         d_ws.E0               = w_E0.ptr;
         d_ws.E1               = w_E1.ptr;
         d_ws.e0_valid         = w_e0_valid.ptr;
@@ -11565,6 +12176,16 @@ struct BatchedSimEngine::Impl
             if(ce > cb)
                 k_assemble_abd_couplings_color<<<grid2d8(n_envs, ce - cb), dim3(8, 16)>>>(
                     d_tmpl, d_ws, d_envs, n_envs, 3, cb, ce, grad_only_to_cgr);
+        }
+        if(d_tmpl.num_mag_groups > 0)
+        {
+            for(size_t c = 0; c + 1 < mag_group_color_offsets.size(); ++c)
+            {
+                const int cb = mag_group_color_offsets[c], ce = mag_group_color_offsets[c + 1];
+                if(ce > cb)
+                    k_assemble_abd_magnetics_group<<<dim3(n_envs, ce - cb), 64>>>(
+                        d_tmpl, d_ws, d_envs, n_envs, cb, grad_only_to_cgr);
+            }
         }
     }
 
@@ -12259,6 +12880,8 @@ int BatchedSimEngine::num_total_drives() const
 {
     return m_impl->d_tmpl.num_rev_drives + m_impl->d_tmpl.num_pris_drives;
 }
+int BatchedSimEngine::num_magnetic_dipoles() const { return m_impl->d_tmpl.num_mag_dipoles; }
+int BatchedSimEngine::num_magnetic_pairs() const { return m_impl->d_tmpl.num_mag_pairs; }
 
 void BatchedSimEngine::set_use_cuda_graph(bool enabled)
 {
@@ -13015,6 +13638,77 @@ size_t BatchedSimEngine::vram_allocated_bytes() const
 const BatchedStepStats& BatchedSimEngine::last_stats() const
 {
     return m_impl->stats;
+}
+
+void BatchedSimEngine::set_env_magnet_scales(const double* scales_B)
+{
+    const int B = m_impl->d_ws.B;
+    if(B <= 0 || !scales_B) return;
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    CUDA_SAFE_CALL(cudaMemcpy(m_impl->d_ws.env_magnet_scale,
+                              scales_B,
+                              static_cast<size_t>(B) * sizeof(double),
+                              cudaMemcpyHostToDevice));
+    if(m_impl->d_ws.e0_valid)
+        CUDA_SAFE_CALL(cudaMemset(m_impl->d_ws.e0_valid, 0, static_cast<size_t>(B) * sizeof(int)));
+}
+
+void BatchedSimEngine::set_env_magnet_scales_cuda(uintptr_t d_scales_B, bool is_fp32)
+{
+    const int B = m_impl->d_ws.B;
+    if(B <= 0 || !d_scales_B) return;
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    if(is_fp32)
+    {
+        batched_detail::k_set_env_magnet_scales<float><<<(B + 127) / 128, 128>>>(
+            B, reinterpret_cast<const float*>(d_scales_B),
+            m_impl->d_ws.env_magnet_scale, m_impl->d_ws.e0_valid);
+    }
+    else
+    {
+        batched_detail::k_set_env_magnet_scales<double><<<(B + 127) / 128, 128>>>(
+            B, reinterpret_cast<const double*>(d_scales_B),
+            m_impl->d_ws.env_magnet_scale, m_impl->d_ws.e0_valid);
+    }
+}
+
+void BatchedSimEngine::get_magnetic_wrenches(int     body_id,
+                                             double* out_forces_Bx3,
+                                             double* out_torques_Bx3,
+                                             double* out_energy_B) const
+{
+    const int B  = m_impl->d_ws.B;
+    const int nb = m_impl->d_tmpl.abd_body_num;
+    if(B <= 0) return;
+    if(body_id < 0 || body_id >= nb)
+        throw std::invalid_argument("BatchedSimEngine::get_magnetic_wrenches: invalid body_id");
+    CUDA_SAFE_CALL(cudaSetDevice(m_impl->cfg.cuda_device));
+    const size_t need = static_cast<size_t>(B) * 7;
+    if(m_impl->w_export_scratch.count < need)
+        m_impl->w_export_scratch.alloc(need, m_impl->vram_bytes);
+    batched_detail::k_eval_magnetic_wrenches<<<(B + 127) / 128, 128>>>(
+        m_impl->d_tmpl, m_impl->d_ws, body_id, m_impl->w_export_scratch.ptr);
+    std::vector<double> h_buf(need);
+    CUDA_SAFE_CALL(cudaMemcpy(
+        h_buf.data(), m_impl->w_export_scratch.ptr, need * sizeof(double), cudaMemcpyDeviceToHost));
+    for(int e = 0; e < B; ++e)
+    {
+        const double* src = h_buf.data() + static_cast<size_t>(e) * 7;
+        if(out_forces_Bx3)
+        {
+            out_forces_Bx3[e * 3 + 0] = src[0];
+            out_forces_Bx3[e * 3 + 1] = src[1];
+            out_forces_Bx3[e * 3 + 2] = src[2];
+        }
+        if(out_torques_Bx3)
+        {
+            out_torques_Bx3[e * 3 + 0] = src[3];
+            out_torques_Bx3[e * 3 + 1] = src[4];
+            out_torques_Bx3[e * 3 + 2] = src[5];
+        }
+        if(out_energy_B)
+            out_energy_B[e] = src[6];
+    }
 }
 
 }  // namespace gipc

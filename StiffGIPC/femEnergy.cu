@@ -2380,7 +2380,10 @@ __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d*
                                                          int*   col_ids,
                                                          double strainRate,
                                                          int global_hessian_fem_offset,
-                                                         const int* d_global_offset)
+                                                         const int* d_global_offset,
+                                                         bool   use_neohookean_shell,
+                                                         double clothMu,
+                                                         double clothLambda)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= triangleNum)
@@ -2388,7 +2391,7 @@ __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d*
     if(d_global_offset)
         global_offset = *d_global_offset;
 
-    // [v0.9.5 PR4] Structured dF/dx = B (x) I_3 analytical Baraff-Witkin shell
+    // [v0.9.5 PR4 + NeoHookeanShell2D] Structured dF/dx = B (x) I_3 analytical shell
     // gradient + PSD-projected Hessian in registers (zero Matrix6x9/6x6/9x9 stack spill).
     const uint3 tri = triangles[idx];
     const double3 x0 = vertexes[tri.x];
@@ -2410,30 +2413,99 @@ __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d*
     const double fu[3] = { e1x * d0 + e2x * d1, e1y * d0 + e2y * d1, e1z * d0 + e2z * d1 };
     const double fv[3] = { e1x * d2 + e2x * d3, e1y * d2 + e2y * d3, e1z * d2 + e2z * d3 };
 
-    const double I5u = fu[0] * fu[0] + fu[1] * fu[1] + fu[2] * fu[2];
-    const double I5v = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2];
-    const double su  = sqrt(I5u);
-    const double sv  = sqrt(I5v);
-    const double inv_su = (su > 1e-15) ? (1.0 / su) : 0.0;
-    const double inv_sv = (sv > 1e-15) ? (1.0 / sv) : 0.0;
-    const double I6  = fu[0] * fv[0] + fu[1] * fv[1] + fu[2] * fv[2];
-
-    double ucoeff = 1.0 - inv_su;
-    if(I5u > 1.0) ucoeff += 1.5 * strainRate * (su + inv_su - 2.0);
-    double vcoeff = 1.0 - inv_sv;
-    if(I5v > 1.0) vcoeff += 1.5 * strainRate * (sv + inv_sv - 2.0);
-
-    const double k_su = 2.0 * stretchStiff * ucoeff;
-    const double k_sv = 2.0 * stretchStiff * vcoeff;
-    const double k_sh = 2.0 * shearhStiff * I6;
-    const double pu[3] = { k_su * fu[0] + k_sh * fv[0],
-                           k_su * fu[1] + k_sh * fv[1],
-                           k_su * fu[2] + k_sh * fv[2] };
-    const double pv[3] = { k_sv * fv[0] + k_sh * fu[0],
-                           k_sv * fv[1] + k_sh * fu[1],
-                           k_sv * fv[2] + k_sh * fu[2] };
-
     const double sc = IPC_dt * IPC_dt * area[idx];
+    double pu[3], pv[3];
+    double Huu[3][3], Hvv[3][3], Huv[3][3];
+
+    if(use_neohookean_shell)
+    {
+        __eval_NeoHookeanShell2D_grad_hess(
+            fu, fv, clothMu, clothLambda, sc, /*want_hess=*/true, pu, pv, Huu, Hvv, Huv);
+    }
+    else
+    {
+        const double I5u = fu[0] * fu[0] + fu[1] * fu[1] + fu[2] * fu[2];
+        const double I5v = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2];
+        const double su  = sqrt(I5u);
+        const double sv  = sqrt(I5v);
+        const double inv_su = (su > 1e-15) ? (1.0 / su) : 0.0;
+        const double inv_sv = (sv > 1e-15) ? (1.0 / sv) : 0.0;
+        const double I6  = fu[0] * fv[0] + fu[1] * fv[1] + fu[2] * fv[2];
+
+        double ucoeff = 1.0 - inv_su;
+        if(I5u > 1.0) ucoeff += 1.5 * strainRate * (su + inv_su - 2.0);
+        double vcoeff = 1.0 - inv_sv;
+        if(I5v > 1.0) vcoeff += 1.5 * strainRate * (sv + inv_sv - 2.0);
+
+        const double k_su = 2.0 * stretchStiff * ucoeff;
+        const double k_sv = 2.0 * stretchStiff * vcoeff;
+        const double k_sh = 2.0 * shearhStiff * I6;
+        pu[0] = k_su * fu[0] + k_sh * fv[0];
+        pu[1] = k_su * fu[1] + k_sh * fv[1];
+        pu[2] = k_su * fu[2] + k_sh * fv[2];
+        pv[0] = k_sv * fv[0] + k_sh * fu[0];
+        pv[1] = k_sv * fv[1] + k_sh * fu[1];
+        pv[2] = k_sv * fv[2] + k_sh * fu[2];
+
+        // Analytical PSD-projected stretch Hessian scalars
+        const double d_u = (su > 1.0) ? ((su - 1.0) * (3.0 * su * strainRate - 3.0 * strainRate + 2.0) * inv_su) : 0.0;
+        const double d_v = (sv > 1.0) ? ((sv - 1.0) * (3.0 * sv * strainRate - 3.0 * strainRate + 2.0) * inv_sv) : 0.0;
+        const double c_u = (su > 1.0) ? ((3.0 * I5u * strainRate - 3.0 * strainRate + 2.0) * inv_su) : 2.0;
+        const double c_v = (sv > 1.0) ? ((3.0 * I5v * strainRate - 3.0 * strainRate + 2.0) * inv_sv) : 2.0;
+        const double hfu[3] = { fu[0] * inv_su, fu[1] * inv_su, fu[2] * inv_su };
+        const double hfv[3] = { fv[0] * inv_sv, fv[1] * inv_sv, fv[2] * inv_sv };
+
+        // Analytical PSD-projected shear Hessian scalars
+        const double sgn = (I6 >= 0.0) ? 1.0 : -1.0;
+        const double a6  = fabs(I6);
+        const double I2  = I5u + I5v;
+        const double lambda0 = 0.5 * (I2 + sqrt(I2 * I2 + 12.0 * I6 * I6));
+        double q0u[3] = { I6 * fu[0] + lambda0 * fv[0],
+                          I6 * fu[1] + lambda0 * fv[1],
+                          I6 * fu[2] + lambda0 * fv[2] };
+        double q0v[3] = { I6 * fv[0] + lambda0 * fu[0],
+                          I6 * fv[1] + lambda0 * fu[1],
+                          I6 * fv[2] + lambda0 * fu[2] };
+        const double nq2 = q0u[0] * q0u[0] + q0u[1] * q0u[1] + q0u[2] * q0u[2]
+                         + q0v[0] * q0v[0] + q0v[1] * q0v[1] + q0v[2] * q0v[2];
+        const double inv_nq = (nq2 > 0.0) ? (1.0 / sqrt(nq2)) : 0.0;
+        q0u[0] *= inv_nq; q0u[1] *= inv_nq; q0u[2] *= inv_nq;
+        q0v[0] *= inv_nq; q0v[1] *= inv_nq; q0v[2] *= inv_nq;
+
+        const double w[3] = { 0.5 * (q0u[0] + sgn * q0v[0]),
+                              0.5 * (q0u[1] + sgn * q0v[1]),
+                              0.5 * (q0u[2] + sgn * q0v[2]) };
+        const double w2      = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+        const double alpha_I = shearhStiff * a6;
+        const double beta_w  = (w2 > 0.0) ? (shearhStiff * a6 / w2) : 0.0;
+        const double gamma_q = 2.0 * shearhStiff * lambda0;
+
+        const double diag_u = sc * (stretchStiff * d_u + alpha_I);
+        const double diag_v = sc * (stretchStiff * d_v + alpha_I);
+        const double diag_uv = sc * (sgn * alpha_I);
+        const double sc_cu  = sc * stretchStiff * c_u;
+        const double sc_cv  = sc * stretchStiff * c_v;
+        const double sc_bw  = sc * beta_w;
+        const double sc_sbw = sc * sgn * beta_w;
+        const double sc_gq  = sc * gamma_q;
+
+#pragma unroll
+        for(int r = 0; r < 3; ++r)
+        {
+#pragma unroll
+            for(int c = 0; c < 3; ++c)
+            {
+                const double wrwc = w[r] * w[c];
+                Huu[r][c] = ((r == c) ? diag_u : 0.0) + sc_cu * hfu[r] * hfu[c]
+                          - sc_bw * wrwc + sc_gq * q0u[r] * q0u[c];
+                Hvv[r][c] = ((r == c) ? diag_v : 0.0) + sc_cv * hfv[r] * hfv[c]
+                          - sc_bw * wrwc + sc_gq * q0v[r] * q0v[c];
+                Huv[r][c] = ((r == c) ? diag_uv : 0.0)
+                          - sc_sbw * wrwc + sc_gq * q0u[r] * q0v[c];
+            }
+        }
+    }
+
     const unsigned int vids[3] = { tri.x, tri.y, tri.z };
 #pragma unroll
     for(int a = 0; a < 3; ++a)
@@ -2443,65 +2515,6 @@ __global__ void _calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d*
         binned_deposit(g_gbin + (base + 0) * BINNED_K, sc * (ba0 * pu[0] + ba1 * pv[0]));
         binned_deposit(g_gbin + (base + 1) * BINNED_K, sc * (ba0 * pu[1] + ba1 * pv[1]));
         binned_deposit(g_gbin + (base + 2) * BINNED_K, sc * (ba0 * pu[2] + ba1 * pv[2]));
-    }
-
-    // Analytical PSD-projected stretch Hessian scalars
-    const double d_u = (su > 1.0) ? ((su - 1.0) * (3.0 * su * strainRate - 3.0 * strainRate + 2.0) * inv_su) : 0.0;
-    const double d_v = (sv > 1.0) ? ((sv - 1.0) * (3.0 * sv * strainRate - 3.0 * strainRate + 2.0) * inv_sv) : 0.0;
-    const double c_u = (su > 1.0) ? ((3.0 * I5u * strainRate - 3.0 * strainRate + 2.0) * inv_su) : 2.0;
-    const double c_v = (sv > 1.0) ? ((3.0 * I5v * strainRate - 3.0 * strainRate + 2.0) * inv_sv) : 2.0;
-    const double hfu[3] = { fu[0] * inv_su, fu[1] * inv_su, fu[2] * inv_su };
-    const double hfv[3] = { fv[0] * inv_sv, fv[1] * inv_sv, fv[2] * inv_sv };
-
-    // Analytical PSD-projected shear Hessian scalars
-    const double sgn = (I6 >= 0.0) ? 1.0 : -1.0;
-    const double a6  = fabs(I6);
-    const double I2  = I5u + I5v;
-    const double lambda0 = 0.5 * (I2 + sqrt(I2 * I2 + 12.0 * I6 * I6));
-    double q0u[3] = { I6 * fu[0] + lambda0 * fv[0],
-                      I6 * fu[1] + lambda0 * fv[1],
-                      I6 * fu[2] + lambda0 * fv[2] };
-    double q0v[3] = { I6 * fv[0] + lambda0 * fu[0],
-                      I6 * fv[1] + lambda0 * fu[1],
-                      I6 * fv[2] + lambda0 * fu[2] };
-    const double nq2 = q0u[0] * q0u[0] + q0u[1] * q0u[1] + q0u[2] * q0u[2]
-                     + q0v[0] * q0v[0] + q0v[1] * q0v[1] + q0v[2] * q0v[2];
-    const double inv_nq = (nq2 > 0.0) ? (1.0 / sqrt(nq2)) : 0.0;
-    q0u[0] *= inv_nq; q0u[1] *= inv_nq; q0u[2] *= inv_nq;
-    q0v[0] *= inv_nq; q0v[1] *= inv_nq; q0v[2] *= inv_nq;
-
-    const double w[3] = { 0.5 * (q0u[0] + sgn * q0v[0]),
-                          0.5 * (q0u[1] + sgn * q0v[1]),
-                          0.5 * (q0u[2] + sgn * q0v[2]) };
-    const double w2      = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
-    const double alpha_I = shearhStiff * a6;
-    const double beta_w  = (w2 > 0.0) ? (shearhStiff * a6 / w2) : 0.0;
-    const double gamma_q = 2.0 * shearhStiff * lambda0;
-
-    const double diag_u = sc * (stretchStiff * d_u + alpha_I);
-    const double diag_v = sc * (stretchStiff * d_v + alpha_I);
-    const double diag_uv = sc * (sgn * alpha_I);
-    const double sc_cu  = sc * stretchStiff * c_u;
-    const double sc_cv  = sc * stretchStiff * c_v;
-    const double sc_bw  = sc * beta_w;
-    const double sc_sbw = sc * sgn * beta_w;
-    const double sc_gq  = sc * gamma_q;
-
-    double Huu[3][3], Hvv[3][3], Huv[3][3];
-#pragma unroll
-    for(int r = 0; r < 3; ++r)
-    {
-#pragma unroll
-        for(int c = 0; c < 3; ++c)
-        {
-            const double wrwc = w[r] * w[c];
-            Huu[r][c] = ((r == c) ? diag_u : 0.0) + sc_cu * hfu[r] * hfu[c]
-                      - sc_bw * wrwc + sc_gq * q0u[r] * q0u[c];
-            Hvv[r][c] = ((r == c) ? diag_v : 0.0) + sc_cv * hfv[r] * hfv[c]
-                      - sc_bw * wrwc + sc_gq * q0v[r] * q0v[c];
-            Huv[r][c] = ((r == c) ? diag_uv : 0.0)
-                      - sc_sbw * wrwc + sc_gq * q0u[r] * q0v[c];
-        }
     }
 
     const int gnode[3] = { (int)tri.x + global_hessian_fem_offset,
@@ -2558,7 +2571,10 @@ __global__ void _calculate_triangle_fem_gradient(__GEIGEN__::Matrix2x2d* trimInv
                                                  double         stretchStiff,
                                                  double         shearhStiff,
                                                  double         IPC_dt,
-                                                 double         strainRate)
+                                                 double         strainRate,
+                                                 bool           use_neohookean_shell,
+                                                 double         clothMu,
+                                                 double         clothLambda)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= triangleNum)
@@ -2580,24 +2596,35 @@ __global__ void _calculate_triangle_fem_gradient(__GEIGEN__::Matrix2x2d* trimInv
     const double e2x = x2.x - x0.x, e2y = x2.y - x0.y, e2z = x2.z - x0.z;
     const double fu[3] = { e1x * d0 + e2x * d1, e1y * d0 + e2y * d1, e1z * d0 + e2z * d1 };
     const double fv[3] = { e1x * d2 + e2x * d3, e1y * d2 + e2y * d3, e1z * d2 + e2z * d3 };
-    const double I5u = fu[0] * fu[0] + fu[1] * fu[1] + fu[2] * fu[2];
-    const double I5v = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2];
-    const double su  = sqrt(I5u), sv = sqrt(I5v);
-    const double inv_su = 1.0 / su, inv_sv = 1.0 / sv;
-    const double I6  = fu[0] * fv[0] + fu[1] * fv[1] + fu[2] * fv[2];
-    double ucoeff = 1.0 - inv_su;
-    if(I5u > 1.0) ucoeff += 1.5 * strainRate * (su + inv_su - 2.0);
-    double vcoeff = 1.0 - inv_sv;
-    if(I5v > 1.0) vcoeff += 1.5 * strainRate * (sv + inv_sv - 2.0);
-    const double k_su = 2.0 * stretchStiff * ucoeff;
-    const double k_sv = 2.0 * stretchStiff * vcoeff;
-    const double k_sh = 2.0 * shearhStiff * I6;
-    const double pu[3] = { k_su * fu[0] + k_sh * fv[0],
-                           k_su * fu[1] + k_sh * fv[1],
-                           k_su * fu[2] + k_sh * fv[2] };
-    const double pv[3] = { k_sv * fv[0] + k_sh * fu[0],
-                           k_sv * fv[1] + k_sh * fu[1],
-                           k_sv * fv[2] + k_sh * fu[2] };
+
+    double pu[3], pv[3];
+    if(use_neohookean_shell)
+    {
+        double dummy[3][3];
+        __eval_NeoHookeanShell2D_grad_hess(
+            fu, fv, clothMu, clothLambda, 1.0, /*want_hess=*/false, pu, pv, dummy, dummy, dummy);
+    }
+    else
+    {
+        const double I5u = fu[0] * fu[0] + fu[1] * fu[1] + fu[2] * fu[2];
+        const double I5v = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2];
+        const double su  = sqrt(I5u), sv = sqrt(I5v);
+        const double inv_su = 1.0 / su, inv_sv = 1.0 / sv;
+        const double I6  = fu[0] * fv[0] + fu[1] * fv[1] + fu[2] * fv[2];
+        double ucoeff = 1.0 - inv_su;
+        if(I5u > 1.0) ucoeff += 1.5 * strainRate * (su + inv_su - 2.0);
+        double vcoeff = 1.0 - inv_sv;
+        if(I5v > 1.0) vcoeff += 1.5 * strainRate * (sv + inv_sv - 2.0);
+        const double k_su = 2.0 * stretchStiff * ucoeff;
+        const double k_sv = 2.0 * stretchStiff * vcoeff;
+        const double k_sh = 2.0 * shearhStiff * I6;
+        pu[0] = k_su * fu[0] + k_sh * fv[0];
+        pu[1] = k_su * fu[1] + k_sh * fv[1];
+        pu[2] = k_su * fu[2] + k_sh * fv[2];
+        pv[0] = k_sv * fv[0] + k_sh * fu[0];
+        pv[1] = k_sv * fv[1] + k_sh * fu[1];
+        pv[2] = k_sv * fv[2] + k_sh * fu[2];
+    }
     const double sc = IPC_dt * IPC_dt * area[idx];
     const unsigned int vids[3] = { tri.x, tri.y, tri.z };
 #pragma unroll

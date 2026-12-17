@@ -6598,7 +6598,10 @@ __global__ void _get_triangleFEMEnergy_Reduction_3D(double*        squeue,
                                                     double        stretchStiff,
                                                     double        shearStiff,
                                                     double        strainRate,
-                                                    double* penv = nullptr, const int* p2g = nullptr, int ng = 0)
+                                                    double* penv = nullptr, const int* p2g = nullptr, int ng = 0,
+                                                    bool   use_neohookean_shell = false,
+                                                    double clothMu              = 0.0,
+                                                    double clothLambda          = 0.0)
 {
     int idof = blockIdx.x * blockDim.x;
     int idx  = threadIdx.x + idof;
@@ -6608,8 +6611,16 @@ __global__ void _get_triangleFEMEnergy_Reduction_3D(double*        squeue,
     double                   temp = 0.0;
     if(idx < numbers)
     {
-        temp = __cal_BaraffWitkinStretch_energy(
-            vertexes, triangles[idx], triDmInverses[idx], area[idx], stretchStiff, shearStiff, strainRate);
+        if(use_neohookean_shell)
+        {
+            temp = __cal_NeoHookeanShell2D_energy(
+                vertexes, triangles[idx], triDmInverses[idx], area[idx], clothMu, clothLambda);
+        }
+        else
+        {
+            temp = __cal_BaraffWitkinStretch_energy(
+                vertexes, triangles[idx], triDmInverses[idx], area[idx], stretchStiff, shearStiff, strainRate);
+        }
         _penv_energy_accum(penv, p2g, triangles[idx].x, ng, temp);
     }
 
@@ -7756,6 +7767,7 @@ void GIPC::FREE_DEVICE_MEM()
     if(m_fem_hess_capture_stream) { CUDA_SAFE_CALL(cudaStreamDestroy(m_fem_hess_capture_stream));    m_fem_hess_capture_stream = nullptr; }
     if(m_d_fem_asm_offsets)       { CUDA_SAFE_CALL(cudaFree(m_d_fem_asm_offsets));                   m_d_fem_asm_offsets       = nullptr; }
     if(m_h_fem_asm_offsets)       { CUDA_SAFE_CALL(cudaFreeHost(m_h_fem_asm_offsets));               m_h_fem_asm_offsets       = nullptr; }
+    m_last_fem_triplet_start = -1;
     m_fem_hess_key_valid = false;
     if(m_fixed_energy_start_ev)   { CUDA_SAFE_CALL(cudaEventDestroy(m_fixed_energy_start_ev));       m_fixed_energy_start_ev   = nullptr; }
     if(m_fixed_energy_done_ev)    { CUDA_SAFE_CALL(cudaEventDestroy(m_fixed_energy_done_ev));        m_fixed_energy_done_ev    = nullptr; }
@@ -7878,11 +7890,11 @@ void GIPC::MALLOC_DEVICE_MEM()
     ensureHostMailbox();
     CUDA_SAFE_CALL(cudaMalloc((void**)&m_line_search_decision, sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&m_newton_convergence_decision, sizeof(int)));
-    // Device-resident CCD alpha/control chain (see slot layout in GIPC.cuh).
-    CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_alpha_slots, 9 * sizeof(double)));   // slot 8: liquid volume feasible step (1 when absent)
+    // Device-resident CCD alpha/control chain (see slot layout in GIPC.cuh; slot 8 = liquid, slot 9 = max_move).
+    CUDA_SAFE_CALL(cudaMalloc((void**)&m_ccd_alpha_slots, 10 * sizeof(double)));
     {
-        const double one = 1.0;
-        CUDA_SAFE_CALL(cudaMemcpy(m_ccd_alpha_slots + 8, &one, sizeof(double), cudaMemcpyHostToDevice));
+        const double init_tail[2] = {1.0, 0.0};
+        CUDA_SAFE_CALL(cudaMemcpy(m_ccd_alpha_slots + 8, init_tail, 2 * sizeof(double), cudaMemcpyHostToDevice));
     }
 
     CUDA_SAFE_CALL(cudaMemset(_close_cpNum, 0, sizeof(uint32_t)));
@@ -8007,6 +8019,7 @@ void GIPC::init(double m_meanMass, double m_meanVolumn, double3 minConer, double
         + static_cast<long long>(m_abd_system->m_num_revolute_driving) * 16
         + static_cast<long long>(m_abd_system->m_num_prismatic) * 16
         + static_cast<long long>(m_abd_system->m_num_prismatic_driving) * 16
+        + static_cast<long long>(m_abd_system->m_num_mag_body_pairs) * 16
         + static_cast<long long>(softNum) * 4;
     // [liquid] every active voxel writes 36 upper 3x3 blocks (8-node element). Those are
     // node-node blocks of an unpinned point body, so they never feed the pinned-vertex
@@ -9154,6 +9167,202 @@ __global__ void _ccd_final_alpha_combine(double* slots,
     slots[5] = alpha;
     slots[6] = alpha_cfl;
     slots[7] = static_cast<double>(*invalid & kCcdInvalidEffectiveMask);
+}
+
+// [outer-newton zero-bubble] Single-pass 0-ULP order-invariant post-PCG reduction kernels:
+// Fuses {init flags/slots, max_move, surface CFL max_speed, ground_alpha} so all pre-CCD
+// scalars return in ONE async D2H + ONE syncHostMailbox(), eliminating 12+ launches and
+// 1-2 per-Newton host synchronizations.
+__device__ __forceinline__ unsigned long long _nonneg_double_to_ull_nan(double v)
+{
+    if(isnan(v))
+        return 0x7ff8000000000000ULL;  // canonical quiet +NaN (> +Inf > finite >= +0.0)
+    if(!(v > 0.0))
+        return 0ULL;                   // normalizes +0.0 / -0.0 to +0.0
+    return static_cast<unsigned long long>(__double_as_longlong(v));
+}
+
+__global__ void _post_pcg_init_k(double* slots, int* invalid, int* refined_invalid, int n_ref_inv)
+{
+    const int tid = threadIdx.x;
+    if(tid == 0)
+    {
+        slots[0] = 1.0;
+        slots[1] = 1.0;
+        slots[2] = 1.0;
+        slots[3] = 0.0;
+        slots[4] = 1.0;
+        slots[5] = 1.0;
+        slots[6] = 1.0;
+        slots[7] = 0.0;
+        slots[8] = 1.0;
+        slots[9] = 0.0;
+        if(invalid)
+            *invalid = 0;
+    }
+    if(refined_invalid)
+    {
+        for(int i = tid; i < n_ref_inv; i += blockDim.x)
+            refined_invalid[i] = 0;
+    }
+}
+
+__global__ void _post_pcg_move_cfl_ground_k(const double3* __restrict__  move_dir,
+                                            int                          vert_num,
+                                            const double3* __restrict__  vertexes,
+                                            const uint32_t* __restrict__ surf_verts,
+                                            int                          surf_num,
+                                            int                          do_ground,
+                                            const double* __restrict__   g_offset,
+                                            const double3* __restrict__  g_normal,
+                                            double                       slackness,
+                                            const int* __restrict__      point_body_id,
+                                            const int* __restrict__      ground_skip_body,
+                                            int                          ground_body_count,
+                                            double*                      slots,
+                                            int*                         ccd_alpha_invalid)
+{
+    const int idx  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+
+    unsigned long long ull_mv  = 0ULL;
+    unsigned long long ull_spd = 0ULL;
+    unsigned long long ull_ga  = 0x3ff0000000000000ULL;  // 1.0
+
+    if(idx < vert_num)
+    {
+        const double3 m = move_dir[idx];
+        const double  mv = _max_prop_nan(_max_prop_nan(fabs(m.x), fabs(m.y)), fabs(m.z));
+        ull_mv           = _nonneg_double_to_ull_nan(mv);
+    }
+
+    if(idx < surf_num)
+    {
+        const int     svI = static_cast<int>(surf_verts[idx]);
+        const double3 dsv = move_dir[svI];
+        const double  spd = __GEIGEN__::__norm(dsv);
+        ull_spd           = _nonneg_double_to_ull_nan(spd);
+
+        if(do_ground)
+        {
+            bool skip = false;
+            if(point_body_id && ground_skip_body && ground_body_count > 0)
+            {
+                const int bid = point_body_id[svI];
+                if(bid >= 0 && bid < ground_body_count && ground_skip_body[bid])
+                    skip = true;
+            }
+            if(!skip)
+            {
+                const double3 normal = *g_normal;
+                const double  coef   = __GEIGEN__::__v_vec_dot(normal, dsv);
+                double        ga     = 1.0;
+                if(!isfinite(coef))
+                {
+                    if(ccd_alpha_invalid)
+                        atomicOr(ccd_alpha_invalid, kCcdInvalidGlobalGround);
+                    ga = 0.0;
+                }
+                else if(coef > 0.0)
+                {
+                    const double dist = __GEIGEN__::__v_vec_dot(normal, vertexes[svI]) - (*g_offset);
+                    if(!isfinite(dist) || dist <= 0.0)
+                    {
+                        if(ccd_alpha_invalid)
+                            atomicOr(ccd_alpha_invalid, kCcdInvalidGlobalGround);
+                        ga = 0.0;
+                    }
+                    else
+                    {
+                        const double cand = slackness * (dist / coef);
+                        if(cand > 0.0)
+                            ga = fmin(1.0, cand);
+                        else
+                        {
+                            if(ccd_alpha_invalid)
+                                atomicOr(ccd_alpha_invalid, kCcdInvalidGlobalGround);
+                            ga = 0.0;
+                        }
+                    }
+                }
+                ull_ga = (ga <= 0.0) ? 0ULL : static_cast<unsigned long long>(__double_as_longlong(ga));
+            }
+        }
+    }
+
+#pragma unroll
+    for(int off = 16; off > 0; off >>= 1)
+    {
+        const unsigned long long n_mv  = __shfl_down_sync(0xffffffffu, ull_mv, off);
+        const unsigned long long n_spd = __shfl_down_sync(0xffffffffu, ull_spd, off);
+        const unsigned long long n_ga  = __shfl_down_sync(0xffffffffu, ull_ga, off);
+        if(n_mv > ull_mv)   ull_mv  = n_mv;
+        if(n_spd > ull_spd) ull_spd = n_spd;
+        if(n_ga < ull_ga)   ull_ga  = n_ga;
+    }
+
+    __shared__ unsigned long long sm_mv[8];
+    __shared__ unsigned long long sm_spd[8];
+    __shared__ unsigned long long sm_ga[8];
+    if(lane == 0)
+    {
+        sm_mv[wid]  = ull_mv;
+        sm_spd[wid] = ull_spd;
+        sm_ga[wid]  = ull_ga;
+    }
+    __syncthreads();
+
+    if(wid == 0)
+    {
+        unsigned long long b_mv  = (lane < 8) ? sm_mv[lane]  : 0ULL;
+        unsigned long long b_spd = (lane < 8) ? sm_spd[lane] : 0ULL;
+        unsigned long long b_ga  = (lane < 8) ? sm_ga[lane]  : 0x3ff0000000000000ULL;
+#pragma unroll
+        for(int off = 4; off > 0; off >>= 1)
+        {
+            const unsigned long long n_mv  = __shfl_down_sync(0xffffffffu, b_mv, off);
+            const unsigned long long n_spd = __shfl_down_sync(0xffffffffu, b_spd, off);
+            const unsigned long long n_ga  = __shfl_down_sync(0xffffffffu, b_ga, off);
+            if(n_mv > b_mv)   b_mv  = n_mv;
+            if(n_spd > b_spd) b_spd = n_spd;
+            if(n_ga < b_ga)   b_ga  = n_ga;
+        }
+        if(lane == 0)
+        {
+            unsigned long long* ull_slots = reinterpret_cast<unsigned long long*>(slots);
+            if(b_mv > 0ULL)
+                atomicMax(ull_slots + 9, b_mv);
+            if(b_spd > 0ULL)
+                atomicMax(ull_slots + 3, b_spd);
+            if(do_ground && b_ga < 0x3ff0000000000000ULL)
+                atomicMin(ull_slots + 0, b_ga);
+        }
+    }
+}
+
+__global__ void _post_pcg_pack_initial_k(double* slots,
+                                         int     have_ground,
+                                         int     have_self,
+                                         int*    invalid,
+                                         double* squeue0)
+{
+    const double ground = have_ground ? slots[0] : 1.0;
+    const double self   = have_self ? slots[1] : 1.0;
+    slots[0]            = ground;
+    slots[1]            = self;
+    if(have_ground && (!isfinite(ground) || ground <= 0.0 || ground > 1.0))
+        atomicOr(invalid, kCcdInvalidGlobalGround);
+    if(have_self && (!isfinite(self) || self <= 0.0 || self > 1.0))
+        atomicOr(invalid, kCcdInvalidGlobalNarrow);
+    const double ta = (ground < self) ? ground : self;
+    slots[2]        = ta;
+    slots[4]        = 1.0;
+    slots[5]        = ta;
+    slots[6]        = ta;
+    slots[7]        = static_cast<double>((*invalid) & kCcdInvalidEffectiveMask);
+    if(squeue0)
+        *squeue0 = slots[9];
 }
 
 
@@ -11877,8 +12086,11 @@ void calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* triDmInvers
                                              int*             col_ids,
                                              double           IPC_dt,
                                              int global_hessian_fem_offset,
-                                             cudaStream_t     stream          = 0,
-                                             const int*       d_global_offset = nullptr)
+                                             cudaStream_t     stream               = 0,
+                                             const int*       d_global_offset      = nullptr,
+                                             bool             use_neohookean_shell = false,
+                                             double           clothMu              = 0.0,
+                                             double           clothLambda          = 0.0)
 {
     int numbers = triangleNum;
     if(numbers < 1)
@@ -11900,7 +12112,10 @@ void calculate_triangle_fem_gradient_hessian(__GEIGEN__::Matrix2x2d* triDmInvers
                                                                       col_ids,
                                                                       strainRate,
                                                                       global_hessian_fem_offset,
-                                                                      d_global_offset);
+                                                                      d_global_offset,
+                                                                      use_neohookean_shell,
+                                                                      clothMu,
+                                                                      clothLambda);
 }
 
 
@@ -12059,7 +12274,10 @@ void calculate_triangle_fem_gradient(__GEIGEN__::Matrix2x2d* triDmInverses,
                                      double                  stretchStiff,
                                      double                  shearStiff,
                                      double                  IPC_dt,
-                                     double                  strainRate)
+                                     double                  strainRate,
+                                     bool                    use_neohookean_shell = false,
+                                     double                  clothMu              = 0.0,
+                                     double                  clothLambda          = 0.0)
 {
     int numbers = triangleNum;
     if(numbers < 1)
@@ -12067,7 +12285,8 @@ void calculate_triangle_fem_gradient(__GEIGEN__::Matrix2x2d* triDmInverses,
     const unsigned int threadNum = default_threads;
     int                blockNum  = (numbers + threadNum - 1) / threadNum;
     _calculate_triangle_fem_gradient<<<blockNum, threadNum>>>(
-        triDmInverses, vertexes, triangles, area, gradient, triangleNum, stretchStiff, shearStiff, IPC_dt, strainRate);
+        triDmInverses, vertexes, triangles, area, gradient, triangleNum, stretchStiff, shearStiff, IPC_dt, strainRate,
+        use_neohookean_shell, clothMu, clothLambda);
 }
 
 double calcMinMovement(const double3* _moveDir, double* _queue, const int& number)
@@ -12663,6 +12882,11 @@ void compute_H_b(double d, double dHat, double& H)
 
 void GIPC::suggestKappa(double& kappa)
 {
+    if(fixed_kappa_cfg > 0.0)
+    {
+        kappa = fixed_kappa_cfg;
+        return;
+    }
     double H_b;
     // [decouple] kappa's only batch-dependent input is the MERGED bboxDiagSize2 (dHat is already
     // abs_dhat-fixed). STIFF_DECOUPLE_THRESH uses the abs_dhat-fixed eff bbox → kappa batch-invariant
@@ -12675,9 +12899,15 @@ void GIPC::suggestKappa(double& kappa)
     // and dHat/dTol/fDhat (init). uipc-style: stiffness from a physical contact scale, no bbox.
     // Scenes without absolute_dhat keep the classic bbox derivation.
     // [ablation diag] STIFF_DIAG_KAPPA_MERGEDBB forces the old merged-bbox κ (DIAGNOSTIC ONLY).
-    if(!getenv("STIFF_DIAG_KAPPA_MERGEDBB")
+    static const bool s_diag_mergedbb = (getenv("STIFF_DIAG_KAPPA_MERGEDBB") != nullptr);
+    if(!s_diag_mergedbb
        && absolute_dhat > 0.0 && relative_dhat > 0.0)
         bb = (absolute_dhat * absolute_dhat) / (relative_dhat * relative_dhat);
+    if(m_skip_all_collision || dHat <= 0.0 || bb <= 0.0)
+    {
+        kappa = (min_kappa_cfg > 0.0) ? min_kappa_cfg : 0.0;
+        return;
+    }
     compute_H_b(1.0e-16 * bb, dHat, H_b);
     if(meanMass == 0.0)
     {
@@ -12687,24 +12917,40 @@ void GIPC::suggestKappa(double& kappa)
     {
         kappa = minKappaCoef * meanMass / (4.0e-16 * bb * H_b);
     }
-    //    printf("bboxDiagSize2: %f\n", bboxDiagSize2);
-    //    printf("H_b: %f\n", H_b);
-    //    printf("sug Kappa: %f\n", kappa);
+    if(min_kappa_cfg > 0.0 && kappa < min_kappa_cfg)
+    {
+        kappa = min_kappa_cfg;
+    }
 }
 
 void GIPC::upperBoundKappa(double& kappa)
 {
+    if(fixed_kappa_cfg > 0.0)
+    {
+        kappa = fixed_kappa_cfg;
+        return;
+    }
     double H_b;
     double bb = bboxDiagSize2;   // [abs-kappa consistency] absolute_dhat ⇒ absolute κ scale
-    if(!getenv("STIFF_DIAG_KAPPA_MERGEDBB")   // (see suggestKappa; diag = old-bbox escape)
+    static const bool s_diag_mergedbb = (getenv("STIFF_DIAG_KAPPA_MERGEDBB") != nullptr);
+    if(!s_diag_mergedbb          // (see suggestKappa; diag = old-bbox escape)
        && absolute_dhat > 0.0 && relative_dhat > 0.0)
         bb = (absolute_dhat * absolute_dhat) / (relative_dhat * relative_dhat);
+    if(m_skip_all_collision || dHat <= 0.0 || bb <= 0.0)
+    {
+        if(!std::isfinite(kappa))
+            kappa = 0.0;
+        return;
+    }
     compute_H_b(1.0e-16 * bb, dHat, H_b);
     double kappaMax = 100 * minKappaCoef * meanMass / (4.0e-16 * bb * H_b);
-    //printf("max Kappa: %f\n", kappaMax);
     if(meanMass == 0.0)
     {
         kappaMax = 100 * minKappaCoef / (4.0e-16 * bb * H_b);
+    }
+    if(min_kappa_cfg > 0.0 && kappaMax < min_kappa_cfg)
+    {
+        kappaMax = min_kappa_cfg;
     }
 
     if(kappa > kappaMax)
@@ -13039,6 +13285,8 @@ void GIPC::initKappa(device_TetraData& TetMesh)
             Kappa = m_kappa_gap_floor;
         }
         upperBoundKappa(Kappa);
+        if(fixed_kappa_cfg > 0.0)
+            Kappa = fixed_kappa_cfg;
         {   // [diag] STIFF_PRINT_KAPPA=1 prints the adaptive barrier stiffness per step; STIFF_FIXED_KAPPA=<value> pins it (experiment)
             static const char* fixed_env = getenv("STIFF_FIXED_KAPPA");
             static const bool  print_env = getenv("STIFF_PRINT_KAPPA") != nullptr;
@@ -13536,7 +13784,8 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                 abd_blocks += 16LL * (m_abd_system->m_num_joints
                                       + m_abd_system->m_num_revolute_driving
                                       + m_abd_system->m_num_prismatic
-                                      + m_abd_system->m_num_prismatic_driving);
+                                      + m_abd_system->m_num_prismatic_driving
+                                      + m_abd_system->m_num_mag_body_pairs);
             bound += abd_blocks;
         }
         bound += 4096;                                          // fixed slack
@@ -13579,12 +13828,15 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         //calBarrierHessian();
         //calBarrierGradient(contact_grads, Kappa);
 
-        { static int _bc = 0;
-          int on = (_bc++ == 0 && getenv("STIFF_BAR_TRACE")) ? 1 : 0;
-          int t0 = getenv("STIFF_BAR_TGT0") ? atoi(getenv("STIFF_BAR_TGT0")) : -1;
-          int t1 = getenv("STIFF_BAR_TGT1") ? atoi(getenv("STIFF_BAR_TGT1")) : -1;
-          set_bar_targets(on, t0, t1); }
-        bool _split_gh = getenv("STIFF_SPLIT_GH") != nullptr;
+        static const bool s_bar_trace = (getenv("STIFF_BAR_TRACE") != nullptr);
+        static const int  s_bar_t0    = getenv("STIFF_BAR_TGT0") ? atoi(getenv("STIFF_BAR_TGT0")) : -1;
+        static const int  s_bar_t1    = getenv("STIFF_BAR_TGT1") ? atoi(getenv("STIFF_BAR_TGT1")) : -1;
+        static int        _bc         = 0;
+        const bool        bar_on      = (s_bar_trace && _bc++ == 0);
+        if(bar_on)
+            set_bar_targets(1, s_bar_t0, s_bar_t1);
+        static const bool s_split_gh_env = (getenv("STIFF_SPLIT_GH") != nullptr);
+        bool _split_gh = s_split_gh_env;
 #ifdef SymGH
         if(_split_gh)
         {   // [towel-strict audit] _calBarrierHessian still uses legacy 16/9/4 triplet
@@ -13616,8 +13868,9 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
             calBarrierHessian();
         }
         else
-        calBarrierGradientAndHessian(contact_grads, Kappa);
-        set_bar_targets(0, -1, -1);
+            calBarrierGradientAndHessian(contact_grads, Kappa);
+        if(bar_on)
+            set_bar_targets(0, -1, -1);
         gipc_global_triplet.global_triplet_offset +=
             h_cpNum[4] * M12_Off + h_cpNum[3] * M9_Off + h_cpNum[2] * M6_Off;
     }
@@ -13629,7 +13882,8 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
     {
 
         gipc::Timer timer{"cal_friction_gradient_hessian"};
-        if(!getenv("STIFF_SKIP_FRIC")) {   // [xenv pin] isolate friction's contribution to b
+        static const bool s_skip_fric = (getenv("STIFF_SKIP_FRIC") != nullptr);
+        if(!s_skip_fric) {   // [xenv pin] isolate friction's contribution to b
         calFrictionGradient(contact_grads, TetMesh);
         //CUDA_SAFE_CALL(cudaDeviceSynchronize());
         calFrictionHessian(TetMesh);
@@ -13904,7 +14158,11 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                                                     gipc_global_triplet.block_col_indices(),
                                                     IPC_dt,
                                                     fem_global_hessian_index_offset,
-                                                    m_aux_stream);
+                                                    m_aux_stream,
+                                                    nullptr,
+                                                    use_neohookean_shell,
+                                                    clothMu,
+                                                    clothLambda);
             cur_fem_off += triangleNum * 6;
             computeSoftConstraintGradientAndHessian(
                 shape_grads, fem_global_hessian_index_offset, cur_fem_off, m_aux_stream);
@@ -13948,8 +14206,12 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                     abd_fem_count_info.abd_point_offset, abd_fem_count_info.abd_point_num),
                 gipc_global_triplet);
         }
-        if(getenv("STIFF_XENV") && m_d_p2g) xenvDiff(TetMesh.fb, "  c.+abd");
+        static const bool s_xenv_dbg       = (getenv("STIFF_XENV") != nullptr);
+        static const bool s_shape_stage_dbg = (getenv("STIFF_SHAPE_STAGE") != nullptr);
+        static const bool s_ksum_dbg       = (getenv("STIFF_KSUM") != nullptr);
+        if(s_xenv_dbg && m_d_p2g) xenvDiff(TetMesh.fb, "  c.+abd");
 
+        if(gipc_global_triplet.fem_fem_contact_num > 0)
         {
             muda::ParallelFor(256)
                 .kernel_name(__FUNCTION__)
@@ -13988,13 +14250,13 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
         gipc::Timer timer{"cal_fem_gradient_hessian"};
         fem_triplet_start = gipc_global_triplet.global_triplet_offset;
         if(fem_nonliq_triplets > 0 && m_liquid == nullptr
-           && !getenv("STIFF_SHAPE_STAGE") && !getenv("STIFF_XENV") && !getenv("STIFF_KSUM")
+           && !s_shape_stage_dbg && !s_xenv_dbg && !s_ksum_dbg
            && launchFemHessGraph(TetMesh, shape_grads, fem_triplet_start, fem_global_hessian_index_offset, cudaStreamPerThread))
         {
             gipc_global_triplet.global_triplet_offset += fem_nonliq_triplets;
             fem_triplet_num = fem_nonliq_triplets;
         }
-        else if(fem_nonliq_triplets == 0 && m_liquid == nullptr && !getenv("STIFF_SHAPE_STAGE") && !getenv("STIFF_XENV"))
+        else if(fem_nonliq_triplets == 0 && m_liquid == nullptr && !s_shape_stage_dbg && !s_xenv_dbg)
         {
             fem_triplet_num = 0;
         }
@@ -14073,7 +14335,12 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
                                                 gipc_global_triplet.block_row_indices(),
                                                 gipc_global_triplet.block_col_indices(),
                                                 IPC_dt,
-                                                fem_global_hessian_index_offset);
+                                                fem_global_hessian_index_offset,
+                                                0,
+                                                nullptr,
+                                                use_neohookean_shell,
+                                                clothMu,
+                                                clothLambda);
 
         gipc_global_triplet.global_triplet_offset += triangleNum * 6;
 
@@ -14638,7 +14905,11 @@ double GIPC::Energy_Add_Reduction_Algorithm(int type, device_TetraData& TetMesh)
                 numbers,
                 stretchStiff,
                 shearStiff,
-                strainRate);
+                strainRate,
+                nullptr, nullptr, 0,
+                use_neohookean_shell,
+                clothMu,
+                clothLambda);
             break;
         case 9:
             _computeSoftConstraintEnergy_Reduction<<<blockNum, threadNum, sharedMsize>>>(
@@ -14804,7 +15075,8 @@ void GIPC::Energy_Add_Reduction_Algorithm_DeviceOut(int               type,
             _get_triangleFEMEnergy_Reduction_3D<<<blockNum, threadNum, sharedMsize, stream>>>(
                 queue, TetMesh.vertexes, TetMesh.triangles, TetMesh.triDmInverses,
                 TetMesh.area, numbers, stretchStiff, shearStiff, strainRate,
-                pe, pe ? p2g : nullptr, ng);
+                pe, pe ? p2g : nullptr, ng,
+                use_neohookean_shell, clothMu, clothLambda);
             break;
         case 9:
             _computeSoftConstraintEnergy_Reduction<<<blockNum, threadNum, sharedMsize, stream>>>(
@@ -14866,6 +15138,7 @@ __global__ void _global_energy_combine(const double* slots,
     e = __dadd_rn(e, slots[12]);  // ABD revolute driving
     e = __dadd_rn(e, slots[13]);  // ABD prismatic
     e = __dadd_rn(e, slots[14]);  // ABD prismatic driving
+    e = __dadd_rn(e, slots[16]);  // ABD permanent-magnet dipole energy (x dt^2)
     e = __dadd_rn(e, __dmul_rn(dt2, slots[1]));
     e = __dadd_rn(e, __dmul_rn(dt2, slots[2]));
     e = __dadd_rn(e, __dmul_rn(dt2, slots[3]));
@@ -14927,6 +15200,9 @@ bool GIPC::launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream
     key.abd_vol   = m_abd_sim_data->device.body_id_to_volume.data();
     key.abd_bt    = m_abd_sim_data->body_id_to_boundary_type().data();
     key.abd_mot   = m_abd_sim_data->body_motor_params();
+    key.abd_mag_d = m_abd_system->m_num_mag_pairs > 0 ? m_abd_system->m_mag_dipoles.data() : nullptr;
+    key.abd_mag_p = m_abd_system->m_num_mag_pairs > 0 ? m_abd_system->m_mag_pairs.data() : nullptr;
+    key.abd_mag_s = m_abd_system->m_num_mag_pairs > 0 ? m_abd_system->m_d_mag_scale.data() : nullptr;
     key.counts[0] = abd_fem_count_info.fem_point_num;
     key.counts[1] = abd_fem_count_info.fem_tet_num;
     key.counts[2] = (int)triangleNum;
@@ -14938,6 +15214,8 @@ bool GIPC::launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream
     key.counts[8] = m_abd_system->m_num_prismatic;
     key.counts[9]  = m_abd_system->m_num_prismatic_driving;
     key.counts[10] = use_dihedral_bending ? 1 : 0;
+    key.counts[11] = use_neohookean_shell ? 1 : 0;
+    key.counts[12] = m_abd_system->m_num_mag_pairs;
     key.params[0]  = IPC_dt;
     key.params[1]  = stretchStiff;
     key.params[2]  = shearStiff;
@@ -14951,6 +15229,11 @@ bool GIPC::launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream
     key.params[10] = m_abd_system->parms.motor_strength;
     key.params[11] = m_abd_system->parms.joint_strength_ratio;
     key.params[12] = bend_phys_scale;
+    key.params[13] = clothMu;
+    key.params[14] = clothLambda;
+    key.params[15] = m_abd_system->m_mag_eps;
+    key.params[16] = m_abd_system->m_mag_r_on;
+    key.params[17] = m_abd_system->m_mag_r_off;
 
     if(!m_fixed_energy_stream)
         CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_fixed_energy_stream, cudaStreamNonBlocking));
@@ -14971,9 +15254,9 @@ bool GIPC::launchFixedEnergyGraph(device_TetraData& TetMesh, cudaStream_t stream
         if(err != cudaSuccess)
             return false;
 
-        // Zero fixed energy slots [0..4] and [9..15] (disjoint from contact slots [5..8]).
+        // Zero fixed energy slots [0..4] and [9..16] (disjoint from contact slots [5..8]).
         CUDA_SAFE_CALL(cudaMemsetAsync(m_energy_slots + 0, 0, 5 * sizeof(double), m_fixed_energy_stream));
-        CUDA_SAFE_CALL(cudaMemsetAsync(m_energy_slots + 9, 0, 7 * sizeof(double), m_fixed_energy_stream));
+        CUDA_SAFE_CALL(cudaMemsetAsync(m_energy_slots + 9, 0, 8 * sizeof(double), m_fixed_energy_stream));
 
         Energy_Add_Reduction_Algorithm_DeviceOut(0,  TetMesh, m_energy_slots + 0, nullptr, -1.0, true, m_fixed_energy_stream, m_fixed_reduce_scratch);
         Energy_Add_Reduction_Algorithm_DeviceOut(1,  TetMesh, m_energy_slots + 1, nullptr, -1.0, true, m_fixed_energy_stream, m_fixed_reduce_scratch);
@@ -15025,17 +15308,28 @@ bool GIPC::launchFemHessGraph(device_TetraData& TetMesh,
     {
         CUDA_SAFE_CALL(cudaHostAlloc((void**)&m_h_fem_asm_offsets, 4 * sizeof(int), cudaHostAllocDefault));
         CUDA_SAFE_CALL(cudaMalloc((void**)&m_d_fem_asm_offsets, 4 * sizeof(int)));
+        m_last_fem_triplet_start = -1;
     }
     int cur_off = fem_triplet_start;
-    m_h_fem_asm_offsets[0] = cur_off;
+    const int o0 = cur_off;
     cur_off += abd_fem_count_info.fem_tet_num * 10;
-    m_h_fem_asm_offsets[1] = cur_off;
+    const int o1 = cur_off;
     cur_off += tri_edge_num * 10;
-    m_h_fem_asm_offsets[2] = cur_off;
+    const int o2 = cur_off;
     cur_off += triangleNum * 6;
-    m_h_fem_asm_offsets[3] = cur_off;
-    CUDA_SAFE_CALL(cudaMemcpyAsync(
-        m_d_fem_asm_offsets, m_h_fem_asm_offsets, 4 * sizeof(int), cudaMemcpyHostToDevice, stream));
+    const int o3 = cur_off;
+    if(m_last_fem_triplet_start != fem_triplet_start
+       || m_h_fem_asm_offsets[0] != o0 || m_h_fem_asm_offsets[1] != o1
+       || m_h_fem_asm_offsets[2] != o2 || m_h_fem_asm_offsets[3] != o3)
+    {
+        m_h_fem_asm_offsets[0]   = o0;
+        m_h_fem_asm_offsets[1]   = o1;
+        m_h_fem_asm_offsets[2]   = o2;
+        m_h_fem_asm_offsets[3]   = o3;
+        m_last_fem_triplet_start = fem_triplet_start;
+        CUDA_SAFE_CALL(cudaMemcpyAsync(
+            m_d_fem_asm_offsets, m_h_fem_asm_offsets, 4 * sizeof(int), cudaMemcpyHostToDevice, stream));
+    }
 
     FemHessGraphKey key{};
     std::memset(&key, 0, sizeof(key));
@@ -15066,6 +15360,7 @@ bool GIPC::launchFemHessGraph(device_TetraData& TetMesh,
     key.counts[5]     = (int)softNum;
     key.counts[6]     = fem_global_hessian_index_offset;
     key.counts[7]     = use_dihedral_bending ? 1 : 0;
+    key.counts[8]     = use_neohookean_shell ? 1 : 0;
     key.params[0]     = IPC_dt;
     key.params[1]     = bendStiff;
     key.params[2]     = stretchStiff;
@@ -15074,6 +15369,8 @@ bool GIPC::launchFemHessGraph(device_TetraData& TetMesh,
     key.params[5]     = softMotionRate;
     key.params[6]     = animation_fullRate;
     key.params[7]     = bend_phys_scale;
+    key.params[8]     = clothMu;
+    key.params[9]     = clothLambda;
 
     if(!m_fem_hess_capture_stream)
         CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&m_fem_hess_capture_stream, cudaStreamNonBlocking));
@@ -15166,7 +15463,10 @@ bool GIPC::launchFemHessGraph(device_TetraData& TetMesh,
                                                 IPC_dt,
                                                 fem_global_hessian_index_offset,
                                                 m_fem_hess_capture_stream,
-                                                m_d_fem_asm_offsets + 2);
+                                                m_d_fem_asm_offsets + 2,
+                                                use_neohookean_shell,
+                                                clothMu,
+                                                clothLambda);
         computeSoftConstraintGradientAndHessian(
             shape_grads, fem_global_hessian_index_offset, 0, m_fem_hess_capture_stream, m_d_fem_asm_offsets + 3);
         combineBinnedGrad(shape_grads, m_fem_hess_capture_stream);
@@ -15488,6 +15788,7 @@ __global__ void _global_energy_combine_and_pack_k(const double*              slo
         e = __dadd_rn(e, slots[12]);
         e = __dadd_rn(e, slots[13]);
         e = __dadd_rn(e, slots[14]);
+        e = __dadd_rn(e, slots[16]);
         e = __dadd_rn(e, __dmul_rn(dt2, slots[1]));
         e = __dadd_rn(e, __dmul_rn(dt2, slots[2]));
         e = __dadd_rn(e, __dmul_rn(dt2, slots[3]));
@@ -15603,6 +15904,9 @@ bool GIPC::runFusedLsTrial(device_TetraData& TetMesh,
     key.fixed_key.abd_vol   = m_abd_sim_data->device.body_id_to_volume.data();
     key.fixed_key.abd_bt    = m_abd_sim_data->body_id_to_boundary_type().data();
     key.fixed_key.abd_mot   = m_abd_sim_data->body_motor_params();
+    key.fixed_key.abd_mag_d = m_abd_system->m_num_mag_pairs > 0 ? m_abd_system->m_mag_dipoles.data() : nullptr;
+    key.fixed_key.abd_mag_p = m_abd_system->m_num_mag_pairs > 0 ? m_abd_system->m_mag_pairs.data() : nullptr;
+    key.fixed_key.abd_mag_s = m_abd_system->m_num_mag_pairs > 0 ? m_abd_system->m_d_mag_scale.data() : nullptr;
     key.fixed_key.counts[0] = fem_num;
     key.fixed_key.counts[1] = abd_fem_count_info.fem_tet_num;
     key.fixed_key.counts[2] = (int)triangleNum;
@@ -15614,6 +15918,8 @@ bool GIPC::runFusedLsTrial(device_TetraData& TetMesh,
     key.fixed_key.counts[8] = m_abd_system->m_num_prismatic;
     key.fixed_key.counts[9]  = m_abd_system->m_num_prismatic_driving;
     key.fixed_key.counts[10] = use_dihedral_bending ? 1 : 0;
+    key.fixed_key.counts[11] = use_neohookean_shell ? 1 : 0;
+    key.fixed_key.counts[12] = m_abd_system->m_num_mag_pairs;
     key.fixed_key.params[0]  = IPC_dt;
     key.fixed_key.params[1]  = stretchStiff;
     key.fixed_key.params[2]  = shearStiff;
@@ -15627,6 +15933,11 @@ bool GIPC::runFusedLsTrial(device_TetraData& TetMesh,
     key.fixed_key.params[10] = m_abd_system->parms.motor_strength;
     key.fixed_key.params[11] = m_abd_system->parms.joint_strength_ratio;
     key.fixed_key.params[12] = bend_phys_scale;
+    key.fixed_key.params[13] = clothMu;
+    key.fixed_key.params[14] = clothLambda;
+    key.fixed_key.params[15] = m_abd_system->m_mag_eps;
+    key.fixed_key.params[16] = m_abd_system->m_mag_r_on;
+    key.fixed_key.params[17] = m_abd_system->m_mag_r_off;
     key.temp_verts         = TetMesh.temp_double3Mem;
     key.move_dir           = _moveDir;
     key.btype              = TetMesh.BoundaryType;
@@ -15950,6 +16261,7 @@ void GIPC::computeEnergy_DeviceOut(device_TetraData& TetMesh, double* out_scalar
         host_energy += slots[12];
         host_energy += slots[13];
         host_energy += slots[14];
+        host_energy += slots[16];
         host_energy += dt2 * slots[1];
         host_energy += dt2 * slots[2];
         host_energy += dt2 * slots[3];
@@ -17748,6 +18060,29 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     static long long s_split_n = 0, s_split_revert = 0; static double s_split_sum = 0.0; static int s_split_last_report = -1;
     bool   liq_split_pending = false;
     double liq_split_scale   = 0.0;
+    // Per-frame cached environment flags (safe across dynamic multi-Engine mode switches in Python,
+    // zero getenv() scans inside the inner Newton iteration loop).
+    const bool  env_decouple_thresh   = (getenv("STIFF_DECOUPLE_THRESH") != nullptr);
+    const bool  env_perenv_alpha      = (getenv("STIFF_PERENV_ALPHA") != nullptr);
+    const bool  env_perenv_telem      = (getenv("STIFF_PERENV_TELEM") != nullptr);
+    const bool  env_perenv_mask       = (getenv("STIFF_PERENV_MASK") != nullptr);
+    const bool  env_penv_stats        = (getenv("STIFF_PENV_STATS") != nullptr);
+    const bool  env_newton_trace      = (getenv("STIFF_NEWTON_TRACE") != nullptr);
+    const bool  env_ccd_canon         = (getenv("STIFF_CCD_CANON") != nullptr);
+    const bool  env_ccd_validate      = (getenv("STIFF_CCD_VALIDATE") != nullptr);
+    const bool  env_validate_superset = (getenv("STIFF_VALIDATE_SUPERSET") != nullptr);
+    const bool  env_ccd_skip_verify   = (getenv("STIFF_CCD_SKIP_VERIFY") != nullptr);
+    const char* env_grad_pre          = getenv("STIFF_GRAD_PRE");
+    const char* env_grad_probe        = getenv("STIFF_GRAD_PROBE");
+    const char* env_merged_diag_fr    = getenv("STIFF_MERGED_DIAG_FRAME");
+    static const bool s_no_fast_toi_loop = [] {
+        const char* e = getenv("STIFF_NO_FAST_TOI");
+        return e && e[0] && e[0] != '0';
+    }();
+    static const bool s_no_post_pcg_fuse = [] {
+        const char* e = getenv("STIFF_NO_POST_PCG_FUSE");
+        return e && e[0] && e[0] != '0';
+    }();
     for(; k < iterCap; ++k)
     {
         const bool liq_completion = liq_split_pending;
@@ -17820,7 +18155,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // [decouple probe] PRE-SOLVE gradient dump (shape_grads + fb hold the CLEAN gradient here,
         // before calculateMovingDirection clobbers shape_grads as scratch). frame STIFF_DUMP_FRAME,
         // any k if STIFF_PROBE_K unset → use k==0. Python compares env0 across batches.
-        if(getenv("STIFF_GRAD_PRE") && TetMesh.d_point_to_group
+        if(env_grad_pre && TetMesh.d_point_to_group
            && s_dec_frame == atoi(getenv("STIFF_DUMP_FRAME"))
            && (int)k == (getenv("STIFF_PROBE_K") ? atoi(getenv("STIFF_PROBE_K")) : 0))
         {
@@ -17829,14 +18164,14 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             CUDA_SAFE_CALL(cudaMemcpy(hsh.data(), TetMesh.shape_grads, vertexNum*sizeof(double3), cudaMemcpyDeviceToHost));
             CUDA_SAFE_CALL(cudaMemcpy(hfb.data(), TetMesh.fb, vertexNum*sizeof(double3), cudaMemcpyDeviceToHost));
             CUDA_SAFE_CALL(cudaMemcpy(hp.data(), TetMesh.d_point_to_group, vertexNum*sizeof(int), cudaMemcpyDeviceToHost));
-            const char* fn = getenv("STIFF_GRAD_PRE");
+            const char* fn = env_grad_pre;
             FILE* a=fopen((std::string(fn)+".shape").c_str(),"wb"); if(a){fwrite(hsh.data(),sizeof(double3),vertexNum,a);fclose(a);}
             FILE* b=fopen((std::string(fn)+".fb").c_str(),"wb");    if(b){fwrite(hfb.data(),sizeof(double3),vertexNum,b);fclose(b);}
             FILE* c=fopen((std::string(fn)+".grp").c_str(),"wb");   if(c){fwrite(hp.data(),sizeof(int),vertexNum,c);fclose(c);}
             printf("[grad-pre] dumped shape+fb+grp @frame %d k=%d\n", s_dec_frame, (int)k);
         }
 
-        const char* merged_diag_frame = getenv("STIFF_MERGED_DIAG_FRAME");
+        const char* merged_diag_frame = env_merged_diag_fr;
         // STIFF_MERGED_DIAG_EVERY=<n> (2026-11-13): sample every n-th frame from STIFF_MERGED_DIAG_FRAME on, not just that one
         static const int s_merged_diag_every = getenv("STIFF_MERGED_DIAG_EVERY") ? atoi(getenv("STIFF_MERGED_DIAG_EVERY")) : 0;
         const int  merged_diag_f0 = merged_diag_frame ? atoi(merged_diag_frame) : 0;
@@ -17853,7 +18188,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // The scalar fallback used by the decoupled path is the average complete-environment scale;
         // normal freeze sites use each environment's own bbox. A physical velocity tolerance, when
         // configured, overrides both relative scales.
-        if(getenv("STIFF_DECOUPLE_THRESH")
+        if(env_decouple_thresh
            && TetMesh.h_groups_present && m_avg_env_bbox2 > 0.0)
             thr_bbox2 = m_avg_env_bbox2;
 
@@ -17888,7 +18223,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // [newton-trace] per-iteration residual proxy (move-dir norm reduced by
         // calcMinMovement above) for convergence-slope diagnostics (e.g. the
         // friction-anchor A/B: preload should raise r0, not flatten the slope).
-        if(!current_global_exit && getenv("STIFF_NEWTON_TRACE"))
+        if(!current_global_exit && env_newton_trace)
         {
             double _mv = 0.0;
             CUDA_SAFE_CALL(cudaMemcpy(&_mv, pcg_data.squeue, sizeof(double),
@@ -17903,7 +18238,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // move norm = the HARDEST env. Here we measure per-env move RMS each Newton
         // iter so we can see envs converge at DIFFERENT k (the early-exit premise,
         // on real merged-run data). Read-only diagnostic, gated STIFF_PENV_STATS.
-        if(TetMesh.d_point_to_group && TetMesh.h_groups_present && getenv("STIFF_PENV_STATS"))
+        if(TetMesh.d_point_to_group && TetMesh.h_groups_present && env_penv_stats)
         {
             const int NG = active_group_count;
             static double* d_sq = nullptr; static int* d_cnt = nullptr;
@@ -17944,7 +18279,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // (catches non-monotonic bounce-back). Self-contained; gated STIFF_PERENV_MASK.
         // Skip detection on early Newton iters: nothing converges before ~k=MINK
         // (measured), so the per-iter D2H+sync overhead there is pure waste.
-        if(m_env_active && TetMesh.d_point_to_group && getenv("STIFF_PERENV_MASK")
+        if(m_env_active && TetMesh.d_point_to_group && env_perenv_mask
            && !s4_dev_mask && k >= 4)   // [S4-dev] device-derived mask supersedes host detection
         {
             const int NG = active_group_count;
@@ -18004,7 +18339,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // STIFF_PERENV_ALPHA, all_env_frozen stays false forever → the loop ran to iterCap every
         // frame (pathological, found by the flag ablation). Fall back to gradVanish in that case.
         bool do_break = !current_global_exit
-                     && ((getenv("STIFF_DECOUPLE_THRESH") && m_env_alpha_valid)
+                     && ((env_decouple_thresh && m_env_alpha_valid)
                              ? (k && all_env_frozen)
                              : (k && gradVanish));
         // [drive-substep] no convergence exit until the driving ramp completes
@@ -18077,8 +18412,8 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // promises require per_env_exit / STIFF_PERENV_TELEM.
         {
             const bool quar_gate = m_d_p2g && m_active_group_count > 1
-                && (env_newton_iter_cap > 0 || getenv("STIFF_PERENV_TELEM"))
-                && getenv("STIFF_PERENV_ALPHA");
+                && (env_newton_iter_cap > 0 || env_perenv_telem)
+                && env_perenv_alpha;
             if(quar_gate)
             {
                 const int NGq = m_active_group_count;
@@ -18133,9 +18468,60 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                 }
             }
         }
+        const bool s1_on_iter = (m_env_scratch && TetMesh.d_point_to_group
+                                 && TetMesh.h_groups_present
+                                 && surf_vertexNum >= 1 && !m_skip_all_collision
+                                 && env_perenv_alpha);
+        const bool fast_post_pcg = !s_no_post_pcg_fuse && !s_no_fast_toi_loop
+                                && current_global_exit && !liq_completion
+                                && !m_liquid && !s1_on_iter && !m_perenv_bvh;
         if(current_global_exit && !liq_completion)
         {
-            gradVanish = device_newton_converged(merged_diag_sample);
+            if(fast_post_pcg)
+            {
+                const bool g_did_f = !m_skip_all_collision && surf_vertexNum >= 1;
+                const bool s_did_f = !m_skip_all_collision && m_dcd_snap_count >= 1;
+                _post_pcg_init_k<<<1, 256, 0, cudaStreamPerThread>>>(
+                    m_ccd_alpha_slots, m_ccd_alpha_invalid, m_ccd_refined_invalid, 1 + kEnvAlphaSlots);
+                const int n_vc = std::max<int>((int)vertexNum, (int)surf_vertexNum);
+                if(n_vc > 0)
+                {
+                    const int b_vc = (n_vc + 255) / 256;
+                    _post_pcg_move_cfl_ground_k<<<b_vc, 256, 0, cudaStreamPerThread>>>(
+                        _moveDir, (int)vertexNum, _vertexes, _surfVerts, (int)surf_vertexNum,
+                        g_did_f ? 1 : 0, _groundOffset, _groundNormal, 0.9,
+                        _point_body_id, _ground_skip_body, _ground_body_count,
+                        m_ccd_alpha_slots, m_ccd_alpha_invalid);
+                }
+                if(s_did_f)
+                {
+                    const int    b_s               = ((int)m_dcd_snap_count + 127) / 128;
+                    const double narrow_sep_thresh = (1.0 - 0.8) * sqrt(dHat) * (1.0 + 1e-6);
+                    _reduct_min_selfAlpha_fast_k<<<b_s, 128, 0, cudaStreamPerThread>>>(
+                        _vertexes, _dcd_ccd_snapshot, _moveDir, m_ccd_alpha_slots + 1, 0.8,
+                        (int)m_dcd_snap_count, m_ccd_alpha_invalid, kCcdInvalidGlobalNarrow,
+                        nullptr, dHat, narrow_sep_thresh);
+                }
+                _post_pcg_pack_initial_k<<<1, 1, 0, cudaStreamPerThread>>>(
+                    m_ccd_alpha_slots, g_did_f ? 1 : 0, s_did_f ? 1 : 0,
+                    m_ccd_alpha_invalid, pcg_data.squeue);
+                ensureHostMailbox();
+                CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->ccd_state,
+                                               m_ccd_alpha_slots,
+                                               10 * sizeof(double),
+                                               cudaMemcpyDeviceToHost,
+                                               cudaStreamPerThread));
+                syncHostMailbox();
+                const double max_move = m_h_mailbox->ccd_state[9];
+                iter_axis_max_disp    = max_move;
+                if(merged_diag_sample)
+                    distToOpt_PN = max_move;
+                gradVanish = (max_move < _newton_thr);
+            }
+            else
+            {
+                gradVanish = device_newton_converged(merged_diag_sample);
+            }
             if(audit_stats_on() && k == 0 && gradVanish && drive_ratio >= 1.0)
                 ++g_aud_k0_exit;   // S1.12: the fresh first direction already passes the exit test
             if(k && gradVanish && drive_ratio >= 1.0)
@@ -18152,7 +18538,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // [decouple probe] full-precision moveDir dump (engine order) + d_point_to_group (engine
         // order, aligned). At frame STIFF_DUMP_FRAME, Newton iter STIFF_PROBE_K. Python masks
         // verts[grp==g] and compares matesA vs matesB to find the fine per-step coupling seed.
-        if(getenv("STIFF_GRAD_PROBE") && TetMesh.d_point_to_group
+        if(env_grad_probe && TetMesh.d_point_to_group
            && s_dec_frame == atoi(getenv("STIFF_DUMP_FRAME"))
            && (int)k == (getenv("STIFF_PROBE_K") ? atoi(getenv("STIFF_PROBE_K")) : 1))
         {
@@ -18311,22 +18697,25 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         const bool g_did = !m_skip_all_collision && surf_vertexNum >= 1;
         // Gate/count from the stable DCD snapshot, not the live CCD buffer.
         const bool s_did = !m_skip_all_collision && m_dcd_snap_count >= 1;
-        CUDA_SAFE_CALL(cudaMemsetAsync(m_ccd_alpha_invalid, 0, sizeof(int)));
-        CUDA_SAFE_CALL(cudaMemsetAsync(
-            m_ccd_refined_invalid, 0, (1 + kEnvAlphaSlots) * sizeof(int)));
-        if(g_did)
-            ground_largestFeasibleStepSize_DeviceOut(
-                slackness_a, pcg_data.squeue, m_ccd_alpha_slots + 0);
-        if(s_did)
-            self_largestFeasibleStepSize_DeviceOut(
-                slackness_m,
-                ensure_reduce_scratch(m_dcd_snap_count),
-                m_dcd_snap_count,
-                m_ccd_alpha_slots + 1);
-        _ccd_initial_alpha_combine<<<1, 1>>>(m_ccd_alpha_slots,
-                                             g_did ? 1 : 0,
-                                             s_did ? 1 : 0,
-                                             m_ccd_alpha_invalid);
+        if(!fast_post_pcg)
+        {
+            CUDA_SAFE_CALL(cudaMemsetAsync(m_ccd_alpha_invalid, 0, sizeof(int)));
+            CUDA_SAFE_CALL(cudaMemsetAsync(
+                m_ccd_refined_invalid, 0, (1 + kEnvAlphaSlots) * sizeof(int)));
+            if(g_did)
+                ground_largestFeasibleStepSize_DeviceOut(
+                    slackness_a, pcg_data.squeue, m_ccd_alpha_slots + 0);
+            if(s_did)
+                self_largestFeasibleStepSize_DeviceOut(
+                    slackness_m,
+                    ensure_reduce_scratch(m_dcd_snap_count),
+                    m_dcd_snap_count,
+                    m_ccd_alpha_slots + 1);
+            _ccd_initial_alpha_combine<<<1, 1>>>(m_ccd_alpha_slots,
+                                                 g_did ? 1 : 0,
+                                                 s_did ? 1 : 0,
+                                                 m_ccd_alpha_invalid);
+        }
         //alpha = std::min(alpha, InjectiveStepSize(0.2, 1e-6, pcg_data.squeue, TetMesh.tetrahedras));
         double temp_alpha = 1.0;
         double alpha_CFL  = 1.0;
@@ -18341,12 +18730,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         // Mirrors the engine's temp_alpha reductions (lines above) but per-env.
         // Regions: m_env_scratch[0*NG]=ground alpha, [1*NG]=narrow-self alpha.
         m_env_alpha_valid = false;  // reset each Newton iter; S1 sets true below
-        const bool s1_on = (m_env_scratch && TetMesh.d_point_to_group
-                            // [N=1 guard] all -1 p2g = zero env coverage: S1 would flag itself
-                            // valid, all_env_frozen unreachable -> Newton pegs at iterCap.
-                            && TetMesh.h_groups_present
-                            && surf_vertexNum >= 1 && !m_skip_all_collision
-                            && getenv("STIFF_PERENV_ALPHA"));
+        const bool s1_on = s1_on_iter;
         if(s1_on)
         {
             const int NG = active_group_count, bs = 256;
@@ -18365,7 +18749,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                 _per_env_selfAlpha_min<<<(m_dcd_snap_count+bs-1)/bs, bs>>>(
                     _vertexes, _dcd_ccd_snapshot, _moveDir, TetMesh.d_point_to_group,
                     m_env_scratch + 1*NG, slackness_m, m_dcd_snap_count, NG,
-                    getenv("STIFF_CCD_CANON") ? m_d_vloc : nullptr,
+                    env_ccd_canon ? m_d_vloc : nullptr,
                     m_ccd_alpha_invalid,
                     kCcdInvalidPerEnvNarrow,
                     nullptr);
@@ -18399,8 +18783,8 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             (TetMesh.n_fem_pins == 0) || (!s_no_fempin_superset_s && m_fem_pins_synced);
         bool ccd_skipped     = false;
         bool ccd_toi_skipped = false;
-        bool cfl_computed    = false;
-        const bool use_merged_perenv_ta = (s1_on && !m_perenv_bvh && getenv("STIFF_DECOUPLE_THRESH"));
+        bool cfl_computed    = fast_post_pcg;
+        const bool use_merged_perenv_ta = (s1_on && !m_perenv_bvh && env_decouple_thresh);
         const bool build_ls_superset = (!s1_on || use_merged_perenv_ta) && !m_perenv_bvh
                                     && fem_pins_ok_s && !m_liquid
                                     && !m_skip_all_collision;
@@ -18440,30 +18824,40 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
             // guarantees alpha_CFL >= 1.0 >= temp_alpha with zero GPU work and zero D2H sync.
             const bool host_cfl_safe =
                 s_ccd_skip && !s1_on && !m_perenv_bvh && fem_pins_ok_s && !m_liquid
-                && surf_vertexNum >= 1 && !s_force_ccd_sanity_s && !getenv("STIFF_VALIDATE_SUPERSET")
+                && surf_vertexNum >= 1 && !s_force_ccd_sanity_s && !env_validate_superset
                 && std::isfinite(iter_axis_max_disp) && (iter_axis_max_disp >= 0.0)
                 && (iter_axis_max_disp * 3.4641016151377544 <= sqrt(dHat));
             if(host_cfl_safe)
             {
-                if(build_ls_superset && !s_no_cand_reuse_s && !s_no_ls_superset_s && !getenv("STIFF_CCD_SKIP_VERIFY"))
+                if(build_ls_superset && !s_no_cand_reuse_s && !s_no_ls_superset_s && !env_ccd_skip_verify)
                     ccd_toi_skipped = true;  // still build swept superset for reuse, skip ACCD TOI
                 else
                     ccd_skipped = true;
             }
             else if(s_ccd_skip && !s1_on && !m_perenv_bvh && fem_pins_ok_s && !m_liquid
-                    && surf_vertexNum >= 1 && !s_force_ccd_sanity_s && !getenv("STIFF_VALIDATE_SUPERSET"))
+                    && surf_vertexNum >= 1 && !s_force_ccd_sanity_s && !env_validate_superset)
             {
-                cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
-                cfl_computed = true;
-                ensureHostMailbox();
-                CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->scalars_d, m_ccd_alpha_slots + 2, 2 * sizeof(double), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-                syncHostMailbox();
-                double tm[2] = {m_h_mailbox->scalars_d[0], m_h_mailbox->scalars_d[1]};
+                double tm[2];
+                if(fast_post_pcg)
+                {
+                    tm[0] = m_h_mailbox->ccd_state[2];
+                    tm[1] = m_h_mailbox->ccd_state[3];
+                }
+                else
+                {
+                    cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
+                    cfl_computed = true;
+                    ensureHostMailbox();
+                    CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->scalars_d, m_ccd_alpha_slots + 2, 2 * sizeof(double), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+                    syncHostMailbox();
+                    tm[0] = m_h_mailbox->scalars_d[0];
+                    tm[1] = m_h_mailbox->scalars_d[1];
+                }
                 const bool cfl_proves_skip =
                     (tm[1] > 0.0 && (sqrt(dHat) / tm[1]) * 0.5 >= tm[0]) || (tm[1] == 0.0);
                 if(cfl_proves_skip)
                 {
-                    if(build_ls_superset && !s_no_cand_reuse_s && !s_no_ls_superset_s && !getenv("STIFF_CCD_SKIP_VERIFY"))
+                    if(build_ls_superset && !s_no_cand_reuse_s && !s_no_ls_superset_s && !env_ccd_skip_verify)
                         ccd_toi_skipped = true;
                     else
                         ccd_skipped = true;
@@ -18518,37 +18912,81 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                 mlbvh_set_perenv_ccd_ta(nullptr);
             if(h_ccd_cpNum > 0 && !ccd_toi_skipped)
             {
-                if(!cfl_computed)
-                    cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
-                // Launch the refined reduction unconditionally. Its raw invalid
-                // status becomes effective only if the exact refinement gate fires.
-                self_full_largestFeasibleStepSize_DeviceOut(
-                    slackness_m,
-                    ensure_reduce_scratch(h_ccd_cpNum),
-                    h_ccd_cpNum,
-                    m_ccd_alpha_slots + 4);
+                bool skip_refined_launch = false;
+                if(fast_post_pcg && !env_ccd_skip_verify && !env_ccd_validate)
+                {
+                    const double ta_h = m_h_mailbox->ccd_state[2];
+                    const double ms_h = m_h_mailbox->ccd_state[3];
+                    if(std::isfinite(ta_h) && ta_h > 0.0 && ta_h <= 1.0 && std::isfinite(ms_h) && ms_h >= 0.0)
+                    {
+                        const double host_cfl = (ms_h > 0.0) ? ((std::sqrt(dHat) / ms_h) * 0.5) : HUGE_VAL;
+                        if(!(ta_h > 2.0 * host_cfl))
+                            skip_refined_launch = true;
+                    }
+                }
+                if(!skip_refined_launch)
+                {
+                    if(!cfl_computed)
+                        cfl_largestSpeed_DeviceOut(pcg_data.squeue, m_ccd_alpha_slots + 3);
+                    // Launch the refined reduction unconditionally when refinement may fire.
+                    self_full_largestFeasibleStepSize_DeviceOut(
+                        slackness_m,
+                        ensure_reduce_scratch(h_ccd_cpNum),
+                        h_ccd_cpNum,
+                        m_ccd_alpha_slots + 4);
+                }
             }
         }
-        _ccd_final_alpha_combine<<<1, 1>>>(m_ccd_alpha_slots,
-                                           (h_ccd_cpNum > 0 && !ccd_toi_skipped) ? 1 : 0,
-                                           dHat,
-                                           ccd_size,
-                                           m_ccd_alpha_invalid,
-                                           m_ccd_refined_invalid);
-
-        // [liquid] LIQ_UG volume feasible step into slot 8 of the same chain (device side, rides the single D2H below)
-        if(m_liquid && m_liquid->has_feasible_step())
-            m_liquid->feasible_alpha_device(TetMesh.vertexes, _moveDir, m_ccd_alpha_slots + 8);
-        // One scalar-chain D2H after every global decision and validation bit.
         double h_ccd_state[9] = {1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0};
-        ensureHostMailbox();
-        CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->ccd_state,
-                                       m_ccd_alpha_slots,
-                                       sizeof(h_ccd_state),
-                                       cudaMemcpyDeviceToHost,
-                                       cudaStreamPerThread));
-        syncHostMailbox();
-        std::memcpy(h_ccd_state, m_h_mailbox->ccd_state, sizeof(h_ccd_state));
+        bool   host_finalized_ccd = false;
+        if(fast_post_pcg && !env_ccd_skip_verify && !env_ccd_validate)
+        {
+            const bool need_swept_cfl = (!ccd_skipped && h_ccd_cpNum > 0 && !ccd_toi_skipped);
+            if(!need_swept_cfl)
+            {
+                std::memcpy(h_ccd_state, m_h_mailbox->ccd_state, sizeof(h_ccd_state));
+                host_finalized_ccd = true;
+            }
+            else
+            {
+                const double ta_h = m_h_mailbox->ccd_state[2];
+                const double ms_h = m_h_mailbox->ccd_state[3];
+                if(std::isfinite(ta_h) && ta_h > 0.0 && ta_h <= 1.0 && std::isfinite(ms_h) && ms_h >= 0.0)
+                {
+                    const double host_cfl = (ms_h > 0.0) ? ((std::sqrt(dHat) / ms_h) * 0.5) : HUGE_VAL;
+                    if(!(ta_h > 2.0 * host_cfl))
+                    {
+                        std::memcpy(h_ccd_state, m_h_mailbox->ccd_state, sizeof(h_ccd_state));
+                        h_ccd_state[4]     = 1.0;
+                        h_ccd_state[5]     = (ta_h < host_cfl) ? ta_h : host_cfl;
+                        h_ccd_state[6]     = host_cfl;
+                        host_finalized_ccd = true;
+                    }
+                }
+            }
+        }
+        if(!host_finalized_ccd)
+        {
+            _ccd_final_alpha_combine<<<1, 1>>>(m_ccd_alpha_slots,
+                                               (h_ccd_cpNum > 0 && !ccd_toi_skipped) ? 1 : 0,
+                                               dHat,
+                                               ccd_size,
+                                               m_ccd_alpha_invalid,
+                                               m_ccd_refined_invalid);
+
+            // [liquid] LIQ_UG volume feasible step into slot 8 of the same chain (device side, rides the single D2H below)
+            if(m_liquid && m_liquid->has_feasible_step())
+                m_liquid->feasible_alpha_device(TetMesh.vertexes, _moveDir, m_ccd_alpha_slots + 8);
+            // One scalar-chain D2H after every global decision and validation bit.
+            ensureHostMailbox();
+            CUDA_SAFE_CALL(cudaMemcpyAsync(m_h_mailbox->ccd_state,
+                                           m_ccd_alpha_slots,
+                                           sizeof(h_ccd_state),
+                                           cudaMemcpyDeviceToHost,
+                                           cudaStreamPerThread));
+            syncHostMailbox();
+            std::memcpy(h_ccd_state, m_h_mailbox->ccd_state, sizeof(h_ccd_state));
+        }
         validateFinalCcdStateOrThrow(h_ccd_state, "device CCD chain");
         if(!ccd_skipped && build_ls_superset && std::isfinite(h_ccd_state[2]) && h_ccd_state[2] > 0.0)
         {
@@ -18569,14 +19007,14 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
                 printf("[ccd-skip-verify] %lld skip-eligible iterations checked (%lld with swept pairs), %lld mismatches\n",
                        s_verify_n, s_verify_pairs, s_verify_bad);
         }
-        if(getenv("STIFF_CCD_VALIDATE"))
+        if(env_ccd_validate)
         {
             const double host_temp = h_ccd_state[0] < h_ccd_state[1]
                                          ? h_ccd_state[0]
                                          : h_ccd_state[1];
             double host_cfl   = host_temp;
             double host_alpha = host_temp;
-            if(h_ccd_cpNum > 0)
+            if(h_ccd_cpNum > 0 && !ccd_toi_skipped)
             {
                 host_cfl = sqrt(dHat) / h_ccd_state[3] * 0.5;
                 host_alpha = host_temp < host_cfl ? host_temp : host_cfl;
